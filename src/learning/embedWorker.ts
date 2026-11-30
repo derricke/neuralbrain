@@ -23,6 +23,7 @@ import {
   serializeEmbedding,
 } from './embedding';
 import { commitStoreMeta, getStoreMeta, verifyOrCreateStoreMeta } from './storeMeta';
+import { extractAndLinkObservationEntities } from './deterministicExtractor';
 import { transaction } from '../lib/sqlite';
 
 export interface DrainOptions {
@@ -235,6 +236,19 @@ export async function drainEmbedQueue(
               markEmbedDone(item.record_id, item.record_type, target);
               totalProcessed++;
               continue;
+            }
+            if (target === 'live') {
+              try {
+                extractAndLinkObservationEntities(db, obs);
+              } catch (extractErr) {
+                logger.warn(
+                  {
+                    observationId: obs.id,
+                    error: extractErr instanceof Error ? extractErr.message : String(extractErr),
+                  },
+                  'deterministic entity extraction failed for observation'
+                );
+              }
             }
             text = [
               obs.kind === 'prompt' ? 'prompt: ' : obs.kind === 'response' ? 'response: ' : 'tool: ',

@@ -1,0 +1,455 @@
+import { getDb, resetDb } from '../../lib/db';
+import { setCustomEmbedder } from '../../learning/embedding';
+import * as deterministicExtractor from '../../learning/deterministicExtractor';
+import {
+  extractAndLinkObservationEntities,
+  extractDeterministicEntities,
+  MAX_ENTITIES_PER_OBS,
+  MAX_EXTRACT_INPUT_CHARS,
+} from '../../learning/deterministicExtractor';
+import { drainEmbedQueue } from '../../learning/embedWorker';
+import {
+  hybridSearch,
+  STOP_ENTITY_MAX_RATIO,
+  STOP_ENTITY_MIN_CORPUS,
+} from '../../learning/search';
+import { verifyOrCreateStoreMeta } from '../../learning/storeMeta';
+import { getPendingEmbedCount } from '../../memory/embedQueueStore';
+import { captureObservations } from '../../memory/observationStore';
+
+describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
+  const originalEnv = { ...process.env };
+
+  beforeEach(() => {
+    process.env = { ...originalEnv };
+    process.env.NODE_ENV = 'test';
+    process.env.DATABASE_URL = ':memory:';
+    process.env.BRAIN_EMBED = 'none';
+    resetDb();
+  });
+
+  afterEach(() => {
+    setCustomEmbedder(null);
+    resetDb();
+    process.env = { ...originalEnv };
+  });
+
+  it('extracts all 5 entity categories while filtering URLs, contractions, JSON keys, speaker prefixes, and stopwords', () => {
+    const entities = extractDeterministicEntities({
+      kind: 'tool_call',
+      filePath: './src/app.ts',
+      input: [
+        'User: Don\'t break "Auth Token Flow" or \'Project Phoenix\' when editing ./src/learning/search.ts and package.json.',
+        'See https://example.com/docs/secret/hidden.ts and ignore 2026/11/30, 127.0.0.1, input/output, and application/json.',
+        '{"project_id": "neuralbrain", "status": "ok", "empty": "---"}',
+      ].join('\n'),
+      output: [
+        'Assistant: Using @modelcontextprotocol/sdk with `better-sqlite3` and hybridSearch / QdrantClient.',
+        'Ignore valueOf, toString, undefined, Running, and Next Monday or Good Morning.',
+        'Alice Smith visited Golden Gate Bridge. Contact Department of Health and Human Services.',
+      ].join('\n'),
+    });
+
+    const byLower = new Map(entities.map((e) => [e.name.toLowerCase(), e]));
+
+    // Category 1 & 2: document
+    expect(byLower.get('src/app.ts')?.entity_type).toBe('document');
+    expect(byLower.get('src/learning/search.ts')?.entity_type).toBe('document');
+    expect(byLower.get('package.json')?.entity_type).toBe('document');
+
+    // Excluded document false positives
+    expect(byLower.has('docs/secret/hidden.ts')).toBe(false);
+    expect(byLower.has('example.com/docs/secret/hidden.ts')).toBe(false);
+    expect(byLower.has('2026/11/30')).toBe(false);
+    expect(byLower.has('127.0.0.1')).toBe(false);
+    expect(byLower.has('input/output')).toBe(false);
+    expect(byLower.has('application/json')).toBe(false);
+
+    // Category 3: quoted phrases (contraction-safe, JSON boilerplate excluded)
+    expect(byLower.get('auth token flow')?.entity_type).toBe('topic');
+    expect(byLower.get('project phoenix')?.entity_type).toBe('topic');
+    expect(byLower.has('project_id')).toBe(false);
+    expect(byLower.has('neuralbrain')).toBe(false);
+    expect(byLower.has('ok')).toBe(false);
+    expect(byLower.has('---')).toBe(false);
+    expect(Array.from(byLower.keys()).some((k) => k.startsWith('t break'))).toBe(false);
+
+    // Category 4: tools
+    expect(byLower.get('@modelcontextprotocol/sdk')?.entity_type).toBe('tool');
+    expect(byLower.get('better-sqlite3')?.entity_type).toBe('tool');
+    expect(byLower.get('hybridsearch')?.entity_type).toBe('tool');
+    expect(byLower.get('qdrantclient')?.entity_type).toBe('tool');
+    expect(byLower.has('valueof')).toBe(false);
+    expect(byLower.has('tostring')).toBe(false);
+    expect(byLower.has('undefined')).toBe(false);
+    expect(byLower.has('running')).toBe(false);
+
+    // Category 5: proper nouns
+    expect(byLower.get('alice smith')?.entity_type).toBe('topic');
+    expect(byLower.get('golden gate bridge')?.entity_type).toBe('topic');
+    expect(byLower.get('department of health and human services')?.entity_type).toBe('topic');
+    expect(byLower.has('next monday')).toBe(false);
+    expect(byLower.has('good morning')).toBe(false);
+    expect(Array.from(byLower.keys()).some((k) => k.startsWith('user:'))).toBe(false);
+    expect(Array.from(byLower.keys()).some((k) => k.startsWith('assistant:'))).toBe(false);
+  });
+
+  it('redacts secrets, deduplicates case-insensitively, enforces 2..120 length, and caps at MAX_ENTITIES_PER_OBS', () => {
+    const manyTools = Array.from({ length: 20 }, (_, i) => `customServiceTool${i}Handler`).join(' ');
+    const capped = extractDeterministicEntities({
+      filePath: 'src/app.ts',
+      input: `\`src/app.ts\` \`SRC/APP.TS\` sk-ant-api03-1234567890abcdefghijklmnop ghp_1234567890abcdefghijklmnop "Use sk-ant-api03-1234567890abcdefghijklmnop Safely" ${manyTools}`,
+      output: `"${'A'.repeat(125)} Phrase"`,
+    });
+
+    expect(capped.length).toBe(MAX_ENTITIES_PER_OBS);
+    for (const ent of capped) {
+      expect(ent.name.length).toBeGreaterThanOrEqual(2);
+      expect(ent.name.length).toBeLessThanOrEqual(120);
+      expect(ent.name).not.toContain('sk-ant-');
+      expect(ent.name).not.toContain('ghp_');
+    }
+    const lowerNames = capped.map((e) => e.name.toLowerCase());
+    expect(new Set(lowerNames).size).toBe(lowerNames.length);
+    expect(lowerNames.filter((n) => n === 'src/app.ts')).toHaveLength(1);
+
+    // Explicit filePath containing a secret is redacted via redactSecrets()
+    const pathSecret = extractDeterministicEntities({
+      filePath: 'configs/sk-ant-api03-1234567890abcdefghijklmnop.json',
+    });
+    expect(pathSecret).toEqual([
+      { name: 'configs/[REDACTED_API_KEY].json', entity_type: 'document' },
+    ]);
+  });
+
+  it('extractAndLinkObservationEntities is idempotent, syncs fts_entities, and never calls enqueueForEmbedding', () => {
+    captureObservations([
+      {
+        id: 'obs-det-1',
+        scope: 'project',
+        project_id: 'nb-det',
+        kind: 'tool_call',
+        file_path: 'src/learning/search.ts',
+        input: 'Inspect QdrantClient and "Graph Signal Activation"',
+      },
+    ]);
+
+    const db = getDb();
+    // Clear initial observation queue item so we can prove extractor enqueues nothing
+    db.prepare('DELETE FROM embed_queue').run();
+
+    const obsRow = db.prepare('SELECT * FROM observations WHERE id = ?').get('obs-det-1') as any;
+    const count1 = extractAndLinkObservationEntities(db, obsRow);
+    const count2 = extractAndLinkObservationEntities(db, obsRow);
+
+    expect(count1).toBeGreaterThanOrEqual(3);
+    expect(count2).toBe(count1);
+
+    const entityRows = db
+      .prepare('SELECT id, entity_type, name, metadata_json, embedding FROM entities WHERE project_id = ?')
+      .all('nb-det') as Array<{
+      id: string;
+      entity_type: string;
+      name: string;
+      metadata_json: string | null;
+      embedding: Buffer | null;
+    }>;
+    expect(entityRows).toHaveLength(count1);
+    for (const row of entityRows) {
+      expect(row.metadata_json).toBe('{"source":"deterministic_extractor"}');
+      expect(row.embedding).toBeNull();
+    }
+
+    const edgeRows = db
+      .prepare("SELECT * FROM entity_edges WHERE target_type = 'observation' AND target_id = 'obs-det-1'")
+      .all() as Array<{ relation: string }>;
+    expect(edgeRows).toHaveLength(count1);
+    for (const edge of edgeRows) {
+      expect(edge.relation).toBe('mentions');
+    }
+
+    // FTS5 trigger synced fts_entities automatically
+    const ftsHit = db
+      .prepare("SELECT record_id FROM fts_entities WHERE fts_entities MATCH 'QdrantClient'")
+      .all();
+    expect(ftsHit.length).toBeGreaterThanOrEqual(1);
+
+    // Critical invariant: no embed_queue entries created for extracted entities
+    expect(getPendingEmbedCount('live')).toBe(0);
+  });
+
+  it('survives 50KB adversarial ReDoS payloads well under 20ms', () => {
+    const adversarialPayloads: Array<{
+      filePath?: string;
+      input?: string;
+      output?: string;
+    }> = [
+      { input: 'a/'.repeat(25_000), output: 'x.y.z.'.repeat(8_000) },
+      { input: "'".repeat(50_000), output: '"'.repeat(50_000) },
+      { input: '`' + 'A'.repeat(50_000), output: 'Word '.repeat(10_000) },
+      { input: 'https://example.com/'.repeat(2_500), output: 'camelCaseToken'.repeat(3_500) },
+      {
+        input: 'Alpha Beta '.repeat(4_500),
+        output: `don't won't can't shouldn't ${'a'.repeat(50_000)}`,
+      },
+      {
+        filePath: '-----BEGIN PRIVATE KEY----- '.repeat(1_800),
+        input: '-----BEGIN PRIVATE KEY----- '.repeat(1_800),
+      },
+    ];
+
+    expect(MAX_EXTRACT_INPUT_CHARS).toBe(8_000);
+    // Warm up regex compilation / JIT before measuring under parallel Jest worker load
+    extractDeterministicEntities({ filePath: 'src/app.ts', input: 'Warmup "Topic Name" QdrantClient' });
+
+    const measureMinOf3 = <T>(fn: () => T): { result: T; minMs: number } => {
+      let minMs = Number.POSITIVE_INFINITY;
+      let result!: T;
+      for (let i = 0; i < 3; i++) {
+        const start = performance.now();
+        result = fn();
+        const elapsed = performance.now() - start;
+        if (elapsed < minMs) minMs = elapsed;
+      }
+      return { result, minMs };
+    };
+
+    for (const payload of adversarialPayloads) {
+      const { result: out, minMs } = measureMinOf3(() => extractDeterministicEntities(payload));
+      expect(Array.isArray(out)).toBe(true);
+      expect(minMs).toBeLessThan(20);
+    }
+  });
+
+  it('wires deterministic extraction into drainEmbedQueue for both BRAIN_EMBED=none and hybrid modes without leaving remaining queue items', async () => {
+    // 1. BRAIN_EMBED=none mode
+    captureObservations([
+      {
+        id: 'obs-drain-bm25',
+        scope: 'project',
+        project_id: 'nb-drain-bm25',
+        kind: 'prompt',
+        input: 'Optimize PostgreSQL queries inside src/lib/db.ts using @neuralbrain/core.',
+      },
+    ]);
+
+    const bm25Drain = await drainEmbedQueue({ target: 'live', batchSize: 10 });
+    expect(bm25Drain).toEqual({ processed: 1, failed: 0, remaining: 0 });
+    expect(getPendingEmbedCount('live')).toBe(0);
+
+    const db = getDb();
+    const bm25Ents = db
+      .prepare('SELECT name, entity_type FROM entities WHERE project_id = ?')
+      .all('nb-drain-bm25') as Array<{ name: string; entity_type: string }>;
+    expect(bm25Ents.some((e) => e.name === 'src/lib/db.ts' && e.entity_type === 'document')).toBe(true);
+    expect(bm25Ents.some((e) => e.name === 'PostgreSQL' && e.entity_type === 'tool')).toBe(true);
+
+    // 2. Hybrid mode
+    process.env.BRAIN_EMBED = 'local';
+    process.env.BRAIN_EMBED_MODEL = 'nomic';
+    process.env.BRAIN_EMBED_DIM = '4';
+    resetDb();
+    verifyOrCreateStoreMeta();
+    setCustomEmbedder(async () => [1, 0, 0, 0]);
+
+    captureObservations([
+      {
+        id: 'obs-drain-hybrid',
+        scope: 'project',
+        project_id: 'nb-drain-hybrid',
+        kind: 'tool_call',
+        file_path: 'src/learning/embedWorker.ts',
+        input: 'Check "Vector Index Sync" with QdrantClient',
+      },
+    ]);
+
+    const hybridDrain = await drainEmbedQueue({ target: 'live', batchSize: 10 });
+    expect(hybridDrain).toEqual({ processed: 1, failed: 0, remaining: 0 });
+    expect(getPendingEmbedCount('live')).toBe(0);
+
+    const db2 = getDb();
+    const hybridEnts = db2
+      .prepare('SELECT name FROM entities WHERE project_id = ?')
+      .all('nb-drain-hybrid') as Array<{ name: string }>;
+    expect(hybridEnts.map((e) => e.name)).toContain('src/learning/embedWorker.ts');
+    expect(hybridEnts.map((e) => e.name)).toContain('QdrantClient');
+
+    // 3. Invalid scope guard returns 0 cleanly without violating entities CHECK constraint
+    expect(
+      extractAndLinkObservationEntities(db2, {
+        id: 'obs-bad-scope',
+        scope: 'project',
+        project_id: null,
+        input: 'src/app.ts',
+      })
+    ).toBe(0);
+
+    // 4. Extraction failure is isolated inside drainEmbedQueue and never blocks embedding
+    captureObservations([
+      {
+        id: 'obs-drain-err-iso',
+        scope: 'project',
+        project_id: 'nb-drain-hybrid',
+        kind: 'prompt',
+        input: 'Check src/app.ts during simulated extractor error',
+      },
+    ]);
+    const spy = jest
+      .spyOn(deterministicExtractor, 'extractAndLinkObservationEntities')
+      .mockImplementation(() => {
+        throw new Error('simulated extractor error');
+      });
+    try {
+      const isolatedDrain = await drainEmbedQueue({ target: 'live', batchSize: 10 });
+      expect(isolatedDrain).toEqual({ processed: 1, failed: 0, remaining: 0 });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('activates Signal 3 multi-entity match boost so candidates matching 2+ query entities outrank single-entity candidates', async () => {
+    const db = getDb();
+
+    // Two observations whose raw text does NOT contain the entity names directly,
+    // so discovery & ranking come cleanly from Signal 3 entity_edges 1-hop expansion.
+    captureObservations([
+      {
+        id: 'obs-multi-entity',
+        scope: 'project',
+        project_id: 'nb-multi',
+        kind: 'tool_call',
+        input: 'migration step alpha',
+        output: 'completed step alpha',
+      },
+      {
+        id: 'obs-single-entity',
+        scope: 'project',
+        project_id: 'nb-multi',
+        kind: 'tool_call',
+        input: 'migration step beta',
+        output: 'completed step beta',
+      },
+    ]);
+
+    db.prepare(`
+      INSERT INTO entities (id, scope, project_id, entity_type, name)
+      VALUES
+        ('ent_pg', 'project', 'nb-multi', 'tool', 'PostgreSQL'),
+        ('ent_phx', 'project', 'nb-multi', 'topic', 'Project Phoenix')
+    `).run();
+
+    db.prepare(`
+      INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation)
+      VALUES
+        ('edge_m1', 'entity', 'ent_pg', 'observation', 'obs-multi-entity', 'mentions'),
+        ('edge_m2', 'entity', 'ent_phx', 'observation', 'obs-multi-entity', 'mentions'),
+        ('edge_s1', 'entity', 'ent_pg', 'observation', 'obs-single-entity', 'mentions')
+    `).run();
+
+    const searchRes = await hybridSearch({
+      q: 'PostgreSQL Project Phoenix',
+      project_id: 'nb-multi',
+      record_types: ['observation'],
+      limit: 5,
+    });
+
+    expect(searchRes.results.map((r) => r.id)).toEqual(['obs-multi-entity', 'obs-single-entity']);
+    expect(searchRes.results[0].score).toBeGreaterThan(searchRes.results[1].score);
+    expect(searchRes.results[0].matched_entities).toEqual(
+      expect.arrayContaining(['PostgreSQL', 'Project Phoenix'])
+    );
+    expect(searchRes.results[1].matched_entities).toEqual(['PostgreSQL']);
+  });
+
+  it('suppresses stop-entities when corpus >= 20 and degree > 30%, while keeping small corpora and <= 30% entities', async () => {
+    expect(STOP_ENTITY_MAX_RATIO).toBe(0.3);
+    expect(STOP_ENTITY_MIN_CORPUS).toBe(20);
+
+    // 1. Small corpus (< 20): high-degree entity (8 / 10 = 80%) is NOT suppressed
+    const smallObs = Array.from({ length: 10 }, (_, i) => ({
+      id: `obs-small-${i}`,
+      scope: 'project' as const,
+      project_id: 'nb-stop-small',
+      kind: 'tool_call' as const,
+      input: `generic worker step ${i}`,
+    }));
+    captureObservations(smallObs);
+
+    const db = getDb();
+    db.prepare(`
+      INSERT INTO entities (id, scope, project_id, entity_type, name)
+      VALUES ('ent_small_hub', 'project', 'nb-stop-small', 'tool', 'HyperHubSmall')
+    `).run();
+    for (let i = 0; i < 8; i++) {
+      db.prepare(`
+        INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation)
+        VALUES (?, 'entity', 'ent_small_hub', 'observation', ?, 'mentions')
+      `).run(`edge_sm_${i}`, `obs-small-${i}`);
+    }
+
+    const smallRes = await hybridSearch({
+      q: 'HyperHubSmall',
+      project_id: 'nb-stop-small',
+      record_types: ['observation'],
+      limit: 10,
+    });
+    expect(smallRes.results.length).toBe(8);
+    expect(smallRes.results[0].matched_entities).toContain('HyperHubSmall');
+
+    // 2. Large corpus (>= 20): stop-entity (> 30% degree: 8/20 = 40%) is dropped;
+    //    specific entity (<= 30% degree: 3/20 = 15%) is preserved.
+    const largeObs = Array.from({ length: 20 }, (_, i) => ({
+      id: `obs-large-${i}`,
+      scope: 'project' as const,
+      project_id: 'nb-stop-large',
+      kind: 'tool_call' as const,
+      input: `routine telemetry entry ${i}`,
+    }));
+    captureObservations(largeObs);
+
+    db.prepare(`
+      INSERT INTO entities (id, scope, project_id, entity_type, name)
+      VALUES
+        ('ent_stop_hub', 'project', 'nb-stop-large', 'tool', 'GlobalLoggerHub'),
+        ('ent_specific', 'project', 'nb-stop-large', 'tool', 'RareCircuitBreaker')
+    `).run();
+
+    for (let i = 0; i < 8; i++) {
+      db.prepare(`
+        INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation)
+        VALUES (?, 'entity', 'ent_stop_hub', 'observation', ?, 'mentions')
+      `).run(`edge_hub_${i}`, `obs-large-${i}`);
+    }
+    for (let i = 10; i < 13; i++) {
+      db.prepare(`
+        INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation)
+        VALUES (?, 'entity', 'ent_specific', 'observation', ?, 'mentions')
+      `).run(`edge_spec_${i}`, `obs-large-${i}`);
+    }
+
+    // Stop-entity alone yields 0 results because all seeds are filtered out before expansion
+    const hubOnlyRes = await hybridSearch({
+      q: 'GlobalLoggerHub',
+      project_id: 'nb-stop-large',
+      record_types: ['observation'],
+      limit: 10,
+    });
+    expect(hubOnlyRes.results).toEqual([]);
+
+    // Mixed query: GlobalLoggerHub dropped, RareCircuitBreaker kept -> surfaces obs-large-10..12 only
+    const mixedRes = await hybridSearch({
+      q: 'GlobalLoggerHub RareCircuitBreaker',
+      project_id: 'nb-stop-large',
+      record_types: ['observation'],
+      limit: 10,
+    });
+    expect(mixedRes.results.map((r) => r.id).sort()).toEqual([
+      'obs-large-10',
+      'obs-large-11',
+      'obs-large-12',
+    ]);
+    for (const r of mixedRes.results) {
+      expect(r.matched_entities).toEqual(['RareCircuitBreaker']);
+    }
+  });
+});
