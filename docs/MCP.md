@@ -48,10 +48,10 @@ file_path         string   "what do we know about this file?"
 include_sources   boolean  default false (summary source provenance)
 sources_limit     integer  default 20 (1..100)
 sources_offset    integer  default 0
-min_score         number   optional minimum final relevance score (>= 0) for abstention / floor pruning
+min_score         number   optional minimum fused RRF relevance score (>= 0, typical scale ~0.01-0.05 e.g. 0.015; do not pass cosine-scale thresholds like 0.5)
 score_cliff_ratio number   optional relative cutoff in (0, 1] against top-1 score
 min_results       integer  optional floor count (>= 0, default 0) preserved under floor/cliff pruning when candidates exist
-max_tokens        integer  optional token budget (1..1000000) for greedy packing; adds tokens_used & truncated_by_budget
+max_tokens        integer  optional token budget (1..1000000) for greedy packing; tokens_used is an approximate content-text estimate (~chars/4 over snippets/fields/claims/sources, excluding JSON envelope/metadata keys)
 limit             integer  default 10 (1..100)
 ```
 

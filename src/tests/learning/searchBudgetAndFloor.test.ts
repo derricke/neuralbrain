@@ -38,9 +38,10 @@ describe('Relevance Score Floor & Token-Budgeted Retrieval', () => {
       record_type: 'observation',
       score: 1,
       snippet: 'a'.repeat(41),
-      record: { input: 'x'.repeat(10), output: 'y'.repeat(10) },
+      record: { input: 'x'.repeat(10), output: 'y'.repeat(10), condensed_text: 'z'.repeat(8) },
     };
-    expect(estimateSearchItemTokens(obsSnippetItem)).toBe(11);
+    // 41 (snippet) + 21 (input + '\n' + output) + 8 (condensed_text) = 70 chars -> ceil(70 / 4) = 18
+    expect(estimateSearchItemTokens(obsSnippetItem)).toBe(18);
 
     const obsIoFallbackItem: SearchResultItem = {
       id: 'obs-2',
@@ -58,7 +59,8 @@ describe('Relevance Score Floor & Token-Budgeted Retrieval', () => {
       snippet: 'short',
       record: { input: 'a'.repeat(400), output: null },
     };
-    expect(estimateSearchItemTokens(obsRawLargeItem)).toBe(100);
+    // 5 ('short') + 400 = 405 chars -> ceil(405 / 4) = 102
+    expect(estimateSearchItemTokens(obsRawLargeItem)).toBe(102);
 
     const noteItem: SearchResultItem = {
       id: 'note-1',
@@ -90,6 +92,20 @@ describe('Relevance Score Floor & Token-Budgeted Retrieval', () => {
     };
     // 12 + 1 + 12 = 25 chars -> 7 tokens
     expect(estimateSearchItemTokens(summaryItem)).toBe(7);
+
+    const summaryWithSourcesItem: SearchResultItem = {
+      ...summaryItem,
+      sources: [
+        {
+          record_id: 'obs-src-1',
+          record_type: 'observation',
+          title: 'read_file: a.ts',
+          preview: 'read a.ts',
+        },
+      ],
+    };
+    // 25 (claims) + 15 (title) + 9 (preview) + 9 (record_id) = 58 chars -> ceil(58 / 4) = 15
+    expect(estimateSearchItemTokens(summaryWithSourcesItem)).toBe(15);
 
     const entityItem: SearchResultItem = {
       id: 'ent-1',
@@ -774,19 +790,71 @@ describe('Relevance Score Floor & Token-Budgeted Retrieval', () => {
       VALUES ('clm_huge', 'sum_huge', ?, 0)
     `).run(`Beacon pool ${'verbose claim context '.repeat(40)}`);
 
-    // sum_small claim is 24 chars = 6 tokens; sum_huge is > 200 tokens.
-    // Even with include_sources: true, packing runs before source hydration so max_tokens: 15 fits sum_small and attaches its source.
-    const res = await hybridSearch({
+    // sum_small claim is 24 chars + attached source (title 19 + preview 13 + record_id 13 = 45) => 69 chars = 18 tokens.
+    // Source attachment runs before max_tokens packing so attached sources count toward tokens_used.
+    const overSourceBudgetRes = await hybridSearch({
       q: 'Beacon pool',
       project_id: 'nb-sum-pack',
       record_types: ['summary'],
       include_sources: true,
       max_tokens: 15,
     });
-    expect(res.results.map((r) => r.id)).toEqual(['sum_small']);
-    expect(res.results[0].sources).toHaveLength(1);
-    expect(res.results[0].sources?.[0].record_id).toBe('obs_sum_src_1');
-    expect(res.tokens_used).toBe(6);
-    expect(res.truncated_by_budget).toBe(true);
+    expect(overSourceBudgetRes.results).toEqual([]);
+    expect(overSourceBudgetRes.tokens_used).toBe(0);
+    expect(overSourceBudgetRes.truncated_by_budget).toBe(true);
+
+    const fittingRes = await hybridSearch({
+      q: 'Beacon pool',
+      project_id: 'nb-sum-pack',
+      record_types: ['summary'],
+      include_sources: true,
+      max_tokens: 25,
+    });
+    expect(fittingRes.results.map((r) => r.id)).toEqual(['sum_small']);
+    expect(fittingRes.results[0].sources).toHaveLength(1);
+    expect(fittingRes.results[0].sources?.[0].record_id).toBe('obs_sum_src_1');
+    expect(fittingRes.tokens_used).toBe(18);
+    expect(fittingRes.truncated_by_budget).toBe(true);
+
+    // Without include_sources, only claim text (24 chars = 6 tokens) counts so max_tokens: 15 fits sum_small.
+    const noSourcesRes = await hybridSearch({
+      q: 'Beacon pool',
+      project_id: 'nb-sum-pack',
+      record_types: ['summary'],
+      include_sources: false,
+      max_tokens: 15,
+    });
+    expect(noSourcesRes.results.map((r) => r.id)).toEqual(['sum_small']);
+    expect(noSourcesRes.tokens_used).toBe(6);
+
+    // Observation token estimation sums snippet + input/output + condensed_text when present
+    db.prepare(
+      `INSERT INTO observations (id, scope, project_id, kind, tool_name, input, output, condensed_text, created_at)
+       VALUES ('obs_tok_sum', 'project', 'nb-obs-pack', 'tool_call', 'Bash', ?, ?, ?, ?)`
+    ).run(
+      'run beacon_pack_canary migration',
+      'beacon_pack_canary succeeded cleanly',
+      'condensed beacon_pack_canary output',
+      Date.now()
+    );
+    const compactObsRes = await hybridSearch({
+      q: 'beacon_pack_canary',
+      project_id: 'nb-obs-pack',
+      record_types: ['observation'],
+      max_tokens: 500,
+    });
+    const fullObsRes = await hybridSearch({
+      q: 'beacon_pack_canary',
+      project_id: 'nb-obs-pack',
+      record_types: ['observation'],
+      include_full_record: true,
+      max_tokens: 500,
+    });
+    expect(fullObsRes.tokens_used!).toBeGreaterThan(compactObsRes.tokens_used!);
+    const expectedCompactTok = Math.max(
+      1,
+      Math.ceil((compactObsRes.results[0].snippet?.length ?? 0) / 4)
+    );
+    expect(compactObsRes.tokens_used).toBe(expectedCompactTok);
   });
 });

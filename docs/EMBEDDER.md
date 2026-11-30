@@ -242,13 +242,19 @@ Long observations can dilute single-vector cosine similarity when a short releva
 1. **Clean Observation Embed Text (`buildObservationEmbedText`)**:
    - Joins trimmed non-empty `[input, output]` without synthetic wrapper labels (`prompt: `, `input: `, `response: `, `output: `, `tool: `).
    - Prepends `[tool_name file_path]` (or `[tool_name]` / `[file_path]`) only when present, and `[YYYY-MM-DD] ` from `event_at` when valid and not already present at the start of the text.
-   - SQLite `observations` rows remain 100% verbatim and single-row (Rule 2).
+   - SQLite `observations` rows remain **100% verbatim and single-row (Rule 2)** — multi-chunk splitting happens only in memory when building derived Qdrant points.
 
-2. **Overlapping Passage Chunking (`chunkObservationText`)**:
+2. **Overlapping Passage Chunking (`chunkObservationText`) & Rule 2 Centroid Persistence**:
    - Observations `<= 280` characters emit a single Qdrant point (`toQdrantPointId(obs.id)`, `chunk_idx: 0`, `chunk_count: 1`).
    - Observations `> 280` characters are split into sentence/line spans (`150–300` characters per chunk with 1-sentence overlap, capped at `16` chunks preserving chunks `0..14` plus the final tail chunk) and indexed in Qdrant with deterministic point IDs `toQdrantPointId(obs.id + '#c' + chunk.idx)` and payload fields `record_id`, `chunk_idx`, `chunk_start`, `chunk_end`, `chunk_count`, and `text`.
+   - `observations` intentionally stores verbatim source text (plus deterministic additive columns) in SQLite **without** an `embedding` BLOB column ([docs/SCHEMA.md](SCHEMA.md); `EMBEDDING_TABLE_BY_TYPE` omits `observation`). **Rule 2 holds in full:** Qdrant multi-chunk passage points are purely derived projections; `POST /maintenance/reembed` (`startReembed`) reads verbatim `observations` rows from SQLite, deterministically re-chunks them via `buildObservationEmbedText` + `chunkObservationText`, and rebuilds every multi-chunk point in Qdrant without collapsing chunks.
+   - Any `blobTable` record type (`note`, `trajectory`, `summary`, `entity`, `action`) collects vectors in `drainEmbedQueue()` and writes its SQLite `embedding` BLOB once upon record settlement using `computeL2NormalizedMeanVector` (with fallback to chunk `0` when sum norm `<= 1e-12`), rather than overwriting per chunk, while clearing partial chunk state on mid-chunk failure.
 
 3. **Indexed Cleanup & Search Aggregation**:
    - `createQdrantCollectionWithIndexes()` creates a `keyword` payload index on `record_id`.
    - `deleteQdrantPoints()` batches record IDs in slices of `500` and deletes by payload filter `{ filter: { must: [{ key: 'record_id', match: { any: batch } }] } }`, removing single-point and multi-chunk points uniformly.
-   - `hybridSearch()` queries Qdrant with `limit: Math.max(limit * 4, 150)`, aggregates chunks per `(record_type, record_id)` using `max(score)`, and anchors `query_focused` snippet extraction (`formatObservationResult`) onto the highest-scoring chunk's passage via `preferredSpan`.
+   - `hybridSearch()` deduplicates multi-chunk Qdrant hits per distinct `record_id` using `qdrant.searchGroups` (`group_by: 'record_id'`, `group_size: 1`, `limit: Math.max(limit * 4, 150)`) when available, falling back cleanly to `qdrant.search` (`limit: Math.max(limit * 8, 300)` when searching observations), aggregates by `max(score)`, and anchors `query_focused` snippet extraction (`formatObservationResult`) onto the highest-scoring chunk's passage via `preferredSpan`.
+
+### Upgrading Existing Stores (Pre-0.2.0 Data)
+
+- Existing pre-0.2.0 Qdrant points remain single-point vectors embedded with legacy wrapper text until re-embedded; running `POST /maintenance/reembed` (or **Run Atomic Re-embed** in the Dashboard) reads verbatim SQLite rows, rebuilds all multi-chunk Qdrant points for `observations` without collapsing chunks, and refreshes SQLite `embedding` BLOBs for all `blobTable` record types before swapping the collection alias atomically.

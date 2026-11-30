@@ -349,9 +349,22 @@ const DEFAULT_MAX_INJECT_CHARS = 4000;
 const MIN_INJECT_CHARS = 500;
 const MAX_INJECT_CHARS_CAP = 16000;
 const MAX_ACTION_DESC_CHARS = 140;
+const MAX_WARNING_LINE_CHARS = 220;
 const MAX_SESSION_SUMMARY_CHARS = 360;
 const MAX_MEMORY_BODY_CHARS = 180;
 const INJECT_TRUNCATION_TIP = 'Tip: Call brain_search for full details on any memory or action above.';
+
+function neutralizePromptDelimiters(text) {
+  if (text === null || text === undefined) return '';
+  return String(text)
+    .replace(/<\|/g, '< |')
+    .replace(/\|>/g, '| >')
+    .replace(
+      /\[[ \t]{0,16}(system|assistant|user|inst|\/system|\/assistant|\/user|\/inst)[ \t]{0,16}\]/gi,
+      (_match, inner) => `(${inner})`
+    )
+    .replace(/<<[ \t]{0,16}(sys|\/sys)[ \t]{0,16}>>/gi, (_match, inner) => `(${inner})`);
+}
 
 function resolveMaxInjectChars(options = {}) {
   let raw;
@@ -470,10 +483,8 @@ function assembleBudgetedSections(sections, maxChars, itemTruncated) {
   const contentBudget = Math.max(0, maxChars - tipSuffix.length);
   const outBlocks = [];
   let used = 0;
-  let stopped = false;
 
   for (const section of sections) {
-    if (stopped) break;
     const sepCost = outBlocks.length > 0 ? 2 : 0;
 
     if (used + sepCost + section.rawBlock.length <= contentBudget) {
@@ -484,8 +495,8 @@ function assembleBudgetedSections(sections, maxChars, itemTruncated) {
 
     const headerPrefix = section.header ? `${section.header}\n` : '';
     if (used + sepCost + headerPrefix.length >= contentBudget) {
-      stopped = true;
-      break;
+      // Cannot fit even this section's header + 1 char; continue scanning smaller trailing sections
+      continue;
     }
 
     const keptLines = [];
@@ -495,18 +506,15 @@ function assembleBudgetedSections(sections, maxChars, itemTruncated) {
       if (used + sepCost + sectionUsed + prefixCost + line.length <= contentBudget) {
         keptLines.push(line);
         sectionUsed += prefixCost + line.length;
-      } else {
-        const availForLine =
-          contentBudget - used - sepCost - (keptLines.length === 0 ? headerPrefix.length : 1);
-        if (outBlocks.length === 0 && keptLines.length === 0 && availForLine >= 20) {
+      } else if (outBlocks.length === 0 && keptLines.length === 0) {
+        const availForLine = contentBudget - used - sepCost - headerPrefix.length;
+        if (availForLine >= 20) {
           const clipped = compactText(line, availForLine);
           if (clipped) {
             keptLines.push(clipped);
             sectionUsed += headerPrefix.length + clipped.length;
           }
         }
-        stopped = true;
-        break;
       }
     }
 
@@ -515,7 +523,6 @@ function assembleBudgetedSections(sections, maxChars, itemTruncated) {
       outBlocks.push(block);
       used += sepCost + block.length;
     }
-    if (stopped) break;
   }
 
   const body = outBlocks.join('\n\n');
@@ -654,11 +661,12 @@ async function runSessionStart(inputObj = {}, options = {}) {
     let warningsSection = null;
     if (warningsRaw) {
       const wLines = warningsRaw.split('\n').map((l) => l.trim()).filter(Boolean);
-      warningsSection = {
-        header: wLines.length > 1 ? wLines[0] : null,
-        lines: wLines.length > 1 ? wLines.slice(1) : wLines,
-        rawBlock: warningsRaw,
-      };
+      const wHeader = wLines.length > 1 ? wLines[0] : null;
+      const wBodyLines = wLines.length > 1 ? wLines.slice(1) : wLines;
+      const clippedWLines = wBodyLines
+        .map((line) => clipWithFlag(line, MAX_WARNING_LINE_CHARS))
+        .filter(Boolean);
+      warningsSection = makeSection(wHeader, clippedWLines);
     }
 
     const consolidationWarning =
@@ -704,7 +712,10 @@ async function runSessionStart(inputObj = {}, options = {}) {
           (Array.isArray(s.claims) ? s.claims.map((c) => `- ${c.text}`).join('\n') : '') ||
           '';
       }
-      const summaryCapped = clipWithFlag(summarySource, MAX_SESSION_SUMMARY_CHARS);
+      const summaryCapped = clipWithFlag(
+        neutralizePromptDelimiters(summarySource),
+        MAX_SESSION_SUMMARY_CHARS
+      );
       if (summaryCapped) {
         lastSessionSection = makeSection('LAST SESSION SUMMARY:', [summaryCapped]);
       }
@@ -715,11 +726,14 @@ async function runSessionStart(inputObj = {}, options = {}) {
       const lines = [];
       for (const l of data.lessons) {
         if (typeof l === 'string') {
-          const capped = clipWithFlag(l, MAX_MEMORY_BODY_CHARS);
+          const capped = clipWithFlag(neutralizePromptDelimiters(l), MAX_MEMORY_BODY_CHARS);
           if (capped) lines.push(`- ${capped}`);
         } else if (l && typeof l === 'object') {
-          const title = l.title ? compactText(l.title) : '';
-          const body = clipWithFlag(l.content || l.text || l.description || '', MAX_MEMORY_BODY_CHARS);
+          const title = l.title ? compactText(neutralizePromptDelimiters(l.title)) : '';
+          const body = clipWithFlag(
+            neutralizePromptDelimiters(l.content || l.text || l.description || ''),
+            MAX_MEMORY_BODY_CHARS
+          );
           const line =
             title && body
               ? `- ${title}: ${body}`
@@ -733,7 +747,10 @@ async function runSessionStart(inputObj = {}, options = {}) {
       }
       lessonsSection = makeSection('LESSONS:', lines);
     } else if (typeof data.lessons === 'string' && data.lessons.trim()) {
-      const capped = clipWithFlag(data.lessons, MAX_MEMORY_BODY_CHARS);
+      const capped = clipWithFlag(
+        neutralizePromptDelimiters(data.lessons),
+        MAX_MEMORY_BODY_CHARS
+      );
       if (capped) {
         lessonsSection = makeSection('LESSONS:', [capped]);
       }
@@ -745,8 +762,11 @@ async function runSessionStart(inputObj = {}, options = {}) {
       for (const n of data.notes) {
         if (!n || typeof n !== 'object') continue;
         const typeTag = compactText(n.type || 'note') || 'note';
-        const title = n.title ? compactText(n.title) : '';
-        const body = clipWithFlag(n.content || '', MAX_MEMORY_BODY_CHARS);
+        const title = n.title ? compactText(neutralizePromptDelimiters(n.title)) : '';
+        const body = clipWithFlag(
+          neutralizePromptDelimiters(n.content || ''),
+          MAX_MEMORY_BODY_CHARS
+        );
         const label = title ? `${title}: ` : '';
         lines.push(`- [${typeTag}] ${label}${body}`.trim());
       }
@@ -818,7 +838,9 @@ if (require.main === module) {
 
 module.exports = {
   DEFAULT_MAX_INJECT_CHARS,
+  MAX_WARNING_LINE_CHARS,
   compactText,
+  neutralizePromptDelimiters,
   resolveMaxInjectChars,
   runSessionStart,
   readDotEnvValue,

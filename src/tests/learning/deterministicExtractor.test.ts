@@ -16,6 +16,7 @@ import {
 import { verifyOrCreateStoreMeta } from '../../learning/storeMeta';
 import { getPendingEmbedCount } from '../../memory/embedQueueStore';
 import { captureObservations } from '../../memory/observationStore';
+import { runCleanup } from '../../memory/trajectoryStore';
 
 describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
   const originalEnv = { ...process.env };
@@ -451,5 +452,139 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
     for (const r of mixedRes.results) {
       expect(r.matched_entities).toEqual(['RareCircuitBreaker']);
     }
+  });
+
+  it('uses idx_entities_dedup_user, isolates entities by user_id, and prunes dangling entity_edges in runCleanup', async () => {
+    const db = getDb();
+
+    // 1. EXPLAIN QUERY PLAN verifies idx_entities_dedup_user is used for scoped dedup lookup
+    const plan = db
+      .prepare(
+        `
+        EXPLAIN QUERY PLAN
+        SELECT id
+        FROM entities
+        WHERE COALESCE(project_id, '__SCOPE__:' || scope) = ?
+          AND COALESCE(user_id, '') = ?
+          AND entity_type = ?
+          AND lower(name) = ?
+        LIMIT 1
+        `
+      )
+      .all('nb-ent-user', 'alice', 'document', 'src/a.ts') as Array<{ detail: string }>;
+    expect(plan.map((p) => p.detail).join(' ')).toContain('idx_entities_dedup_user');
+
+    // 2. Distinct users get separate entity rows while same-user & null-user observations deduplicate cleanly
+    captureObservations([
+      {
+        id: 'obs-ent-alice-1',
+        scope: 'project',
+        project_id: 'nb-ent-user',
+        user_id: 'alice',
+        kind: 'tool_call',
+        tool_name: 'read_file',
+        file_path: 'src/sharedModule.ts',
+        input: 'Inspect sharedModule.ts `DeployVerifier`',
+      },
+      {
+        id: 'obs-ent-alice-2',
+        scope: 'project',
+        project_id: 'nb-ent-user',
+        user_id: 'alice',
+        kind: 'tool_call',
+        tool_name: 'edit_file',
+        file_path: 'src/sharedModule.ts',
+        input: 'Update sharedModule.ts `DeployVerifier`',
+      },
+      {
+        id: 'obs-ent-bob-1',
+        scope: 'project',
+        project_id: 'nb-ent-user',
+        user_id: 'bob',
+        kind: 'tool_call',
+        tool_name: 'read_file',
+        file_path: 'src/sharedModule.ts',
+        input: 'Bob inspect sharedModule.ts `DeployVerifier`',
+      },
+      {
+        id: 'obs-ent-null-1',
+        scope: 'project',
+        project_id: 'nb-ent-user',
+        user_id: null,
+        kind: 'tool_call',
+        tool_name: 'read_file',
+        file_path: 'src/sharedModule.ts',
+        input: 'Anon inspect sharedModule.ts `DeployVerifier`',
+      },
+      {
+        id: 'obs-ent-null-2',
+        scope: 'project',
+        project_id: 'nb-ent-user',
+        user_id: null,
+        kind: 'tool_call',
+        tool_name: 'edit_file',
+        file_path: 'src/sharedModule.ts',
+        input: 'Anon edit sharedModule.ts `DeployVerifier`',
+      },
+    ]);
+
+    const resDrain = await drainEmbedQueue({ target: 'live', batchSize: 10 });
+    expect(resDrain.processed).toBe(5);
+
+    const verifierEntities = db
+      .prepare(
+        "SELECT id, user_id FROM entities WHERE project_id = 'nb-ent-user' AND name = 'DeployVerifier' ORDER BY COALESCE(user_id, '')"
+      )
+      .all() as Array<{ id: string; user_id: string | null }>;
+    // Expected 3 distinct entities: null, 'alice', and 'bob'
+    expect(verifierEntities).toHaveLength(3);
+    expect(verifierEntities.map((e) => e.user_id)).toEqual([null, 'alice', 'bob']);
+
+    const aliceSearch = await hybridSearch({
+      q: 'DeployVerifier',
+      project_id: 'nb-ent-user',
+      user_id: 'alice',
+      record_types: ['observation'],
+      limit: 10,
+    });
+    expect(aliceSearch.results.map((r) => r.id).sort()).toEqual([
+      'obs-ent-alice-1',
+      'obs-ent-alice-2',
+    ]);
+
+    const bobSearch = await hybridSearch({
+      q: 'DeployVerifier',
+      project_id: 'nb-ent-user',
+      user_id: 'bob',
+      record_types: ['observation'],
+      limit: 10,
+    });
+    expect(bobSearch.results.map((r) => r.id)).toEqual(['obs-ent-bob-1']);
+
+    // 3. runCleanup purges archived observations older than 90 days AND removes dangling entity_edges (both target & source)
+    const veryOld = Math.floor(Date.now() / 1000) - 95 * 86400;
+    db.prepare(`
+      INSERT INTO observations_archive (
+        id, original_observation_id, scope, project_id, kind, tool_name,
+        input, created_at, archived_at
+      ) VALUES ('arc_purge_1', 'obs-purge-90d', 'project', 'nb-ent-user', 'tool_call', 'Bash', 'old cmd', ?, ?)
+    `).run(veryOld - 1000, veryOld);
+
+    db.prepare(`
+      INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation)
+      VALUES
+        ('edge_purge_tgt', 'entity', ?, 'observation', 'obs-purge-90d', 'mentions'),
+        ('edge_purge_src', 'observation', 'obs-purge-90d', 'entity', ?, 'precedes')
+    `).run(verifierEntities[1].id, verifierEntities[1].id);
+
+    const cleanupRes = runCleanup();
+    expect(cleanupRes.observationsDeleted).toBeGreaterThanOrEqual(1);
+
+    const remainingPurgeEdges = db
+      .prepare(
+        "SELECT id FROM entity_edges WHERE source_id = 'obs-purge-90d' OR target_id = 'obs-purge-90d'"
+      )
+      .all();
+    expect(remainingPurgeEdges).toEqual([]);
   });
 });

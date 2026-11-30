@@ -619,7 +619,7 @@ export function extractDeterministicEntities(input: {
 
 /**
  * Extracts deterministic entities from an observation, deduplicates them against `entities`
- * using `idx_entities_dedup`, inserts missing rows directly (FTS5 triggers sync `fts_entities`
+ * using `idx_entities_dedup_user`, inserts missing rows directly (FTS5 triggers sync `fts_entities`
  * without enqueueing embeddings), and links `entity_edges` (`relation = 'mentions'`) idempotently.
  */
 export function extractAndLinkObservationEntities(
@@ -661,8 +661,9 @@ export function extractAndLinkObservationEntities(
       SELECT id
       FROM entities
       WHERE COALESCE(project_id, '__SCOPE__:' || scope) = ?
+        AND COALESCE(user_id, '') = ?
         AND entity_type = ?
-        AND lower(name) = lower(?)
+        AND lower(name) = ?
       LIMIT 1
       `
     );
@@ -684,7 +685,12 @@ export function extractAndLinkObservationEntities(
 
     let linkedCount = 0;
     for (const ent of extracted) {
-      const existing = findExistingStmt.get(dedupScopeKey, ent.entity_type, ent.name) as
+      const existing = findExistingStmt.get(
+        dedupScopeKey,
+        userId ?? '',
+        ent.entity_type,
+        ent.name.toLowerCase()
+      ) as
         | { id: string }
         | undefined;
       let entityId: string;

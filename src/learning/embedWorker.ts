@@ -115,6 +115,42 @@ export function toQdrantPointId(recordId: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
+/**
+ * Computes an L2-normalized mean centroid across chunk embeddings for single-BLOB SQLite persistence.
+ */
+export function computeL2NormalizedMeanVector(vectors: number[][]): number[] {
+  if (vectors.length === 0) return [];
+  if (vectors.length === 1) return vectors[0];
+
+  const dim = vectors[0].length;
+  if (dim === 0) return vectors[0];
+
+  const sum = new Array<number>(dim).fill(0);
+  let usedCount = 0;
+  for (const vec of vectors) {
+    if (!Array.isArray(vec) || vec.length !== dim) continue;
+    usedCount++;
+    for (let i = 0; i < dim; i++) {
+      sum[i] += vec[i];
+    }
+  }
+  if (usedCount === 0) return vectors[0];
+
+  let sumSq = 0;
+  for (let i = 0; i < dim; i++) {
+    sumSq += sum[i] * sum[i];
+  }
+  const norm = Math.sqrt(sumSq);
+  if (norm > 1e-12) {
+    const out = new Array<number>(dim);
+    for (let i = 0; i < dim; i++) {
+      out[i] = sum[i] / norm;
+    }
+    return out;
+  }
+  return vectors[0];
+}
+
 const DELETE_BATCH_SIZE = 500;
 const UPSERT_BATCH_SIZE = 500;
 
@@ -408,6 +444,8 @@ export async function drainEmbedQueue(
     }> = [];
     const expectedChunksByRecord = new Map<string, number>();
     const succeededChunksByRecord = new Map<string, number>();
+    const chunkVectorsByRecord = new Map<string, number[][]>();
+    const queuedQdrantRecordKeys = new Set<string>();
     const settledRecordKeys = new Set<string>();
 
     for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
@@ -684,6 +722,8 @@ export async function drainEmbedQueue(
         for (const pending of slice) {
           if (settledRecordKeys.has(pending.recordKey)) continue;
           settledRecordKeys.add(pending.recordKey);
+          chunkVectorsByRecord.delete(pending.recordKey);
+          queuedQdrantRecordKeys.delete(pending.recordKey);
           qdrantPointsToUpsert = qdrantPointsToUpsert.filter(
             (p) =>
               p.payload.record_id !== pending.item.record_id ||
@@ -696,6 +736,8 @@ export async function drainEmbedQueue(
       const failRecordOnce = (prepared: (typeof preparedItems)[number], errMsg: string): void => {
         if (settledRecordKeys.has(prepared.recordKey)) return;
         settledRecordKeys.add(prepared.recordKey);
+        chunkVectorsByRecord.delete(prepared.recordKey);
+        queuedQdrantRecordKeys.delete(prepared.recordKey);
         qdrantPointsToUpsert = qdrantPointsToUpsert.filter(
           (p) =>
             p.payload.record_id !== prepared.item.record_id ||
@@ -719,24 +761,6 @@ export async function drainEmbedQueue(
         vector: number[]
       ): void => {
         if (settledRecordKeys.has(prepared.recordKey)) return;
-        let queuedForQdrant = false;
-        const blob = serializeEmbedding(vector);
-
-        const blobTable = EMBEDDING_TABLE_BY_TYPE[prepared.item.record_type];
-        if (blobTable) {
-          if (!skipSqliteBlobUpdate) {
-            db.prepare(`UPDATE ${blobTable} SET embedding = ? WHERE id = ?`).run(
-              blob,
-              prepared.item.record_id
-            );
-          } else if (options?.onVectorsComputed) {
-            computedBlobs.push({
-              id: prepared.item.record_id,
-              record_type: prepared.item.record_type,
-              blob,
-            });
-          }
-        }
 
         if (qdrant && vector.length > 0) {
           qdrantPointsToUpsert.push({
@@ -744,7 +768,16 @@ export async function drainEmbedQueue(
             vector,
             payload: { ...prepared.payload, record_id: prepared.item.record_id },
           });
-          queuedForQdrant = true;
+          queuedQdrantRecordKeys.add(prepared.recordKey);
+        }
+
+        if (vector.length > 0) {
+          const existingVectors = chunkVectorsByRecord.get(prepared.recordKey);
+          if (existingVectors) {
+            existingVectors.push(vector);
+          } else {
+            chunkVectorsByRecord.set(prepared.recordKey, [vector]);
+          }
         }
 
         const expectedCount = expectedChunksByRecord.get(prepared.recordKey) ?? 1;
@@ -753,7 +786,31 @@ export async function drainEmbedQueue(
 
         if (nextCount >= expectedCount) {
           settledRecordKeys.add(prepared.recordKey);
-          if (queuedForQdrant) {
+          const sqliteVector = computeL2NormalizedMeanVector(
+            chunkVectorsByRecord.get(prepared.recordKey) ?? []
+          );
+          const blobTable = EMBEDDING_TABLE_BY_TYPE[prepared.item.record_type];
+          if (blobTable && sqliteVector.length > 0) {
+            const blob = serializeEmbedding(sqliteVector);
+            if (!skipSqliteBlobUpdate) {
+              db.prepare(`UPDATE ${blobTable} SET embedding = ? WHERE id = ?`).run(
+                blob,
+                prepared.item.record_id
+              );
+            } else if (options?.onVectorsComputed) {
+              computedBlobs.push({
+                id: prepared.item.record_id,
+                record_type: prepared.item.record_type,
+                blob,
+              });
+            }
+          }
+
+          const hasQdrantChunks = queuedQdrantRecordKeys.has(prepared.recordKey);
+          chunkVectorsByRecord.delete(prepared.recordKey);
+          queuedQdrantRecordKeys.delete(prepared.recordKey);
+
+          if (hasQdrantChunks) {
             pendingQdrantDone.push({
               record_id: prepared.item.record_id,
               record_type: prepared.item.record_type,

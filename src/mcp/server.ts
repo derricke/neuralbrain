@@ -925,7 +925,7 @@ export function createBrainMcpServer(options: BrainMcpServerOptions = {}): McpSe
         .number()
         .min(0)
         .optional()
-        .describe('Optional minimum final relevance score threshold (>= 0); candidates below this floor are pruned before slicing'),
+        .describe('Optional minimum fused RRF relevance score threshold (>= 0, typical scale ~0.01–0.05, e.g. 0.015; do not pass cosine-scale thresholds like 0.5)'),
       score_cliff_ratio: z
         .number()
         .gt(0)

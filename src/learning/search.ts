@@ -156,7 +156,8 @@ export function estimateSearchItemTokens(item: SearchResultItem): number {
     case 'observation': {
       const snippet = typeof item.snippet === 'string' ? item.snippet : '';
       const io = joinNonEmptyTextParts([rec.input, rec.output]);
-      chars = Math.max(snippet.length, io.length);
+      const condensed = typeof rec.condensed_text === 'string' ? rec.condensed_text : '';
+      chars = snippet.length + io.length + condensed.length;
       break;
     }
     case 'note': {
@@ -171,7 +172,18 @@ export function estimateSearchItemTokens(item: SearchResultItem): number {
       const claimsText = Array.isArray(item.claims)
         ? joinNonEmptyTextParts(item.claims.map((c) => c?.text))
         : '';
-      chars = claimsText.length;
+      const sourcesChars = Array.isArray(item.sources)
+        ? item.sources.reduce((sum, s) => {
+            if (!s) return sum;
+            return (
+              sum +
+              (typeof s.title === 'string' ? s.title.length : 0) +
+              (typeof s.preview === 'string' ? s.preview.length : 0) +
+              (typeof s.record_id === 'string' ? s.record_id.length : 0)
+            );
+          }, 0)
+        : 0;
+      chars = claimsText.length + sourcesChars;
       break;
     }
     case 'entity': {
@@ -2343,12 +2355,49 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
               childProjectIds = collectChildProjectIds(db, norm);
             }
             const filter = buildQdrantFilter(params, recordTypes, includeGlobal, childProjectIds);
-            const searchRes = await qdrant.search(alias, {
-              vector: queryVec,
-              limit: Math.max(limit * 4, 150),
-              with_payload: true,
-              ...(filter ? { filter } : {}),
-            });
+            let searchRes: Array<{
+              id: string | number;
+              score?: number;
+              payload?: Record<string, any> | null;
+            }> = [];
+
+            if (
+              recordTypes.includes('observation') &&
+              typeof (qdrant as any).searchGroups === 'function'
+            ) {
+              try {
+                const groupsRes = await (qdrant as any).searchGroups(alias, {
+                  vector: queryVec,
+                  group_by: 'record_id',
+                  group_size: 1,
+                  limit: Math.max(limit * 4, 150),
+                  with_payload: true,
+                  ...(filter ? { filter } : {}),
+                });
+                if (Array.isArray(groupsRes?.groups)) {
+                  searchRes = groupsRes.groups.flatMap((g: any) =>
+                    Array.isArray(g?.hits) ? g.hits : []
+                  );
+                }
+              } catch (groupErr) {
+                logger.warn(
+                  { error: groupErr instanceof Error ? groupErr.message : String(groupErr) },
+                  'qdrant searchGroups failed; falling back to qdrant.search'
+                );
+                searchRes = [];
+              }
+            }
+
+            if (searchRes.length === 0) {
+              searchRes = await qdrant.search(alias, {
+                vector: queryVec,
+                limit: recordTypes.includes('observation')
+                  ? Math.max(limit * 8, 300)
+                  : Math.max(limit * 4, 150),
+                with_payload: true,
+                ...(filter ? { filter } : {}),
+              });
+            }
 
             if (searchRes.length > 0) {
               qdrantReturnedHits = true;
@@ -2824,6 +2873,20 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
     return item;
   });
 
+  if (params.include_sources === true) {
+    const rawLimit = params.sources_limit;
+    const sourcesLimit =
+      typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(Math.trunc(rawLimit), 100))
+        : 20;
+    const rawOffset = params.sources_offset;
+    const sourcesOffset =
+      typeof rawOffset === 'number' && Number.isFinite(rawOffset)
+        ? Math.max(0, Math.trunc(rawOffset))
+        : 0;
+    attachPaginatedSummarySources(db, results, sourcesLimit, sourcesOffset);
+  }
+
   let finalResults = results;
   let tokensUsed: number | undefined;
   let truncatedByBudget: boolean | undefined;
@@ -2844,20 +2907,6 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
     finalResults = packed;
     tokensUsed = used;
     truncatedByBudget = truncated;
-  }
-
-  if (params.include_sources === true) {
-    const rawLimit = params.sources_limit;
-    const sourcesLimit =
-      typeof rawLimit === 'number' && Number.isFinite(rawLimit)
-        ? Math.max(1, Math.min(Math.trunc(rawLimit), 100))
-        : 20;
-    const rawOffset = params.sources_offset;
-    const sourcesOffset =
-      typeof rawOffset === 'number' && Number.isFinite(rawOffset)
-        ? Math.max(0, Math.trunc(rawOffset))
-        : 0;
-    attachPaginatedSummarySources(db, finalResults, sourcesLimit, sourcesOffset);
   }
 
   return {

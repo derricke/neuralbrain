@@ -743,6 +743,11 @@ export function runCleanup(): CleanupResult {
       db.prepare(
         `DELETE FROM embed_queue WHERE record_type = 'observation' AND record_id IN (${origPlaceholders})`
       ).run(...origObsIds);
+      db.prepare(
+        `DELETE FROM entity_edges
+         WHERE (target_type = 'observation' AND target_id IN (${origPlaceholders}))
+            OR (source_type = 'observation' AND source_id IN (${origPlaceholders}))`
+      ).run(...origObsIds, ...origObsIds);
 
       return origObsIds;
     })();

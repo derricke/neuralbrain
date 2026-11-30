@@ -215,11 +215,20 @@ export function isAgentScratchPath(filePath: string): boolean {
   return false;
 }
 
+const HOME_PREFIX_RE =
+  /^(\/home\/[^/]+\/|\/Users\/[^/]+\/|\/mnt\/[A-Za-z]\/Users\/[^/]+\/|[A-Za-z]:\/Users\/[^/]+\/)/;
+
 /**
  * Normalizes a file path and strips `cwd` (at a strict directory boundary)
- * when `filePath` lies beneath `cwd`.
+ * when `filePath` lies beneath `cwd`. When `cwd` is absent or does not match,
+ * home-directory prefixes are stripped either to repo-relative (via `projectId`
+ * basename) or to `~/...`.
  */
-export function formatSessionFilePath(filePath: string, cwd?: string | null): string {
+export function formatSessionFilePath(
+  filePath: string,
+  cwd?: string | null,
+  projectId?: string | null
+): string {
   let normPath = filePath.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
   while (normPath.startsWith('./')) {
     normPath = normPath.slice(2);
@@ -241,7 +250,76 @@ export function formatSessionFilePath(filePath: string, cwd?: string | null): st
     }
   }
 
+  const homeMatch = HOME_PREFIX_RE.exec(normPath);
+  if (homeMatch) {
+    const homePrefix = homeMatch[1];
+    const basename =
+      typeof projectId === 'string' && projectId.trim() !== ''
+        ? projectId.trim().split('/').pop()?.trim() || ''
+        : '';
+    if (basename) {
+      const marker = `/${basename}/`;
+      const markerIdx = normPath.indexOf(marker, homePrefix.length - 1);
+      if (markerIdx !== -1 && markerIdx + marker.length < normPath.length) {
+        return normPath.slice(markerIdx + marker.length);
+      }
+    }
+    const afterHome = normPath.slice(homePrefix.length);
+    return afterHome ? `~/${afterHome}` : '~/';
+  }
+
   return normPath;
+}
+
+const AUTO_ROLLUP_HEAD_RE = /^(\d+) observations \((\d+) errors\)/;
+const AUTO_ROLLUP_FILES_RE = /^\. Files \(\d+\): .+\.$/;
+
+/**
+ * Parses `{ total, errors }` from deterministic auto-rollup session summaries,
+ * returning `null` for agent-authored or non-rollup summaries (linear O(n), ReDoS-free).
+ */
+export function parseAutoRollupCounts(
+  summary: string | null | undefined
+): { total: number; errors: number } | null {
+  if (typeof summary !== 'string') return null;
+  const trimmed = summary.trim();
+  if (!trimmed || trimmed.includes('\n') || trimmed.includes('\r')) return null;
+  if (trimmed === '0 observations recorded.') {
+    return { total: 0, errors: 0 };
+  }
+
+  const head = AUTO_ROLLUP_HEAD_RE.exec(trimmed);
+  if (!head) return null;
+  const total = Number(head[1]);
+  const errors = Number(head[2]);
+  const rest = trimmed.slice(head[0].length);
+  if (rest === '.') {
+    return { total, errors };
+  }
+  if (!rest.endsWith('.')) return null;
+
+  if (rest.startsWith('. Tools: ')) {
+    const afterTools = rest.slice('. Tools: '.length);
+    // Single character before '.' minimum (".+.")
+    if (afterTools.length < 2) return null;
+    const filesIdx = rest.lastIndexOf('. Files (');
+    if (filesIdx !== -1) {
+      // Tools section before ". Files (" must also be non-empty (at least 1 char)
+      if (filesIdx <= '. Tools: '.length) return null;
+      return AUTO_ROLLUP_FILES_RE.test(rest.slice(filesIdx)) ? { total, errors } : null;
+    }
+    return { total, errors };
+  }
+
+  if (rest.startsWith('. Files (')) {
+    return AUTO_ROLLUP_FILES_RE.test(rest) ? { total, errors } : null;
+  }
+
+  return null;
+}
+
+export function isAutoRollupSummary(summary: string | null | undefined): boolean {
+  return parseAutoRollupCounts(summary) !== null;
 }
 
 interface SessionSummaryRollup {
@@ -251,28 +329,35 @@ interface SessionSummaryRollup {
   summary: string;
 }
 
-/**
- * Collect compact deterministic rollup counts, filtered repo-relative files,
- * and summary prose from observations for a session. Never uses an LLM (Rule 1).
- */
-function collectSessionSummaryData(
-  db: ReturnType<typeof getDb>,
-  sessionId: string,
-  cwd?: string | null
-): SessionSummaryRollup {
-  const stats = db
-    .prepare(
-      `
-      SELECT
-        COUNT(*) AS total,
-        COALESCE(SUM(CASE WHEN failed = 1 THEN 1 ELSE 0 END), 0) AS errors
-      FROM observations
-      WHERE session_id = ?
-      `
-    )
-    .get(sessionId) as { total: number; errors: number };
+function normalizeUniqueSessionFiles(
+  filePaths: string[],
+  cwd?: string | null,
+  projectId?: string | null
+): string[] {
+  const fileSet = new Set<string>();
+  for (const rawFile of filePaths) {
+    if (typeof rawFile !== 'string') continue;
+    if (isAgentScratchPath(rawFile)) continue;
+    const formatted = formatSessionFilePath(rawFile, cwd, projectId);
+    if (formatted) {
+      const redacted = redactSecrets(formatted);
+      if (redacted) {
+        fileSet.add(redacted);
+      }
+    }
+  }
+  return Array.from(fileSet).sort();
+}
 
-  if (stats.total === 0) {
+function formatSessionSummaryFromParts(
+  total: number,
+  errors: number,
+  tools: string[],
+  filePaths: string[],
+  cwd?: string | null,
+  projectId?: string | null
+): SessionSummaryRollup {
+  if (total === 0) {
     return {
       total: 0,
       errors: 0,
@@ -281,40 +366,8 @@ function collectSessionSummaryData(
     };
   }
 
-  const toolRows = db
-    .prepare(
-      `
-      SELECT DISTINCT tool_name
-      FROM observations
-      WHERE session_id = ? AND tool_name IS NOT NULL AND tool_name != ''
-      ORDER BY tool_name ASC
-      `
-    )
-    .all(sessionId) as Array<{ tool_name: string }>;
-
-  const fileRows = db
-    .prepare(
-      `
-      SELECT DISTINCT file_path
-      FROM observations
-      WHERE session_id = ? AND file_path IS NOT NULL AND file_path != ''
-      ORDER BY file_path ASC
-      `
-    )
-    .all(sessionId) as Array<{ file_path: string }>;
-
-  const fileSet = new Set<string>();
-  for (const r of fileRows) {
-    if (isAgentScratchPath(r.file_path)) continue;
-    const formatted = formatSessionFilePath(r.file_path, cwd);
-    if (formatted) {
-      fileSet.add(redactSecrets(formatted));
-    }
-  }
-  const files = Array.from(fileSet).sort();
-  const tools = toolRows.map((r) => r.tool_name);
-
-  const parts = [`${stats.total} observations (${stats.errors} errors)`];
+  const files = normalizeUniqueSessionFiles(filePaths, cwd, projectId);
+  const parts = [`${total} observations (${errors} errors)`];
   if (tools.length > 0) {
     const visibleTools = tools.slice(0, MAX_SUMMARY_TOOLS).join(', ');
     const extraTools =
@@ -329,11 +382,78 @@ function collectSessionSummaryData(
   }
 
   return {
-    total: stats.total,
-    errors: stats.errors,
+    total,
+    errors,
     files,
     summary: `${parts.join('. ')}.`,
   };
+}
+
+/**
+ * Collect compact deterministic rollup counts, filtered repo-relative files,
+ * and summary prose from active and archived observations for a session. Never uses an LLM (Rule 1).
+ */
+function collectSessionSummaryData(
+  db: ReturnType<typeof getDb>,
+  sessionId: string,
+  cwd?: string | null,
+  projectId?: string | null
+): SessionSummaryRollup {
+  const stats = db
+    .prepare(
+      `
+      SELECT
+        COUNT(*) AS total,
+        COALESCE(SUM(CASE WHEN failed = 1 THEN 1 ELSE 0 END), 0) AS errors
+      FROM (
+        SELECT failed FROM observations WHERE session_id = ?
+        UNION ALL
+        SELECT failed FROM observations_archive WHERE session_id = ?
+      )
+      `
+    )
+    .get(sessionId, sessionId) as { total: number; errors: number };
+
+  if (stats.total === 0) {
+    return formatSessionSummaryFromParts(0, 0, [], [], cwd, projectId);
+  }
+
+  const toolRows = db
+    .prepare(
+      `
+      SELECT DISTINCT tool_name
+      FROM (
+        SELECT tool_name FROM observations WHERE session_id = ? AND tool_name IS NOT NULL AND tool_name != ''
+        UNION ALL
+        SELECT tool_name FROM observations_archive WHERE session_id = ? AND tool_name IS NOT NULL AND tool_name != ''
+      )
+      ORDER BY tool_name ASC
+      `
+    )
+    .all(sessionId, sessionId) as Array<{ tool_name: string }>;
+
+  const fileRows = db
+    .prepare(
+      `
+      SELECT DISTINCT file_path
+      FROM (
+        SELECT file_path FROM observations WHERE session_id = ? AND file_path IS NOT NULL AND file_path != ''
+        UNION ALL
+        SELECT file_path FROM observations_archive WHERE session_id = ? AND file_path IS NOT NULL AND file_path != ''
+      )
+      ORDER BY file_path ASC
+      `
+    )
+    .all(sessionId, sessionId) as Array<{ file_path: string }>;
+
+  return formatSessionSummaryFromParts(
+    stats.total,
+    stats.errors,
+    toolRows.map((r) => r.tool_name),
+    fileRows.map((r) => r.file_path),
+    cwd,
+    projectId
+  );
 }
 
 function getSessionRaw(db: ReturnType<typeof getDb>, id: string): SessionRecord | undefined {
@@ -360,22 +480,92 @@ function hydrateLiveSessionStats(
           session_id,
           COUNT(*) AS total,
           COALESCE(SUM(CASE WHEN failed = 1 THEN 1 ELSE 0 END), 0) AS errors
-        FROM observations
-        WHERE session_id IN (${placeholders})
+        FROM (
+          SELECT session_id, failed FROM observations WHERE session_id IN (${placeholders})
+          UNION ALL
+          SELECT session_id, failed FROM observations_archive WHERE session_id IN (${placeholders})
+        )
         GROUP BY session_id
         `
       )
-      .all(...batch) as Array<{ session_id: string; total: number; errors: number }>;
+      .all(...batch, ...batch) as Array<{ session_id: string; total: number; errors: number }>;
     for (const r of rows) {
       countsBySessionId.set(r.session_id, { total: r.total, errors: r.errors });
+    }
+  }
+
+  const rollupIdSet = new Set<string>();
+  for (const sess of sessions) {
+    const counts = countsBySessionId.get(sess.id) ?? { total: 0, errors: 0 };
+    if (sess.status === 'active' && counts.total > 0) {
+      rollupIdSet.add(sess.id);
+    } else if (sess.status !== 'active' && isAutoRollupSummary(sess.summary)) {
+      const parsed = parseAutoRollupCounts(sess.summary);
+      if (!parsed || parsed.total !== counts.total || parsed.errors !== counts.errors) {
+        rollupIdSet.add(sess.id);
+      }
+    }
+  }
+
+  const toolsBySession = new Map<string, string[]>();
+  const filesBySession = new Map<string, string[]>();
+  const rollupIds = Array.from(rollupIdSet);
+  for (let i = 0; i < rollupIds.length; i += STATS_BATCH_SIZE) {
+    const batch = rollupIds.slice(i, i + STATS_BATCH_SIZE);
+    const placeholders = batch.map(() => '?').join(',');
+
+    const toolRows = db
+      .prepare(
+        `
+        SELECT DISTINCT session_id, tool_name
+        FROM (
+          SELECT session_id, tool_name FROM observations WHERE session_id IN (${placeholders}) AND tool_name IS NOT NULL AND tool_name != ''
+          UNION ALL
+          SELECT session_id, tool_name FROM observations_archive WHERE session_id IN (${placeholders}) AND tool_name IS NOT NULL AND tool_name != ''
+        )
+        ORDER BY tool_name ASC
+        `
+      )
+      .all(...batch, ...batch) as Array<{ session_id: string; tool_name: string }>;
+    for (const r of toolRows) {
+      const list = toolsBySession.get(r.session_id);
+      if (list) list.push(r.tool_name);
+      else toolsBySession.set(r.session_id, [r.tool_name]);
+    }
+
+    const fileRows = db
+      .prepare(
+        `
+        SELECT DISTINCT session_id, file_path
+        FROM (
+          SELECT session_id, file_path FROM observations WHERE session_id IN (${placeholders}) AND file_path IS NOT NULL AND file_path != ''
+          UNION ALL
+          SELECT session_id, file_path FROM observations_archive WHERE session_id IN (${placeholders}) AND file_path IS NOT NULL AND file_path != ''
+        )
+        ORDER BY file_path ASC
+        `
+      )
+      .all(...batch, ...batch) as Array<{ session_id: string; file_path: string }>;
+    for (const r of fileRows) {
+      const list = filesBySession.get(r.session_id);
+      if (list) list.push(r.file_path);
+      else filesBySession.set(r.session_id, [r.file_path]);
     }
   }
 
   return sessions.map((sess) => {
     const counts = countsBySessionId.get(sess.id) ?? { total: 0, errors: 0 };
     let summary = sess.summary;
-    if (sess.status === 'active' && counts.total > 0) {
-      summary = redactSecrets(collectSessionSummaryData(db, sess.id, sess.cwd).summary);
+    if (rollupIdSet.has(sess.id)) {
+      const computed = formatSessionSummaryFromParts(
+        counts.total,
+        counts.errors,
+        toolsBySession.get(sess.id) ?? [],
+        filesBySession.get(sess.id) ?? [],
+        sess.cwd,
+        sess.project_id
+      );
+      summary = redactSecrets(computed.summary);
     }
     return {
       ...sess,
@@ -405,15 +595,16 @@ export function endSession(
     );
   }
 
-  const rollup = collectSessionSummaryData(db, id, existing.cwd);
+  const rollup = collectSessionSummaryData(db, id, existing.cwd, existing.project_id);
 
   const filesTouched = input.filesTouched ?? input.files_touched;
   let filesTouchedJson = existing.files_touched_json;
   if (Array.isArray(filesTouched)) {
-    const sanitizedFiles = filesTouched
-      .filter((f): f is string => typeof f === 'string')
-      .map((f) => redactSecrets(f.trim()))
-      .filter((f) => f.length > 0);
+    const sanitizedFiles = normalizeUniqueSessionFiles(
+      filesTouched.filter((f): f is string => typeof f === 'string'),
+      existing.cwd,
+      existing.project_id
+    );
     filesTouchedJson = JSON.stringify(sanitizedFiles);
   } else if (rollup.files.length > 0) {
     filesTouchedJson = JSON.stringify(rollup.files);
@@ -666,10 +857,27 @@ export function getSessionReplay(
   };
 }
 
+const LATEST_SESSION_ORDER_BY = `
+  ORDER BY
+    CASE
+      WHEN (handoff_summary_id IS NOT NULL AND trim(handoff_summary_id) != '')
+        OR (
+          summary != '0 observations recorded.'
+          AND summary NOT GLOB '[0-9]* observations ([0-9]* errors)*'
+        )
+      THEN 0
+      ELSE 1
+    END ASC,
+    ended_at DESC,
+    rowid DESC
+  LIMIT 1
+`;
+
 /**
  * Return the most recent ended session with a non-empty summary for a project
  * (falling back through ancestor projects when includeAncestors !== false, or
- * global if no projectId is given), or null if none exists.
+ * global if no projectId is given), preferring handoff/agent-written summaries
+ * ahead of automatic rollups, or null if none exists.
  */
 export function getLatestSessionSummary(
   projectId?: string,
@@ -687,8 +895,7 @@ export function getLatestSessionSummary(
       WHERE project_id = ? AND scope = 'project'
         AND ended_at IS NOT NULL
         AND summary IS NOT NULL AND summary != ''
-      ORDER BY ended_at DESC, rowid DESC
-      LIMIT 1
+      ${LATEST_SESSION_ORDER_BY}
       `
     );
 
@@ -723,8 +930,7 @@ export function getLatestSessionSummary(
       WHERE scope = 'global'
         AND ended_at IS NOT NULL
         AND summary IS NOT NULL AND summary != ''
-      ORDER BY ended_at DESC, rowid DESC
-      LIMIT 1
+      ${LATEST_SESSION_ORDER_BY}
       `
     )
     .get() as SessionRecord | undefined;
