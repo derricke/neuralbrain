@@ -1172,5 +1172,34 @@ describe('Web Operator Dashboard & UI Route Tests', () => {
       expect(htmlRes.text).toContain('id="btnInspectDeadLetters"');
       expect(htmlRes.text).toContain('id="btnClearDeadLetters"');
     });
+
+    it('renders Live Feed SSE markup, styles, EventSource handler, and omits timer-based stats polling', async () => {
+      const [htmlRes, cssRes, jsRes] = await Promise.all([
+        request(app).get('/dashboard'),
+        request(app).get('/dashboard/styles.css'),
+        request(app).get('/dashboard/app.js'),
+      ]);
+
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.text).toContain('id="liveFeedList"');
+      expect(htmlRes.text).toContain('id="btnLiveFeedInfo"');
+      expect(htmlRes.text).toContain('id="liveFeedInfoPopover"');
+      expect(htmlRes.text).toContain('id="liveFeedStatusBadge"');
+      expect(htmlRes.text).toContain('The viewer keeps one SSE connection open');
+
+      expect(cssRes.status).toBe(200);
+      expect(cssRes.text).toContain('.live-feed-info-btn');
+      expect(cssRes.text).toMatch(/\.live-feed-info-btn\s*\{[^}]*cursor:\s*pointer/s);
+      expect(cssRes.text).toContain('.live-feed-popover');
+      expect(cssRes.text).toContain('.live-feed-badge-emerald');
+      expect(cssRes.text).toContain('.live-feed-badge-rose');
+
+      expect(jsRes.status).toBe(200);
+      expect(jsRes.text).toContain("new EventSource('/dashboard/api/events')");
+      expect(jsRes.text).toContain('connectLiveFeed');
+      expect(jsRes.text).toContain('disconnectLiveFeed');
+      expect(jsRes.text).not.toContain('scheduleStatsRefresh');
+      expect(() => new vm.Script(jsRes.text)).not.toThrow();
+    });
   });
 });

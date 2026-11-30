@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import { getDb } from '../lib/db';
 import { logger } from '../lib/logger';
 import { redactSecrets } from '../lib/redactSecrets';
+import { emitBrainEvent } from '../lib/eventBus';
 
 export type DeadLetterSource = 'capture' | 'summarize' | 'consolidate';
 export type DeadLetterReason =
@@ -50,6 +51,19 @@ export function recordDeadLetter(params: {
       },
       'dead letter recorded'
     );
+
+    try {
+      emitBrainEvent({
+        category: 'DEAD LETTER',
+        variant: 'rose',
+        domain: 'dead_letters',
+        message: `[${params.source}/${params.reason}] ${params.producer || 'unknown'}`,
+        project_id: null,
+        record_id: id,
+      });
+    } catch {
+      // Never disrupt dead letter recording
+    }
 
     return id;
   } catch (error) {
@@ -161,5 +175,19 @@ export function clearDeadLetters(filters?: {
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const info = db.prepare(`DELETE FROM dead_letters ${whereClause}`).run(...params);
+  if (info.changes > 0) {
+    try {
+      emitBrainEvent({
+        category: 'DEAD LETTER',
+        variant: 'amber',
+        domain: 'dead_letters',
+        message: `Cleared ${info.changes} dead letter${info.changes === 1 ? '' : 's'}`,
+        project_id: null,
+        record_id: null,
+      });
+    } catch {
+      // Never disrupt dead letter clearing
+    }
+  }
   return { deleted: info.changes };
 }

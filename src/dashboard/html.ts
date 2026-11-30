@@ -250,6 +250,30 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
     <section id="paneOverview" class="tab-pane active" role="tabpanel" aria-labelledby="tabBtnOverview">
       <div id="overviewKpiGrid" class="kpi-grid"></div>
 
+      <!-- Real-Time Live Feed (SSE) -->
+      <div class="card live-feed-card">
+        <div class="card-header live-feed-header">
+          <div class="live-feed-title-wrap">
+            <h2 class="card-title">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
+              </svg>
+              LIVE FEED
+            </h2>
+            <button id="btnLiveFeedInfo" type="button" class="live-feed-info-btn" aria-label="About live updates" aria-expanded="false" aria-controls="liveFeedInfoPopover" title="About live updates">?</button>
+            <div id="liveFeedInfoPopover" class="live-feed-popover hidden" role="dialog" aria-labelledby="liveFeedInfoHeading">
+              <div id="liveFeedInfoHeading" class="live-feed-popover-title">Live updates</div>
+              <p class="live-feed-popover-body">The viewer keeps one SSE connection open and updates every page the moment data changes. Nothing is refreshed on a timer.</p>
+            </div>
+          </div>
+          <span id="liveFeedStatusBadge" class="badge badge-subtle badge-mono live-feed-status-badge">
+            <span class="badge-dot"></span>
+            LIVE: connecting
+          </span>
+        </div>
+        <div id="liveFeedList" class="live-feed-list" role="log" aria-live="polite"></div>
+      </div>
+
       <!-- Scope Breakdown (Rule 4 Visualization) -->
       <div class="card">
         <div class="card-header">

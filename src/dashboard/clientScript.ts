@@ -45,6 +45,237 @@ export const dashboardJs = `
   let isBootstrapRequired = false;
   let isSessionAuthenticated = false;
   let sessionKeyName = '';
+  let authRequiredFlag = true;
+
+  // Real-time SSE Live Feed state
+  const MAX_LIVE_FEED_ROWS = 100;
+  let liveEventSource = null;
+  let liveFeedDebounceTimer = null;
+  let liveFeedTimeTimer = null;
+  const liveFeedEvents = [];
+  const liveFeedSeenSeqs = new Set();
+
+  function formatRelativeAge(isoStr) {
+    if (!isoStr) return 'now';
+    const ms = Date.parse(isoStr);
+    if (Number.isNaN(ms)) return 'now';
+    const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (sec < 45) return 'just now';
+    if (sec < 3600) return Math.floor(sec / 60) + 'm ago';
+    if (sec < 86400) return Math.floor(sec / 3600) + 'h ago';
+    return Math.floor(sec / 86400) + 'd ago';
+  }
+
+  function setLiveFeedStatus(label, variant) {
+    const badge = document.getElementById('liveFeedStatusBadge');
+    if (!badge) return;
+    const safeVariant = ['emerald', 'amber', 'rose', 'subtle'].includes(variant) ? variant : 'subtle';
+    badge.className = 'badge badge-' + safeVariant + ' badge-mono live-feed-status-badge';
+    badge.replaceChildren(
+      el('span', { className: 'badge-dot' }),
+      'LIVE: ' + label
+    );
+  }
+
+  function buildLiveFeedRow(ev) {
+    const safeVariant = ['emerald', 'amber', 'rose', 'neutral'].includes(ev.variant) ? ev.variant : 'neutral';
+    const catText = String(ev.category || 'EVENT').toUpperCase();
+    const msgText = String(ev.message || '');
+    const tsIso = String(ev.timestamp || '');
+    return el(
+      'div',
+      { className: 'live-feed-row', 'data-seq': String(ev.seq || 0) },
+      el('span', { className: 'live-feed-badge live-feed-badge-' + safeVariant }, catText),
+      el('span', { className: 'live-feed-msg', title: msgText, textContent: msgText }),
+      el('span', { className: 'live-feed-time', 'data-ts': tsIso, title: tsIso }, formatRelativeAge(tsIso))
+    );
+  }
+
+  function renderLiveFeed() {
+    const listEl = document.getElementById('liveFeedList');
+    if (!listEl) return;
+    listEl.replaceChildren();
+    if (liveFeedEvents.length === 0) {
+      listEl.appendChild(
+        el('div', { className: 'live-feed-empty' }, 'Waiting for live events...')
+      );
+      return;
+    }
+    for (const ev of liveFeedEvents) {
+      listEl.appendChild(buildLiveFeedRow(ev));
+    }
+  }
+
+  function updateLiveFeedTimestamps() {
+    const nodes = document.querySelectorAll('#liveFeedList .live-feed-time[data-ts]');
+    nodes.forEach((node) => {
+      const ts = node.getAttribute('data-ts');
+      if (ts) node.textContent = formatRelativeAge(ts);
+    });
+  }
+
+  function invalidateCacheForDomain(domain) {
+    swrCache.stats = null;
+    if (domain === 'notes') {
+      swrCache.notes.clear();
+    } else if (domain === 'sessions') {
+      swrCache.sessions.clear();
+    } else if (domain === 'actions') {
+      swrCache.actions.clear();
+    } else if (domain === 'trajectories') {
+      swrCache.trajectories = null;
+    } else if (domain === 'observations') {
+      swrCache.observations = null;
+    } else if (domain === 'summaries') {
+      swrCache.summaries = null;
+    } else if (domain === 'graph') {
+      swrCache.graph.clear();
+    }
+  }
+
+  function scheduleLiveDebouncedRefresh() {
+    if (liveFeedDebounceTimer) {
+      clearTimeout(liveFeedDebounceTimer);
+    }
+    liveFeedDebounceTimer = setTimeout(() => {
+      liveFeedDebounceTimer = null;
+      fetchStats();
+      refreshActiveTab();
+    }, 400);
+  }
+
+  function disconnectLiveFeed() {
+    if (liveEventSource) {
+      try {
+        liveEventSource.close();
+      } catch {
+        // ignore close errors
+      }
+      liveEventSource = null;
+    }
+    if (liveFeedDebounceTimer) {
+      clearTimeout(liveFeedDebounceTimer);
+      liveFeedDebounceTimer = null;
+    }
+    setLiveFeedStatus('paused', 'subtle');
+  }
+
+  function connectLiveFeed() {
+    if (typeof EventSource !== 'function') {
+      setLiveFeedStatus('paused', 'subtle');
+      return;
+    }
+    if (liveEventSource && liveEventSource.readyState !== 2) {
+      return;
+    }
+
+    setLiveFeedStatus('connecting', 'subtle');
+    const es = new EventSource('/dashboard/api/events');
+    liveEventSource = es;
+
+    es.addEventListener('open', () => {
+      if (liveEventSource !== es) return;
+      setLiveFeedStatus('connected', 'emerald');
+    });
+
+    es.addEventListener('snapshot', (e) => {
+      if (liveEventSource !== es) return;
+      try {
+        const rows = JSON.parse(e.data);
+        if (Array.isArray(rows)) {
+          liveFeedEvents.length = 0;
+          liveFeedSeenSeqs.clear();
+          for (const ev of rows.slice(0, MAX_LIVE_FEED_ROWS)) {
+            if (!ev || typeof ev !== 'object') continue;
+            if (typeof ev.seq === 'number') {
+              if (liveFeedSeenSeqs.has(ev.seq)) continue;
+              liveFeedSeenSeqs.add(ev.seq);
+            }
+            liveFeedEvents.push(ev);
+          }
+          renderLiveFeed();
+        }
+      } catch {
+        // ignore malformed snapshot JSON
+      }
+      setLiveFeedStatus('connected', 'emerald');
+    });
+
+    es.addEventListener('brain_event', (e) => {
+      if (liveEventSource !== es) return;
+      try {
+        const ev = JSON.parse(e.data);
+        if (!ev || typeof ev !== 'object') return;
+        if (typeof ev.seq === 'number') {
+          if (liveFeedSeenSeqs.has(ev.seq)) return;
+          liveFeedSeenSeqs.add(ev.seq);
+        }
+        liveFeedEvents.unshift(ev);
+        if (liveFeedEvents.length > MAX_LIVE_FEED_ROWS) {
+          const evicted = liveFeedEvents.splice(MAX_LIVE_FEED_ROWS);
+          for (const oldEv of evicted) {
+            if (oldEv && typeof oldEv.seq === 'number') {
+              liveFeedSeenSeqs.delete(oldEv.seq);
+            }
+          }
+        }
+        renderLiveFeed();
+        invalidateCacheForDomain(ev.domain);
+        scheduleLiveDebouncedRefresh();
+      } catch {
+        // ignore malformed event JSON
+      }
+      setLiveFeedStatus('connected', 'emerald');
+    });
+
+    es.addEventListener('error', () => {
+      if (liveEventSource !== es) return;
+      if (authRequiredFlag && !isSessionAuthenticated && es.readyState === 2) {
+        disconnectLiveFeed();
+        return;
+      }
+      setLiveFeedStatus('reconnecting', 'amber');
+    });
+  }
+
+  function closeLiveFeedInfoPopover() {
+    const btn = document.getElementById('btnLiveFeedInfo');
+    const pop = document.getElementById('liveFeedInfoPopover');
+    if (pop) pop.classList.add('hidden');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+
+  function initLiveFeed() {
+    renderLiveFeed();
+    const infoBtn = document.getElementById('btnLiveFeedInfo');
+    const infoPop = document.getElementById('liveFeedInfoPopover');
+    if (infoBtn && infoPop) {
+      infoBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const isOpen = !infoPop.classList.contains('hidden');
+        if (isOpen) {
+          closeLiveFeedInfoPopover();
+        } else {
+          infoPop.classList.remove('hidden');
+          infoBtn.setAttribute('aria-expanded', 'true');
+        }
+      });
+      infoPop.addEventListener('click', (e) => {
+        e.stopPropagation();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && !infoPop.classList.contains('hidden')) {
+          closeLiveFeedInfoPopover();
+          infoBtn.focus();
+        }
+      });
+    }
+
+    if (!liveFeedTimeTimer) {
+      liveFeedTimeTimer = setInterval(updateLiveFeedTimestamps, 30000);
+    }
+    window.addEventListener('beforeunload', disconnectLiveFeed);
+  }
 
   // Idempotency key generator for safe mutation retries
   function generateIdempotencyKey() {
@@ -84,6 +315,7 @@ export const dashboardJs = `
         if (resp.status === 401 && !url.includes('/dashboard/api/session')) {
           isSessionAuthenticated = false;
           updateAuthStatusUI();
+          disconnectLiveFeed();
         }
         if (resp.status >= 500 && attempt < maxRetries) {
           attempt++;
@@ -108,6 +340,7 @@ export const dashboardJs = `
       if (resp.ok) {
         const data = await resp.json();
         isBootstrapRequired = Boolean(data.bootstrap_required);
+        authRequiredFlag = data.auth_required !== false;
         if (data.authenticated) {
           isSessionAuthenticated = true;
           sessionKeyName = data.session_key_name || 'Active';
@@ -115,6 +348,11 @@ export const dashboardJs = `
           isSessionAuthenticated = false;
         }
         updateAuthStatusUI();
+        if (isSessionAuthenticated || !authRequiredFlag) {
+          connectLiveFeed();
+        } else if (!inMemoryApiKey) {
+          disconnectLiveFeed();
+        }
       }
     } catch {
       // ignore
@@ -4905,7 +5143,17 @@ export const dashboardJs = `
           isSessionAuthenticated = true;
           sessionKeyName = data.name || 'Active';
           isBootstrapRequired = false;
+          try {
+            await apiFetch('/dashboard/api/session', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ key: data.key })
+            });
+          } catch {
+            // ignore cookie sync error
+          }
           updateAuthStatusUI();
+          connectLiveFeed();
 
           showToast(wasBootstrap ? 'Initial operator key claimed.' : 'API key created.', 'emerald', 3000);
           await openApiKeyManagerModal(data);
@@ -4933,6 +5181,7 @@ export const dashboardJs = `
         isSessionAuthenticated = false;
         sessionKeyName = '';
         updateAuthStatusUI();
+        disconnectLiveFeed();
         showToast('Logged out of dashboard session.', 'amber', 3000);
         const apiKeyInput = document.getElementById('inputDashboardApiKey');
         if (apiKeyInput) apiKeyInput.focus();
@@ -7184,6 +7433,7 @@ export const dashboardJs = `
               isBootstrapRequired = false;
               apiKeyInput.value = '';
               updateAuthStatusUI();
+              connectLiveFeed();
               showToast('Authenticated as ' + sessionKeyName + '.', 'emerald', 3000);
               fetchStats();
               refreshActiveTab();
@@ -7218,6 +7468,7 @@ export const dashboardJs = `
       });
     }
 
+    initLiveFeed();
     checkAuthStatus();
     fetchStats();
 
@@ -7227,20 +7478,18 @@ export const dashboardJs = `
       prerenderTab('shortTerm');
     }, 1200);
 
-    // Auto-refresh stats every 30 seconds (chained setTimeout prevents overlapping requests)
-    const scheduleStatsRefresh = () => {
-      setTimeout(async () => {
-        try {
-          await fetchStats();
-        } finally {
-          scheduleStatsRefresh();
-        }
-      }, 30000);
-    };
-    scheduleStatsRefresh();
-
-    // Global click listener to close open dropdowns when clicking outside
+    // Global click listener to close open dropdowns and live-feed info popover when clicking outside
     document.addEventListener('click', (e) => {
+      const infoPop = document.getElementById('liveFeedInfoPopover');
+      const infoBtn = document.getElementById('btnLiveFeedInfo');
+      if (
+        infoPop &&
+        !infoPop.classList.contains('hidden') &&
+        !infoPop.contains(e.target) &&
+        (!infoBtn || !infoBtn.contains(e.target))
+      ) {
+        closeLiveFeedInfoPopover();
+      }
       document.querySelectorAll('.searchable-dropdown.open').forEach((w) => {
         if (!w.contains(e.target)) {
           w.classList.remove('open');

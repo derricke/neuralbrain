@@ -1,6 +1,14 @@
 import crypto from 'crypto';
 import { Router, Request, Response, NextFunction } from 'express';
 import { getDb } from '../lib/db';
+import {
+  BrainLiveEvent,
+  classifyObservationEvent,
+  formatLiveEventMessage,
+  formatObservationEventMessage,
+  getRecentBrainEvents,
+  subscribeBrainEvents,
+} from '../lib/eventBus';
 import { logger } from '../lib/logger';
 import { getSpoolStats } from '../lib/spool';
 import { getAppVersion } from '../lib/version';
@@ -728,5 +736,325 @@ dashboardRouter.delete('/api/dead-letters', checkDashboardCsrf, (req: Request, r
     });
   } catch (err) {
     next(err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Live Event Streaming (SSE)
+// ---------------------------------------------------------------------------
+export const MAX_SSE_CLIENTS = 32;
+const SSE_KEEPALIVE_MS = 25_000;
+
+const activeSseClients = new Set<Response>();
+const sseCleanupByRes = new Map<Response, () => void>();
+
+export function getActiveSseClientCount(): number {
+  return activeSseClients.size;
+}
+
+export function closeAllSseClientsForTesting(): void {
+  for (const res of Array.from(activeSseClients)) {
+    const cleanup = sseCleanupByRes.get(res);
+    if (cleanup) cleanup();
+    try {
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    } catch {
+      // ignore socket shutdown errors during test teardown
+    }
+  }
+  activeSseClients.clear();
+  sseCleanupByRes.clear();
+}
+
+function toIsoTimestamp(raw: unknown): string {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const ms = raw > 1e12 ? raw : raw * 1000;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? new Date(0).toISOString() : d.toISOString();
+  }
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const trimmed = raw.trim();
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      const ms = n > 1e12 ? n : n * 1000;
+      const d = new Date(ms);
+      return Number.isNaN(d.getTime()) ? new Date(0).toISOString() : d.toISOString();
+    }
+    const isoCandidate =
+      /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(trimmed) && !trimmed.includes('T')
+        ? `${trimmed.replace(' ', 'T')}Z`
+        : trimmed;
+    const d = new Date(isoCandidate);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  return new Date(0).toISOString();
+}
+
+function buildSnapshotFromSqlite(limit = 30): BrainLiveEvent[] {
+  const candidates: Array<BrainLiveEvent & { _tsMs: number }> = [];
+  try {
+    const db = getDb();
+
+    const obsRows = db
+      .prepare(
+        `SELECT id, project_id, kind, tool_name, file_path, input, output, failed, created_at
+         FROM observations
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`
+      )
+      .all(limit) as Array<{
+      id: string;
+      project_id: string | null;
+      kind: string | null;
+      tool_name: string | null;
+      file_path: string | null;
+      input: string | null;
+      output: string | null;
+      failed: number;
+      created_at: number;
+    }>;
+
+    for (const row of obsRows) {
+      const classified = classifyObservationEvent(row);
+      const timestamp = toIsoTimestamp(row.created_at);
+      candidates.push({
+        seq: 0,
+        id: `boot_obs_${row.id}`,
+        category: classified.category,
+        variant: classified.variant,
+        domain: 'observations',
+        message: formatLiveEventMessage(formatObservationEventMessage(row), 180),
+        project_id: row.project_id ?? null,
+        record_id: row.id,
+        timestamp,
+        _tsMs: Date.parse(timestamp) || 0,
+      });
+    }
+
+    const sessRows = db
+      .prepare(
+        `SELECT id, project_id, status, started_at, ended_at
+         FROM sessions
+         ORDER BY COALESCE(ended_at, started_at) DESC, rowid DESC
+         LIMIT ?`
+      )
+      .all(limit) as Array<{
+      id: string;
+      project_id: string | null;
+      status: string;
+      started_at: string;
+      ended_at: string | null;
+    }>;
+
+    for (const row of sessRows) {
+      const isRunning = row.status === 'active';
+      const timestamp = toIsoTimestamp(row.ended_at || row.started_at);
+      candidates.push({
+        seq: 0,
+        id: `boot_sess_${row.id}`,
+        category: 'SESSION',
+        variant: isRunning ? 'emerald' : 'neutral',
+        domain: 'sessions',
+        message: formatLiveEventMessage(
+          isRunning
+            ? `Session running: ${row.project_id ?? 'global'}`
+            : `Session ended: ${row.project_id ?? 'global'}`,
+          180
+        ),
+        project_id: row.project_id ?? null,
+        record_id: row.id,
+        timestamp,
+        _tsMs: Date.parse(timestamp) || 0,
+      });
+    }
+
+    const noteRows = db
+      .prepare(
+        `SELECT id, project_id, type, title, created_at, updated_at
+         FROM notes
+         WHERE is_latest = 1
+         ORDER BY updated_at DESC, rowid DESC
+         LIMIT ?`
+      )
+      .all(limit) as Array<{
+      id: string;
+      project_id: string | null;
+      type: string;
+      title: string;
+      created_at: number;
+      updated_at: number;
+    }>;
+
+    for (const row of noteRows) {
+      const timestamp = toIsoTimestamp(row.updated_at || row.created_at);
+      candidates.push({
+        seq: 0,
+        id: `boot_note_${row.id}`,
+        category: 'NOTE',
+        variant: 'emerald',
+        domain: 'notes',
+        message: formatLiveEventMessage(`[${row.type}] ${row.title}`, 180),
+        project_id: row.project_id ?? null,
+        record_id: row.id,
+        timestamp,
+        _tsMs: Date.parse(timestamp) || 0,
+      });
+    }
+
+    const actionRows = db
+      .prepare(
+        `SELECT id, project_id, status, priority, title, created_at, updated_at
+         FROM actions
+         ORDER BY updated_at DESC, rowid DESC
+         LIMIT ?`
+      )
+      .all(limit) as Array<{
+      id: string;
+      project_id: string | null;
+      status: string;
+      priority: string;
+      title: string;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+    for (const row of actionRows) {
+      const timestamp = toIsoTimestamp(row.updated_at || row.created_at);
+      candidates.push({
+        seq: 0,
+        id: `boot_act_${row.id}`,
+        category: 'ACTION',
+        variant: row.status === 'ready' ? 'emerald' : 'amber',
+        domain: 'actions',
+        message: formatLiveEventMessage(`[${row.priority}] ${row.title}`, 180),
+        project_id: row.project_id ?? null,
+        record_id: row.id,
+        timestamp,
+        _tsMs: Date.parse(timestamp) || 0,
+      });
+    }
+
+    const dlRows = db
+      .prepare(
+        `SELECT id, source, reason, producer, created_at
+         FROM dead_letters
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`
+      )
+      .all(limit) as Array<{
+      id: string;
+      source: string;
+      reason: string;
+      producer: string | null;
+      created_at: number;
+    }>;
+
+    for (const row of dlRows) {
+      const timestamp = toIsoTimestamp(row.created_at);
+      candidates.push({
+        seq: 0,
+        id: `boot_dl_${row.id}`,
+        category: 'DEAD LETTER',
+        variant: 'rose',
+        domain: 'dead_letters',
+        message: formatLiveEventMessage(
+          `[${row.source}/${row.reason}] ${row.producer || 'unknown'}`,
+          180
+        ),
+        project_id: null,
+        record_id: row.id,
+        timestamp,
+        _tsMs: Date.parse(timestamp) || 0,
+      });
+    }
+  } catch {
+    return [];
+  }
+
+  candidates.sort((a, b) => b._tsMs - a._tsMs);
+  return candidates.slice(0, limit).map(({ _tsMs: _drop, ...ev }, idx) => ({
+    ...ev,
+    seq: -(idx + 1),
+  }));
+}
+
+// GET /dashboard/api/events: Authenticated Server-Sent Events stream for live dashboard updates
+dashboardRouter.get('/api/events', (req: Request, res: Response) => {
+  if (activeSseClients.size >= MAX_SSE_CLIENTS) {
+    res.status(503).json({
+      error: {
+        code: 'TOO_MANY_STREAMS',
+        message: 'Maximum concurrent live event streams reached',
+      },
+    });
+    return;
+  }
+
+  activeSseClients.add(res);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.status(200);
+  res.flushHeaders?.();
+
+  let cleaned = false;
+  let unsubscribe = () => {};
+  let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (keepaliveTimer) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+    try {
+      unsubscribe();
+    } catch {
+      // ignore
+    }
+    activeSseClients.delete(res);
+    sseCleanupByRes.delete(res);
+    req.off('close', cleanup);
+    res.off('close', cleanup);
+    res.off('error', cleanup);
+  };
+
+  sseCleanupByRes.set(res, cleanup);
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+  res.on('error', cleanup);
+
+  const liveSnapshot = getRecentBrainEvents(30);
+  const snapshot = liveSnapshot.length > 0 ? liveSnapshot : buildSnapshotFromSqlite(30);
+  if (!res.writableEnded && !res.destroyed) {
+    res.write(`event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
+  }
+
+  unsubscribe = subscribeBrainEvents((ev) => {
+    if (cleaned || res.writableEnded || res.destroyed) return;
+    try {
+      res.write(`id: ${ev.seq}\nevent: brain_event\ndata: ${JSON.stringify(ev)}\n\n`);
+    } catch {
+      cleanup();
+    }
+  });
+
+  keepaliveTimer = setInterval(() => {
+    if (cleaned || res.writableEnded || res.destroyed) {
+      cleanup();
+      return;
+    }
+    try {
+      res.write(': keepalive\n\n');
+    } catch {
+      cleanup();
+    }
+  }, SSE_KEEPALIVE_MS);
+  if (typeof keepaliveTimer.unref === 'function') {
+    keepaliveTimer.unref();
   }
 });

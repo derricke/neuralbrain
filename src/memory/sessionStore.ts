@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { getDb } from '../lib/db';
+import { emitBrainEvent } from '../lib/eventBus';
 import { redactSecrets } from '../lib/redactSecrets';
 import {
   buildHierarchicalScopeSql,
@@ -166,7 +167,20 @@ export function startSession(input: StartSessionInput = {}): SessionRecord {
       `
     ).run(nextScope, nextProjectId, userId, agentId, agentName, cwd, id);
 
-    return getSession(id)!;
+    const reactivated = getSession(id)!;
+    try {
+      emitBrainEvent({
+        category: 'SESSION',
+        variant: 'emerald',
+        domain: 'sessions',
+        message: `Session running: ${reactivated.project_id ?? 'global'}`,
+        project_id: reactivated.project_id,
+        record_id: reactivated.id,
+      });
+    } catch {
+      // Never disrupt session writes
+    }
+    return reactivated;
   }
 
   db.prepare(
@@ -176,7 +190,20 @@ export function startSession(input: StartSessionInput = {}): SessionRecord {
     `
   ).run(id, scoped.scope, scoped.projectId, userId, agentId, agentName, cwd);
 
-  return getSession(id)!;
+  const started = getSession(id)!;
+  try {
+    emitBrainEvent({
+      category: 'SESSION',
+      variant: 'emerald',
+      domain: 'sessions',
+      message: `Session running: ${started.project_id ?? 'global'}`,
+      project_id: started.project_id,
+      record_id: started.id,
+    });
+  } catch {
+    // Never disrupt session writes
+  }
+  return started;
 }
 
 const MAX_SUMMARY_TOOLS = 12;
@@ -632,7 +659,20 @@ export function endSession(
     `
   ).run(status, summary, filesTouchedJson, handoffSummaryId, id);
 
-  return getSession(id)!;
+  const ended = getSession(id)!;
+  try {
+    emitBrainEvent({
+      category: 'SESSION',
+      variant: 'neutral',
+      domain: 'sessions',
+      message: `Session ended: ${ended.project_id ?? 'global'}`,
+      project_id: ended.project_id,
+      record_id: ended.id,
+    });
+  } catch {
+    // Never disrupt session persistence
+  }
+  return ended;
 }
 
 export function getSession(id: string): SessionRecord | undefined {

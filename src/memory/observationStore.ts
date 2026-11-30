@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { getDb } from '../lib/db';
+import { emitBrainEvent, classifyObservationEvent, formatObservationEventMessage } from '../lib/eventBus';
 import { logger } from '../lib/logger';
 import { enqueueForEmbedding } from './embedQueueStore';
 import { recordDeadLetter } from './deadLetterStore';
@@ -226,6 +227,7 @@ export function captureObservations(rawItems: unknown[]): CaptureResult {
   });
 
   const ids: string[] = [];
+  const acceptedItems: ValidatedObservation[] = [];
   if (validItems.length > 0) {
     const db = getDb();
     const insertStmt = db.prepare(`
@@ -311,6 +313,7 @@ export function captureObservations(rawItems: unknown[]): CaptureResult {
         try {
           insertSingle(entry);
           ids.push(entry.item.id);
+          acceptedItems.push(entry.item);
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
           recordDeadLetter({
@@ -329,6 +332,34 @@ export function captureObservations(rawItems: unknown[]): CaptureResult {
     });
 
     batchTx();
+
+    const emitItems = acceptedItems.slice(-20);
+    for (const obs of emitItems) {
+      try {
+        const classified = classifyObservationEvent({
+          failed: obs.failed,
+          kind: obs.kind,
+          tool_name: obs.toolName,
+        });
+        emitBrainEvent({
+          category: classified.category,
+          variant: classified.variant,
+          domain: 'observations',
+          message: formatObservationEventMessage({
+            failed: obs.failed,
+            kind: obs.kind,
+            tool_name: obs.toolName,
+            file_path: obs.filePath,
+            input: obs.input,
+            output: obs.output,
+          }),
+          project_id: obs.projectId,
+          record_id: obs.id,
+        });
+      } catch {
+        // Never disrupt capture persistence
+      }
+    }
   }
 
   return {

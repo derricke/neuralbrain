@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { getDb } from '../lib/db';
+import { emitBrainEvent } from '../lib/eventBus';
 import { normalizeUtcIso } from '../lib/recurrence';
 import {
   buildHierarchicalScopeSql,
@@ -267,6 +268,19 @@ export function createNote(input: CreateNoteInput): NoteWithRelations {
     };
   })();
 
+  try {
+    emitBrainEvent({
+      category: 'NOTE',
+      variant: 'emerald',
+      domain: 'notes',
+      message: `[${result.type}] ${result.title}`,
+      project_id: result.project_id,
+      record_id: result.id,
+    });
+  } catch {
+    // Never disrupt note persistence
+  }
+
   return result;
 }
 
@@ -528,5 +542,18 @@ export function updateNoteScope(
     enqueueForEmbedding(id, 'note');
   })();
 
-  return getNote(id)!;
+  const updated = getNote(id)!;
+  try {
+    emitBrainEvent({
+      category: 'NOTE',
+      variant: 'amber',
+      domain: 'notes',
+      message: `Updated scope (${updated.scope}): ${updated.title}`,
+      project_id: updated.project_id,
+      record_id: updated.id,
+    });
+  } catch {
+    // Never disrupt note scope updates
+  }
+  return updated;
 }

@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { getDb } from '../lib/db';
+import { emitBrainEvent } from '../lib/eventBus';
 import { redactOptional, redactSecrets } from '../lib/redactSecrets';
 import { computeNextOccurrence, normalizeUtcIso, validateRecurrence } from '../lib/recurrence';
 import {
@@ -268,7 +269,7 @@ export function createAction(input: CreateActionInput): ActionRecord {
   const isResolved = status === 'done' || status === 'dismissed';
   const db = getDb();
 
-  return transaction(db, () => {
+  const created = transaction(db, () => {
     db.prepare(
       `
       INSERT INTO actions (
@@ -308,6 +309,21 @@ export function createAction(input: CreateActionInput): ActionRecord {
     enqueueForEmbedding(id, 'action');
     return getAction(id)!;
   })();
+
+  try {
+    emitBrainEvent({
+      category: 'ACTION',
+      variant: 'emerald',
+      domain: 'actions',
+      message: `[${created.priority}] ${created.title}`,
+      project_id: created.project_id,
+      record_id: created.id,
+    });
+  } catch {
+    // Never disrupt action persistence
+  }
+
+  return created;
 }
 
 export function getAction(id: string): ActionRecord | undefined {
@@ -494,7 +510,7 @@ export function updateAction(
 ): ActionRecord | undefined {
   const db = getDb();
 
-  return transaction(db, () => {
+  const updatedResult = transaction(db, () => {
     const existing = getAction(id);
     if (!existing) return undefined;
 
@@ -739,6 +755,22 @@ export function updateAction(
     const updated = getAction(id)!;
     return nextOccurrence ? { ...updated, next_occurrence: nextOccurrence } : updated;
   })();
+
+  if (updatedResult) {
+    try {
+      emitBrainEvent({
+        category: 'ACTION',
+        variant: 'amber',
+        domain: 'actions',
+        message: `Action ${updatedResult.status}: ${updatedResult.title}`,
+        project_id: updatedResult.project_id,
+        record_id: updatedResult.id,
+      });
+    } catch {
+      // Never disrupt action update
+    }
+  }
+  return updatedResult;
 }
 
 /**

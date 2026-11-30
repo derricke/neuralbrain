@@ -83,6 +83,7 @@ function isPathExempt(path: string): boolean {
     path === '/dashboard/styles.css' ||
     path === '/dashboard/app.js' ||
     path === '/dashboard/api/auth-status' ||
+    path === '/dashboard/api/events' ||
     path.startsWith('/capture')
   ) {
     return true;
