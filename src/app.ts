@@ -1096,6 +1096,7 @@ export function createApp(): express.Application {
       includeGlobal: true,
       userId,
       type: ['lesson', 'bug', 'pattern'],
+      prioritizeExact: true,
       limit,
     });
 
@@ -1105,6 +1106,7 @@ export function createApp(): express.Application {
       includeGlobal: true,
       userId,
       type: ['architecture', 'workflow', 'preference', 'fact'],
+      prioritizeExact: true,
       limit,
     });
 

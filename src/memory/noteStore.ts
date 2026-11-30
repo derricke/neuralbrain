@@ -404,6 +404,7 @@ export function listNotes(filters?: {
   concept?: string;
   filePath?: string;
   onlyLatest?: boolean;
+  prioritizeExact?: boolean;
   limit?: number;
   offset?: number;
 }): NoteWithRelations[] {
@@ -467,6 +468,13 @@ export function listNotes(filters?: {
   }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const prioritizeExact = Boolean(filters?.prioritizeExact && normalizedQueryProjectId);
+  const orderByClause = prioritizeExact
+    ? `ORDER BY CASE WHEN n.scope = 'project' AND n.project_id = ? THEN 0 WHEN n.scope = 'project' THEN 1 ELSE 2 END ASC, n.updated_at DESC`
+    : 'ORDER BY n.updated_at DESC';
+  if (prioritizeExact) {
+    params.push(normalizedQueryProjectId);
+  }
   const limit = filters?.limit ?? 50;
   const offset = filters?.offset ?? 0;
   params.push(limit, offset);
@@ -476,7 +484,7 @@ export function listNotes(filters?: {
       SELECT ${NOTE_COLUMNS_ALIASED}
       FROM notes n
       ${whereClause}
-      ORDER BY n.updated_at DESC
+      ${orderByClause}
       LIMIT ? OFFSET ?
     `)
     .all(...params) as NoteRecord[];

@@ -4,6 +4,7 @@ import { getDb, resetDb } from '../../lib/db';
 import { createApp } from '../../app';
 import { verifyOrCreateStoreMeta } from '../../learning/storeMeta';
 import { setCustomEmbedder } from '../../learning/embedding';
+import { listNotes } from '../../memory/noteStore';
 
 describe('HTTP API routes', () => {
   const originalEnv = { ...process.env };
@@ -424,6 +425,115 @@ describe('HTTP API routes', () => {
     expect(
       injectRes.body.due_actions.find((a: any) => a.title === 'Root overdue reminder')?.overdue
     ).toBe(true);
+  });
+
+  it('GET /inject prioritizes exact-project notes and lessons ahead of newer ancestor and global items', async () => {
+    const db = getDb();
+    const createViaApi = async (payload: Record<string, unknown>) => {
+      const res = await request(app)
+        .post('/notes')
+        .set('Authorization', `Bearer ${testApiKey}`)
+        .send(payload)
+        .expect(201);
+      return res.body.id as string;
+    };
+
+    const exactLessonId = await createViaApi({
+      scope: 'project',
+      project_id: 'acme/socials/calendar',
+      type: 'lesson',
+      title: 'Exact calendar lesson',
+      content: 'Use UTC midnight boundaries for calendar rollups.',
+    });
+    const ancestorLessonId = await createViaApi({
+      scope: 'project',
+      project_id: 'acme/socials',
+      type: 'bug',
+      title: 'Ancestor socials bug',
+      content: 'Retry webhook signature check.',
+    });
+    const globalLessonId = await createViaApi({
+      scope: 'global',
+      type: 'pattern',
+      title: 'Global newer pattern',
+      content: 'Always log correlation IDs.',
+    });
+
+    const exactNoteId = await createViaApi({
+      scope: 'project',
+      project_id: 'acme/socials/calendar',
+      type: 'architecture',
+      title: 'Exact calendar architecture',
+      content: 'Calendar worker uses cron queues.',
+    });
+    const ancestorNoteId = await createViaApi({
+      scope: 'project',
+      project_id: 'acme',
+      type: 'workflow',
+      title: 'Ancestor root workflow',
+      content: 'Require QA signoff before release.',
+    });
+    const globalNoteId = await createViaApi({
+      scope: 'global',
+      type: 'fact',
+      title: 'Global newer fact',
+      content: 'Org timezone is UTC.',
+    });
+
+    // Give global and ancestor strictly NEWER updated_at than exact-project notes/lessons
+    const baseTs = Math.floor(Date.now() / 1000);
+    const updStmt = db.prepare('UPDATE notes SET updated_at = ? WHERE id = ?');
+    updStmt.run(baseTs - 100, exactLessonId);
+    updStmt.run(baseTs - 100, exactNoteId);
+    updStmt.run(baseTs + 100, ancestorLessonId);
+    updStmt.run(baseTs + 100, ancestorNoteId);
+    updStmt.run(baseTs + 200, globalLessonId);
+    updStmt.run(baseTs + 200, globalNoteId);
+
+    // Without prioritizeExact, listNotes returns newest updated_at first (global -> ancestor -> exact)
+    const defaultOrdered = listNotes({
+      projectId: 'acme/socials/calendar',
+      includeAncestors: true,
+      includeGlobal: true,
+      type: ['lesson', 'bug', 'pattern'],
+      limit: 5,
+    });
+    expect(defaultOrdered.map((n) => n.id)).toEqual([
+      globalLessonId,
+      ancestorLessonId,
+      exactLessonId,
+    ]);
+
+    // With prioritizeExact: true (used by GET /inject), exact > ancestor/project > global
+    const injectRes = await request(app)
+      .get('/inject?project_id=acme/socials/calendar&limit=5')
+      .set('Authorization', `Bearer ${testApiKey}`)
+      .expect(200);
+
+    expect(injectRes.body.lessons.map((n: any) => n.id)).toEqual([
+      exactLessonId,
+      ancestorLessonId,
+      globalLessonId,
+    ]);
+    expect(injectRes.body.notes.map((n: any) => n.id)).toEqual([
+      exactNoteId,
+      ancestorNoteId,
+      globalNoteId,
+    ]);
+
+    // Even with limit=2, exact-project item never gets crowded out by newer global items
+    const injectTightRes = await request(app)
+      .get('/inject?project_id=acme/socials/calendar&limit=2')
+      .set('Authorization', `Bearer ${testApiKey}`)
+      .expect(200);
+    expect(injectTightRes.body.lessons.map((n: any) => n.id)).toEqual([
+      exactLessonId,
+      ancestorLessonId,
+    ]);
+    expect(injectTightRes.body.notes.map((n: any) => n.id)).toEqual([
+      exactNoteId,
+      ancestorNoteId,
+    ]);
   });
 
   it('supports Entity Graph HTTP CRUD (entities, edges, multi-hop /graph, DELETE) and 3-signal RRF search', async () => {
