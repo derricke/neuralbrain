@@ -43,6 +43,7 @@ const MAX_SOURCE_PREVIEW_CHARS = 160;
 const MAX_ENTITY_SEEDS = 15;
 const MIN_ENTITY_DENSE_SIM = 0.55;
 const RRF_K = 60;
+export const MAX_TOKEN_BUDGET = 1_000_000;
 
 export type QueryKindIntent = 'assistant' | 'tool' | 'general';
 
@@ -102,6 +103,90 @@ function resolveKindWeights(
 
 function cleanOptionalString(v: unknown): string | null {
   return typeof v === 'string' && v.trim() !== '' ? v.trim() : null;
+}
+
+function parseMinScore(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
+    return undefined;
+  }
+  return raw === 0 ? 0 : raw;
+}
+
+function parseScoreCliffRatio(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0 || raw > 1) {
+    return undefined;
+  }
+  return raw;
+}
+
+function parseMinResults(raw: unknown, limit: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
+    return 0;
+  }
+  return Math.min(Math.trunc(raw), limit);
+}
+
+function parseMaxTokens(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return undefined;
+  }
+  const intVal = Math.trunc(raw);
+  if (intVal < 1) {
+    return undefined;
+  }
+  return Math.min(intVal, MAX_TOKEN_BUDGET);
+}
+
+function joinNonEmptyTextParts(parts: unknown[]): string {
+  return parts
+    .filter((v): v is string => typeof v === 'string' && v.length > 0)
+    .join('\n');
+}
+
+/**
+ * Estimates rendered token footprint (~4 chars/token, min 1) for a formatted search result.
+ */
+export function estimateSearchItemTokens(item: SearchResultItem): number {
+  const rec = (item.record ?? {}) as Record<string, unknown>;
+  let chars = 0;
+
+  switch (item.record_type) {
+    case 'observation': {
+      const snippet = typeof item.snippet === 'string' ? item.snippet : '';
+      const io = joinNonEmptyTextParts([rec.input, rec.output]);
+      chars = Math.max(snippet.length, io.length);
+      break;
+    }
+    case 'note': {
+      chars = joinNonEmptyTextParts([rec.title, rec.content]).length;
+      break;
+    }
+    case 'trajectory': {
+      chars = joinNonEmptyTextParts([rec.description, rec.result]).length;
+      break;
+    }
+    case 'summary': {
+      const claimsText = Array.isArray(item.claims)
+        ? joinNonEmptyTextParts(item.claims.map((c) => c?.text))
+        : '';
+      chars = claimsText.length;
+      break;
+    }
+    case 'entity': {
+      chars = joinNonEmptyTextParts([rec.entity_type, rec.name, rec.description]).length;
+      break;
+    }
+    case 'action': {
+      chars = joinNonEmptyTextParts([rec.title, rec.description, rec.blocked_reason]).length;
+      break;
+    }
+    default: {
+      chars = JSON.stringify(rec).length;
+      break;
+    }
+  }
+
+  return Math.max(1, Math.ceil(chars / 4));
 }
 
 function resolveMaxKindShare(
@@ -1963,6 +2048,10 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
   const limit = Number.isFinite(parsedLimit)
     ? Math.min(Math.max(Math.trunc(parsedLimit), 1), 100)
     : 10;
+  const minScore = parseMinScore(params.min_score);
+  const cliffRatio = parseScoreCliffRatio(params.score_cliff_ratio);
+  const minResults = parseMinResults(params.min_results, limit);
+  const maxTokens = parseMaxTokens(params.max_tokens);
   const includeGlobal = params.include_global !== false;
   const includeAncestors = params.include_ancestors !== false;
   const includeChildren = params.include_children === true;
@@ -1989,6 +2078,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
       results: [],
       mode: 'bm25',
       ...(temporalWindowMeta ? { temporal_window: temporalWindowMeta } : {}),
+      ...(maxTokens !== undefined ? { tokens_used: 0, truncated_by_budget: false } : {}),
     };
   }
 
@@ -2238,6 +2328,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
       mode,
       degraded: degradedMessage,
       ...(temporalWindowMeta ? { temporal_window: temporalWindowMeta } : {}),
+      ...(maxTokens !== undefined ? { tokens_used: 0, truncated_by_budget: false } : {}),
     };
   }
 
@@ -2435,8 +2526,20 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
     }
   }
 
-  const matched = candidates.filter((c) => (c.rrfScore ?? 0) > 0);
-  matched.sort((a, b) => (b.rrfScore ?? 0) - (a.rrfScore ?? 0));
+  const matchedAll = candidates.filter((c) => (c.rrfScore ?? 0) > 0);
+  matchedAll.sort((a, b) => (b.rrfScore ?? 0) - (a.rrfScore ?? 0));
+
+  let matched = matchedAll;
+  if ((minScore !== undefined || cliffRatio !== undefined) && matchedAll.length > 0) {
+    const top1 = matchedAll[0].rrfScore ?? 0;
+    const effectiveFloor = Math.max(
+      minScore ?? 0,
+      cliffRatio !== undefined ? top1 * cliffRatio : 0
+    );
+    matched = matchedAll.filter(
+      (c, idx) => idx < minResults || (c.rrfScore ?? 0) >= effectiveFloor
+    );
+  }
 
   const maxKindShare = resolveMaxKindShare(params, recordTypes, intent, limit);
   let sliced: CandidateDoc[];
@@ -2513,6 +2616,28 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
     return item;
   });
 
+  let finalResults = results;
+  let tokensUsed: number | undefined;
+  let truncatedByBudget: boolean | undefined;
+
+  if (maxTokens !== undefined) {
+    const packed: SearchResultItem[] = [];
+    let used = 0;
+    let truncated = false;
+    for (const item of results) {
+      const est = estimateSearchItemTokens(item);
+      if (used + est <= maxTokens) {
+        packed.push(item);
+        used += est;
+      } else {
+        truncated = true;
+      }
+    }
+    finalResults = packed;
+    tokensUsed = used;
+    truncatedByBudget = truncated;
+  }
+
   if (params.include_sources === true) {
     const rawLimit = params.sources_limit;
     const sourcesLimit =
@@ -2524,14 +2649,17 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
       typeof rawOffset === 'number' && Number.isFinite(rawOffset)
         ? Math.max(0, Math.trunc(rawOffset))
         : 0;
-    attachPaginatedSummarySources(db, results, sourcesLimit, sourcesOffset);
+    attachPaginatedSummarySources(db, finalResults, sourcesLimit, sourcesOffset);
   }
 
   return {
-    results,
+    results: finalResults,
     mode,
     degraded: degradedMessage,
     ...(temporalWindowMeta ? { temporal_window: temporalWindowMeta } : {}),
+    ...(tokensUsed !== undefined
+      ? { tokens_used: tokensUsed, truncated_by_budget: truncatedByBudget }
+      : {}),
   };
 }
 

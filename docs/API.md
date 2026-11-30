@@ -122,6 +122,10 @@ and temporal bias/validity adjustments.
     "memory_layer": "procedural",
     "signal_tag": "preference"
   },
+  "min_score": 0.015,
+  "score_cliff_ratio": 0.4,
+  "min_results": 0,
+  "max_tokens": 2000,
   "limit": 10
 }
 ```
@@ -132,6 +136,8 @@ and temporal bias/validity adjustments.
 `observation` results), `record`, and `claims` / `sources`
 for derived rows. When `q` expresses a natural-language or calendar temporal
 window, the response also includes `temporal_window: { start, end, expressions }`.
+When `max_tokens` is provided, the response also includes `tokens_used` and
+`truncated_by_budget`.
 
 - `record_types` supports `'note' | 'trajectory' | 'observation' | 'summary' | 'entity' | 'action'` (default `['note', 'trajectory']`).
 - `reference_date` (optional UTC ISO-8601 timestamp; defaults to server `now`) anchors natural-language temporal query parsing (`"four weeks ago"`, `"in the past two weeks"`, `"last Saturday"`, `"in March"`, `"May 20, 2023"`, `"Q2 2024"`, `"between March and May 2023"`) and `temporal_bias`. When a temporal window is detected, search performs auxiliary SQLite recall over in-window notes/observations and `resolved_dates_json` overlaps, applies a soft cosine temporal boost (`1.22x..1.40x` inside the window, tapering to `1.0x` across a 1x half-width grace zone without hard-dropping out-of-window context), and returns `temporal_window`.
@@ -147,6 +153,8 @@ window, the response also includes `temporal_window: { start, end, expressions }
   never includes `scope='unknown'` — those are surfaced only by an explicit
   `scope: "unknown"` query, which doubles as the repair list.
 - `as_of` filters notes by validity window (`valid_from <= as_of <= valid_until`). Invalid ISO timestamps on `after`/`before`/`as_of`/`reference_date` return `400 SCHEMA_INVALID`.
+- `min_score` (optional finite number `>= 0`), `score_cliff_ratio` (optional finite number in `(0, 1]`), and `min_results` (optional integer `>= 0`, default `0`, clamped to `limit`) control abstention and tail pruning before `max_kind_share` and `limit` slicing. When `min_score` or `score_cliff_ratio` is set and candidates exist, `effectiveFloor = Math.max(min_score ?? 0, score_cliff_ratio ? top1_score * score_cliff_ratio : 0)` and candidate `i` is kept iff `i < min_results || score >= effectiveFloor` (returning `results: []` when nothing qualifies and `min_results === 0`, or when zero candidates exist).
+- `max_tokens` (optional integer in `[1, 1000000]`) greedily packs formatted results in descending relevance order (~`Math.max(1, Math.ceil(chars / 4))` per item), skipping items that would exceed the remaining budget so `tokens_used <= max_tokens` always holds, and populates `tokens_used` and `truncated_by_budget` on the response. Invalid types or out-of-range values on `min_score`, `score_cliff_ratio`, `min_results`, or `max_tokens` return `400 SCHEMA_INVALID`.
 - If `store_meta` mismatches config, this returns `200` with
   `"degraded": "vector search unavailable: <what differs>"` and BM25 + Entity-Graph
   results. **It does not pretend to be healthy and does not silently drop the

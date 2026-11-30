@@ -86,6 +86,14 @@ export interface SearchRequest {
   sources_limit?: number;
   /** Offset into summary sources for pagination when include_sources is true (default 0). */
   sources_offset?: number;
+  /** Minimum final relevance score threshold (>= 0). Candidates below this floor are pruned before slicing. */
+  min_score?: number;
+  /** Relative cutoff ratio in (0, 1] against top-1 score (`effectiveFloor = max(min_score ?? 0, top1 * score_cliff_ratio)`). */
+  score_cliff_ratio?: number;
+  /** Minimum number of results (>= 0, default 0, clamped to limit) preserved under floor/cliff pruning when candidates exist. */
+  min_results?: number;
+  /** Positive integer token budget (>= 1) for greedy descending packing over formatted results. */
+  max_tokens?: number;
   limit?: number;
 }
 
@@ -131,6 +139,10 @@ export interface SearchResponse {
     end: string;
     expressions: string[];
   };
+  /** Estimated tokens consumed by returned results (present whenever `max_tokens` is active). */
+  tokens_used?: number;
+  /** True when at least one formatted result was skipped due to `max_tokens` (present whenever `max_tokens` is active). */
+  truncated_by_budget?: boolean;
 }
 
 export type AgentProvider = string;

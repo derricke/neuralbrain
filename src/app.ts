@@ -54,7 +54,7 @@ import {
   updateAction,
 } from './memory/actionStore';
 import { verifyOrCreateStoreMeta } from './learning/storeMeta';
-import { hybridSearch } from './learning/search';
+import { hybridSearch, MAX_TOKEN_BUDGET } from './learning/search';
 import {
   drainEmbedQueue,
   probeQdrant,
@@ -221,6 +221,34 @@ export function createApp(): express.Application {
   // -------------------------------------------------------------------------
   // Retrieval & Search
   // -------------------------------------------------------------------------
+  function validateSearchBudgetAndFloorParams(body: Record<string, unknown>): string | null {
+    if (body.min_score !== undefined) {
+      const v = body.min_score;
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+        return 'min_score must be a finite number >= 0';
+      }
+    }
+    if (body.score_cliff_ratio !== undefined) {
+      const v = body.score_cliff_ratio;
+      if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || v > 1) {
+        return 'score_cliff_ratio must be a finite number in (0, 1]';
+      }
+    }
+    if (body.min_results !== undefined) {
+      const v = body.min_results;
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+        return 'min_results must be a finite integer >= 0';
+      }
+    }
+    if (body.max_tokens !== undefined) {
+      const v = body.max_tokens;
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > MAX_TOKEN_BUDGET) {
+        return `max_tokens must be a finite integer between 1 and ${MAX_TOKEN_BUDGET}`;
+      }
+    }
+    return null;
+  }
+
   app.post('/search', async (req: Request, res: Response, next: NextFunction) => {
     try {
       if (!req.body || typeof req.body.q !== 'string') {
@@ -228,6 +256,17 @@ export function createApp(): express.Application {
           error: {
             code: 'INVALID_QUERY',
             message: "Missing or invalid query parameter 'q'",
+            trace_id: getCorrelationId(req),
+          },
+        });
+        return;
+      }
+      const validationErr = validateSearchBudgetAndFloorParams(req.body as Record<string, unknown>);
+      if (validationErr) {
+        res.status(400).json({
+          error: {
+            code: 'SCHEMA_INVALID',
+            message: validationErr,
             trace_id: getCorrelationId(req),
           },
         });

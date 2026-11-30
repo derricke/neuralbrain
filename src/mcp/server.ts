@@ -106,6 +106,10 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
     include_sources?: boolean;
     sources_limit?: number;
     sources_offset?: number;
+    min_score?: number;
+    score_cliff_ratio?: number;
+    min_results?: number;
+    max_tokens?: number;
     limit?: number;
   }) => {
     const targetProjectId = args.project_id || defaultProjectId;
@@ -130,6 +134,10 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
       ...(args.max_kind_share !== undefined ? { max_kind_share: args.max_kind_share } : {}),
       ...(args.sources_limit !== undefined ? { sources_limit: args.sources_limit } : {}),
       ...(args.sources_offset !== undefined ? { sources_offset: args.sources_offset } : {}),
+      ...(args.min_score !== undefined ? { min_score: args.min_score } : {}),
+      ...(args.score_cliff_ratio !== undefined ? { score_cliff_ratio: args.score_cliff_ratio } : {}),
+      ...(args.min_results !== undefined ? { min_results: args.min_results } : {}),
+      ...(args.max_tokens !== undefined ? { max_tokens: args.max_tokens } : {}),
       limit: args.limit ?? 10,
     };
     if (targetProjectId) {
@@ -905,6 +913,30 @@ export function createBrainMcpServer(options: BrainMcpServerOptions = {}): McpSe
         .min(0)
         .default(0)
         .describe('Offset into summary sources for pagination when include_sources is true (default 0)'),
+      min_score: z
+        .number()
+        .min(0)
+        .optional()
+        .describe('Optional minimum final relevance score threshold (>= 0); candidates below this floor are pruned before slicing'),
+      score_cliff_ratio: z
+        .number()
+        .gt(0)
+        .max(1)
+        .optional()
+        .describe('Optional relative cutoff ratio in (0, 1] against top-1 hit score (effectiveFloor = max(min_score ?? 0, top1 * score_cliff_ratio))'),
+      min_results: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe('Optional integer floor (>= 0, default 0, clamped to limit) preserving top-N results under min_score / score_cliff_ratio when candidates exist'),
+      max_tokens: z
+        .number()
+        .int()
+        .min(1)
+        .max(1_000_000)
+        .optional()
+        .describe('Optional positive integer token budget (>= 1) for greedy descending packing; returns tokens_used and truncated_by_budget'),
       limit: z.number().int().min(1).max(100).default(10).describe('Maximum number of results to return'),
     },
     async (args) => {

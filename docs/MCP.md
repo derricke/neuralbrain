@@ -47,6 +47,10 @@ file_path         string   "what do we know about this file?"
 include_sources   boolean  default false (summary source provenance)
 sources_limit     integer  default 20 (1..100)
 sources_offset    integer  default 0
+min_score         number   optional minimum final relevance score (>= 0) for abstention / floor pruning
+score_cliff_ratio number   optional relative cutoff in (0, 1] against top-1 score
+min_results       integer  optional floor count (>= 0, default 0) preserved under floor/cliff pruning when candidates exist
+max_tokens        integer  optional token budget (1..1000000) for greedy packing; adds tokens_used & truncated_by_budget
 limit             integer  default 10 (1..100)
 ```
 
@@ -54,7 +58,8 @@ Returns records with `record_type`, `score`, `project_id`, `match_tier`, optiona
 `matched_entities` (for Entity-Graph hits), optional `snippet` (query-focused or
 condensed passage preview with inline `[YYYY-MM-DD]` relative-date annotations on
 `observation` hits), optional top-level `temporal_window` (`{ start, end, expressions }`
-when `q` contains a temporal constraint), and for derived rows `claims` /
+when `q` contains a temporal constraint), optional `tokens_used` and
+`truncated_by_budget` (whenever `max_tokens` is set), and for derived rows `claims` /
 `sources` so the agent can verify a claim against what it cites.
 
 Surfaces `"degraded"` verbatim when vector search is unavailable. An agent must
