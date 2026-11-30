@@ -663,7 +663,7 @@ export function extractAndLinkObservationEntities(
       WHERE COALESCE(project_id, '__SCOPE__:' || scope) = ?
         AND COALESCE(user_id, '') = ?
         AND entity_type = ?
-        AND lower(name) = ?
+        AND lower(name) = lower(?)
       LIMIT 1
       `
     );
@@ -689,7 +689,7 @@ export function extractAndLinkObservationEntities(
         dedupScopeKey,
         userId ?? '',
         ent.entity_type,
-        ent.name.toLowerCase()
+        ent.name
       ) as
         | { id: string }
         | undefined;

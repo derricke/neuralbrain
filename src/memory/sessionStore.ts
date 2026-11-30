@@ -522,13 +522,20 @@ function hydrateLiveSessionStats(
   }
 
   const rollupIdSet = new Set<string>();
+  const parsedBySessionId = new Map<string, { total: number; errors: number } | null>();
   for (const sess of sessions) {
     const counts = countsBySessionId.get(sess.id) ?? { total: 0, errors: 0 };
-    if (sess.status === 'active' && counts.total > 0) {
-      rollupIdSet.add(sess.id);
-    } else if (sess.status !== 'active' && isAutoRollupSummary(sess.summary)) {
-      const parsed = parseAutoRollupCounts(sess.summary);
-      if (!parsed || parsed.total !== counts.total || parsed.errors !== counts.errors) {
+    if (sess.status === 'active') {
+      if (counts.total > 0) {
+        rollupIdSet.add(sess.id);
+      }
+    } else {
+      const parsed = isAutoRollupSummary(sess.summary)
+        ? parseAutoRollupCounts(sess.summary)
+        : null;
+      parsedBySessionId.set(sess.id, parsed);
+      // Only recompute on late-arriving observations; preserve stored rollups/counts after 90-day observation purge
+      if (parsed !== null && (counts.total > parsed.total || counts.errors > parsed.errors)) {
         rollupIdSet.add(sess.id);
       }
     }
@@ -582,6 +589,7 @@ function hydrateLiveSessionStats(
 
   return sessions.map((sess) => {
     const counts = countsBySessionId.get(sess.id) ?? { total: 0, errors: 0 };
+    const parsed = parsedBySessionId.get(sess.id) ?? null;
     let summary = sess.summary;
     if (rollupIdSet.has(sess.id)) {
       const computed = formatSessionSummaryFromParts(
@@ -596,8 +604,10 @@ function hydrateLiveSessionStats(
     }
     return {
       ...sess,
-      observation_count: counts.total,
-      error_count: counts.errors,
+      observation_count:
+        sess.status === 'active' ? counts.total : Math.max(counts.total, parsed?.total ?? 0),
+      error_count:
+        sess.status === 'active' ? counts.errors : Math.max(counts.errors, parsed?.errors ?? 0),
       summary,
     };
   });
@@ -830,7 +840,7 @@ function toIsoTimestamp(ts: number | string): string {
   if (typeof ts === 'number') {
     return new Date(ts * 1000).toISOString();
   }
-  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(ts)) {
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(ts)) {
     return new Date(`${ts.replace(' ', 'T')}Z`).toISOString();
   }
   const parsed = new Date(ts);
@@ -897,27 +907,45 @@ export function getSessionReplay(
   };
 }
 
-const LATEST_SESSION_ORDER_BY = `
-  ORDER BY
-    CASE
-      WHEN (handoff_summary_id IS NOT NULL AND trim(handoff_summary_id) != '')
-        OR (
-          summary != '0 observations recorded.'
-          AND summary NOT GLOB '[0-9]* observations ([0-9]* errors)*'
-        )
-      THEN 0
-      ELSE 1
-    END ASC,
-    ended_at DESC,
-    rowid DESC
-  LIMIT 1
+const HANDOFF_PREFERENCE_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+
+const EXPLICIT_HANDOFF_PREDICATE = `
+  (
+    (handoff_summary_id IS NOT NULL AND trim(handoff_summary_id) != '')
+    OR (
+      summary != '0 observations recorded.'
+      AND summary NOT GLOB '[0-9]* observations ([0-9]* errors)*'
+    )
+  )
 `;
+
+function pickPreferredLatestSession(
+  newestStmt: { get: (...params: unknown[]) => unknown },
+  handoffStmt: { get: (...params: unknown[]) => unknown },
+  ...params: unknown[]
+): SessionRecord | undefined {
+  const newestRow = newestStmt.get(...params) as SessionRecord | undefined;
+  if (!newestRow) return undefined;
+  const handoffRow = handoffStmt.get(...params) as SessionRecord | undefined;
+  if (!handoffRow || handoffRow.id === newestRow.id) return newestRow;
+
+  const newestMs = newestRow.ended_at ? Date.parse(toIsoTimestamp(newestRow.ended_at)) : Number.NaN;
+  const handoffMs = handoffRow.ended_at ? Date.parse(toIsoTimestamp(handoffRow.ended_at)) : Number.NaN;
+  if (
+    Number.isFinite(newestMs) &&
+    Number.isFinite(handoffMs) &&
+    newestMs - handoffMs <= HANDOFF_PREFERENCE_WINDOW_MS
+  ) {
+    return handoffRow;
+  }
+  return newestRow;
+}
 
 /**
  * Return the most recent ended session with a non-empty summary for a project
  * (falling back through ancestor projects when includeAncestors !== false, or
  * global if no projectId is given), preferring handoff/agent-written summaries
- * ahead of automatic rollups, or null if none exists.
+ * within 14 days of recent activity ahead of automatic rollups, or null if none exists.
  */
 export function getLatestSessionSummary(
   projectId?: string,
@@ -929,17 +957,29 @@ export function getLatestSessionSummary(
   if (cleanProject) {
     const norm = normalizeProjectId(cleanProject);
     const targetProject = norm.ok ? norm.projectId : cleanProject;
-    const stmt = db.prepare(
+    const newestStmt = db.prepare(
       `
       SELECT * FROM sessions
       WHERE project_id = ? AND scope = 'project'
         AND ended_at IS NOT NULL
         AND summary IS NOT NULL AND summary != ''
-      ${LATEST_SESSION_ORDER_BY}
+      ORDER BY ended_at DESC, rowid DESC
+      LIMIT 1
+      `
+    );
+    const handoffStmt = db.prepare(
+      `
+      SELECT * FROM sessions
+      WHERE project_id = ? AND scope = 'project'
+        AND ended_at IS NOT NULL
+        AND summary IS NOT NULL AND summary != ''
+        AND ${EXPLICIT_HANDOFF_PREDICATE}
+      ORDER BY ended_at DESC, rowid DESC
+      LIMIT 1
       `
     );
 
-    const exactRow = stmt.get(targetProject) as SessionRecord | undefined;
+    const exactRow = pickPreferredLatestSession(newestStmt, handoffStmt, targetProject);
     if (exactRow) {
       return {
         ...exactRow,
@@ -950,7 +990,7 @@ export function getLatestSessionSummary(
     if (options?.includeAncestors !== false) {
       const ancestors = getProjectAncestors(targetProject).slice(0, -1).reverse();
       for (const ancestor of ancestors) {
-        const ancestorRow = stmt.get(ancestor) as SessionRecord | undefined;
+        const ancestorRow = pickPreferredLatestSession(newestStmt, handoffStmt, ancestor);
         if (ancestorRow) {
           return {
             ...ancestorRow,
@@ -963,16 +1003,27 @@ export function getLatestSessionSummary(
     return null;
   }
 
-  const row = db
-    .prepare(
-      `
-      SELECT * FROM sessions
-      WHERE scope = 'global'
-        AND ended_at IS NOT NULL
-        AND summary IS NOT NULL AND summary != ''
-      ${LATEST_SESSION_ORDER_BY}
-      `
-    )
-    .get() as SessionRecord | undefined;
+  const newestGlobalStmt = db.prepare(
+    `
+    SELECT * FROM sessions
+    WHERE scope = 'global'
+      AND ended_at IS NOT NULL
+      AND summary IS NOT NULL AND summary != ''
+    ORDER BY ended_at DESC, rowid DESC
+    LIMIT 1
+    `
+  );
+  const handoffGlobalStmt = db.prepare(
+    `
+    SELECT * FROM sessions
+    WHERE scope = 'global'
+      AND ended_at IS NOT NULL
+      AND summary IS NOT NULL AND summary != ''
+      AND ${EXPLICIT_HANDOFF_PREDICATE}
+    ORDER BY ended_at DESC, rowid DESC
+    LIMIT 1
+    `
+  );
+  const row = pickPreferredLatestSession(newestGlobalStmt, handoffGlobalStmt);
   return row ? { ...row, match_tier: 'global' } : null;
 }

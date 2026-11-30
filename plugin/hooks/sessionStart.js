@@ -645,18 +645,22 @@ async function runSessionStart(inputObj = {}, options = {}) {
               ? ' [global]'
               : '';
         const timePart = timeLabel ? ` (${timeLabel})` : '';
-        const descBody = a.description ? clipWithFlag(a.description, MAX_ACTION_DESC_CHARS) : '';
+        const descBody = a.description
+          ? clipWithFlag(neutralizePromptDelimiters(a.description), MAX_ACTION_DESC_CHARS)
+          : '';
         const desc = descBody ? `: ${descBody}` : '';
-        return `- ${overdueTag}${prio}${compactText(a.title || '')}${timePart}${tierTag}${desc}`;
+        return `- ${overdueTag}${prio}${compactText(neutralizePromptDelimiters(a.title || ''))}${timePart}${tierTag}${desc}`;
       });
       dueActionsSection = makeSection('DUE / OVERDUE ACTIONS:', lines);
     }
 
-    const warningsRaw = String(
-      data.formatted_warnings ||
-        data.prompt_injection ||
-        data.critical_warnings ||
-        ''
+    const warningsRaw = neutralizePromptDelimiters(
+      String(
+        data.formatted_warnings ||
+          data.prompt_injection ||
+          data.critical_warnings ||
+          ''
+      )
     ).trim();
     let warningsSection = null;
     if (warningsRaw) {
@@ -671,7 +675,7 @@ async function runSessionStart(inputObj = {}, options = {}) {
 
     const consolidationWarning =
       typeof data.consolidation_warning === 'string' && data.consolidation_warning.trim()
-        ? data.consolidation_warning.trim()
+        ? neutralizePromptDelimiters(data.consolidation_warning).trim()
         : '';
     let consolidationSection = null;
     if (consolidationWarning) {
@@ -691,9 +695,11 @@ async function runSessionStart(inputObj = {}, options = {}) {
             ? `[${String(a.priority).toUpperCase()}] `
             : '';
         const status = a.status ? ` (${a.status})` : '';
-        const descBody = a.description ? clipWithFlag(a.description, MAX_ACTION_DESC_CHARS) : '';
+        const descBody = a.description
+          ? clipWithFlag(neutralizePromptDelimiters(a.description), MAX_ACTION_DESC_CHARS)
+          : '';
         const desc = descBody ? `: ${descBody}` : '';
-        return `- ${prio}${compactText(a.title || '')}${status}${desc}`;
+        return `- ${prio}${compactText(neutralizePromptDelimiters(a.title || ''))}${status}${desc}`;
       });
       readyActionsSection = makeSection('READY NEXT ACTIONS:', lines);
     }

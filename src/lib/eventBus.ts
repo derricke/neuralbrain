@@ -104,7 +104,10 @@ export function formatLiveEventMessage(
   maxChars: number = MAX_EVENT_MESSAGE_CHARS
 ): string {
   if (raw === null || raw === undefined) return '';
-  const redacted = redactSecrets(String(raw));
+  const limit = Number.isFinite(maxChars) ? Math.max(0, Math.trunc(maxChars)) : MAX_EVENT_MESSAGE_CHARS;
+  if (limit === 0) return '';
+  const boundedInput = safeSliceUtf16Prefix(String(raw), Math.max(limit * 8, 2048));
+  const redacted = redactSecrets(boundedInput);
 
   const chars: string[] = [];
   let inSpace = true;
@@ -136,9 +139,7 @@ export function formatLiveEventMessage(
     chars.pop();
   }
   const collapsed = chars.join('');
-  const limit = Math.max(0, Math.trunc(maxChars));
   if (collapsed.length <= limit) return collapsed;
-  if (limit === 0) return '';
   if (limit <= 3) return safeSliceUtf16Prefix(collapsed, limit);
 
   let prefix = safeSliceUtf16Prefix(collapsed, limit - 3);

@@ -1168,7 +1168,7 @@ describe('Phase 1+2: Sessions, Next Actions, Provenance, and Lesson Notes', () =
         },
       ]);
       endSession('sess-proj-auto');
-      db.prepare("UPDATE sessions SET ended_at = '2026-11-01T10:00:00Z' WHERE id = ?").run('sess-proj-handoff');
+      db.prepare("UPDATE sessions SET ended_at = '2026-11-20T10:00:00Z' WHERE id = ?").run('sess-proj-handoff');
       db.prepare("UPDATE sessions SET ended_at = '2026-11-29T10:00:00Z' WHERE id = ?").run('sess-proj-auto');
 
       const exactPreferred = getLatestSessionSummary('acme/cogs');
@@ -1186,14 +1186,21 @@ describe('Phase 1+2: Sessions, Next Actions, Provenance, and Lesson Notes', () =
       expect(inheritedFromParent?.id).toBe('sess-proj-handoff');
       expect(inheritedFromParent?.match_tier).toBe('ancestor');
 
-      // Global scope also prefers explicit prose summary over newer auto-rollup
+      // Global scope also prefers explicit prose summary over newer auto-rollup within 14 days
       startSession({ id: 'sess-glob-prose', scope: 'global' });
       endSession('sess-glob-prose', { summary: 'Global release checklist verified.' });
       startSession({ id: 'sess-glob-auto', scope: 'global' });
       endSession('sess-glob-auto');
-      db.prepare("UPDATE sessions SET ended_at = '2026-11-01T10:00:00Z' WHERE id = ?").run('sess-glob-prose');
+      db.prepare("UPDATE sessions SET ended_at = '2026-11-20T10:00:00Z' WHERE id = ?").run('sess-glob-prose');
       db.prepare("UPDATE sessions SET ended_at = '2026-11-29T10:00:00Z' WHERE id = ?").run('sess-glob-auto');
       expect(getLatestSessionSummary()?.id).toBe('sess-glob-prose');
+
+      // Explicit handoff older than 14 days yields to fresh recent auto-rollup
+      db.prepare("UPDATE sessions SET ended_at = '2026-11-01T10:00:00Z' WHERE id = ?").run('sess-proj-handoff');
+      expect(getLatestSessionSummary('acme/cogs')?.id).toBe('sess-proj-auto');
+
+      db.prepare("UPDATE sessions SET ended_at = '2026-11-01T10:00:00Z' WHERE id = ?").run('sess-glob-prose');
+      expect(getLatestSessionSummary()?.id).toBe('sess-glob-auto');
     });
 
     it('sanitizes home-directory prefixes without cwd and runs consistent pipeline on explicit files_touched', () => {
@@ -1322,6 +1329,73 @@ describe('Phase 1+2: Sessions, Next Actions, Provenance, and Lesson Notes', () =
       );
       expect(obsQueries.length).toBeLessThanOrEqual(3);
       prepareSpy.mockRestore();
+    });
+
+    it('preserves stored summary and observation/error counts on ended sessions after 90-day observation purge while updating on late arrivals', () => {
+      const db = getDb();
+      startSession({ id: 'sess-purged-hist', scope: 'project', project_id: 'nb-purge' });
+      captureObservations([
+        {
+          id: 'obs-purge-1',
+          scope: 'project',
+          project_id: 'nb-purge',
+          session_id: 'sess-purged-hist',
+          kind: 'tool_call',
+          tool_name: 'read_file',
+          file_path: 'src/purged.ts',
+          input: 'read',
+          failed: false,
+        },
+        {
+          id: 'obs-purge-2',
+          scope: 'project',
+          project_id: 'nb-purge',
+          session_id: 'sess-purged-hist',
+          kind: 'tool_call',
+          tool_name: 'Bash',
+          input: 'test',
+          failed: true,
+        },
+      ]);
+
+      const ended = endSession('sess-purged-hist')!;
+      expect(ended.observation_count).toBe(2);
+      expect(ended.error_count).toBe(1);
+      expect(ended.summary).toContain('2 observations (1 errors)');
+      expect(ended.summary).toContain('src/purged.ts');
+
+      // Move one observation into observations_archive, then simulate 90-day purge clearing both tables
+      const now = Math.floor(Date.now() / 1000);
+      db.prepare(
+        `INSERT INTO observations_archive (id, original_observation_id, scope, project_id, session_id, kind, tool_name, file_path, input, failed, created_at, archived_at)
+         VALUES ('arc-purge-2', 'obs-purge-2', 'project', 'nb-purge', 'sess-purged-hist', 'tool_call', 'Bash', NULL, 'test', 1, ?, ?)`
+      ).run(now - 95 * 86400, now - 91 * 86400);
+      db.prepare('DELETE FROM observations WHERE session_id = ?').run('sess-purged-hist');
+      db.prepare('DELETE FROM observations_archive WHERE session_id = ?').run('sess-purged-hist');
+
+      const afterPurge = getSession('sess-purged-hist')!;
+      expect(afterPurge.summary).toBe(ended.summary);
+      expect(afterPurge.observation_count).toBe(2);
+      expect(afterPurge.error_count).toBe(1);
+      expect(listSessions({ projectId: 'nb-purge' })[0]).toMatchObject({
+        id: 'sess-purged-hist',
+        summary: ended.summary,
+        observation_count: 2,
+        error_count: 1,
+      });
+
+      // If more observations arrive exceeding the stored rollup totals, summary & counts recompute upward
+      for (let i = 1; i <= 3; i++) {
+        db.prepare(
+          `INSERT INTO observations (id, scope, project_id, session_id, kind, tool_name, input, failed, created_at)
+           VALUES (?, 'project', 'nb-purge', 'sess-purged-hist', 'tool_call', 'edit_file', 'late', ?, ?)`
+        ).run(`obs-late-recomp-${i}`, i <= 2 ? 1 : 0, now);
+      }
+      const afterLate = getSession('sess-purged-hist')!;
+      expect(afterLate.observation_count).toBe(3);
+      expect(afterLate.error_count).toBe(2);
+      expect(afterLate.summary).toContain('3 observations (2 errors)');
+      expect(afterLate.summary).toContain('edit_file');
     });
   });
 });

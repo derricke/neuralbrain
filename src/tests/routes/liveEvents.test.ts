@@ -26,9 +26,11 @@ import { linkEntities, upsertEntity } from '../../memory/graphStore';
 import { clearDeadLetters, recordDeadLetter } from '../../memory/deadLetterStore';
 import { createRateLimiter } from '../../middleware/rateLimiter';
 import {
+  closeAllSseClients,
   closeAllSseClientsForTesting,
   getActiveSseClientCount,
   MAX_SSE_CLIENTS,
+  setSseKeepaliveMsForTesting,
 } from '../../routes/dashboard';
 
 interface SseFrame {
@@ -48,6 +50,7 @@ interface SseClientHandle {
 describe('EventBus & Dashboard Real-Time SSE (/dashboard/api/events)', () => {
   const originalEnv = { ...process.env };
   const testApiKey = 'live_events_test_key_123';
+  let testApiKeyId = '';
   let app: any;
   let server: http.Server | null = null;
   let port = 0;
@@ -190,10 +193,11 @@ describe('EventBus & Dashboard Real-Time SSE (/dashboard/api/events)', () => {
     resetBrainEventBusForTesting();
 
     const db = getDb();
+    testApiKeyId = randomUUID();
     db.prepare(`
       INSERT INTO api_keys (id, name, key, created_at)
       VALUES (?, 'live-test-key', ?, datetime('now'))
-    `).run(randomUUID(), testApiKey);
+    `).run(testApiKeyId, testApiKey);
 
     verifyOrCreateStoreMeta();
     app = createApp();
@@ -203,6 +207,7 @@ describe('EventBus & Dashboard Real-Time SSE (/dashboard/api/events)', () => {
   });
 
   afterEach(async () => {
+    setSseKeepaliveMsForTesting(null);
     for (const c of openClients.splice(0, openClients.length)) {
       await c.close();
     }
@@ -685,5 +690,102 @@ describe('EventBus & Dashboard Real-Time SSE (/dashboard/api/events)', () => {
       await new Promise((r) => setTimeout(r, 15).unref());
     }
     expect(getActiveSseClientCount()).toBe(0);
+  });
+
+  it('closes active SSE clients promptly via closeAllSseClients so server.close() resolves < 1000ms', async () => {
+    const localServer = http.createServer(app);
+    await new Promise<void>((resolve) => localServer.listen(0, '127.0.0.1', resolve));
+    const localPort = (localServer.address() as AddressInfo).port;
+
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port: localPort,
+      path: '/dashboard/api/events',
+      method: 'GET',
+      headers: { Authorization: `Bearer ${testApiKey}` },
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      req.on('response', (res) => {
+        res.once('data', () => resolve());
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+    expect(getActiveSseClientCount()).toBe(1);
+
+    const t0 = Date.now();
+    closeAllSseClients();
+    expect(getActiveSseClientCount()).toBe(0);
+
+    await new Promise<void>((resolve, reject) => {
+      localServer.close((err) => (err ? reject(err) : resolve()));
+    });
+    expect(Date.now() - t0).toBeLessThan(1000);
+    req.destroy();
+  });
+
+  it('re-validates API keys and session cookies on keepalive ticks and emits auth_expired on revocation', async () => {
+    setSseKeepaliveMsForTesting(40);
+    const db = getDb();
+
+    // Create a second key specifically for cookie auth so we test both Bearer and cookie revocation
+    const cookieKeyId = randomUUID();
+    const cookieRawKey = 'live_events_cookie_key_456';
+    db.prepare(`
+      INSERT INTO api_keys (id, name, key, created_at)
+      VALUES (?, 'cookie-revocation-key', ?, datetime('now'))
+    `).run(cookieKeyId, cookieRawKey);
+
+    const loginRes = await request(app)
+      .post('/dashboard/api/session')
+      .send({ key: cookieRawKey })
+      .expect(200);
+    const rawSetCookie = loginRes.headers['set-cookie'] as unknown as string | string[];
+    const firstCookie = Array.isArray(rawSetCookie) ? rawSetCookie[0] : rawSetCookie;
+    const cookiePair = firstCookie.split(';')[0];
+
+    const bearerStream = await openSseStream({ Authorization: `Bearer ${testApiKey}` });
+    expect(bearerStream.status).toBe(200);
+    expect((await bearerStream.nextEvent()).event).toBe('snapshot');
+
+    const cookieStream = await openSseStream({ Cookie: cookiePair });
+    expect(cookieStream.status).toBe(200);
+    expect((await cookieStream.nextEvent()).event).toBe('snapshot');
+    expect(getActiveSseClientCount()).toBe(2);
+
+    // Revoke both keys in SQLite -> next keepalive tick emits auth_expired and closes both streams
+    db.prepare("UPDATE api_keys SET revoked_at = datetime('now') WHERE id IN (?, ?)").run(
+      testApiKeyId,
+      cookieKeyId
+    );
+
+    const bearerExpired = await bearerStream.nextEvent(1500);
+    expect(bearerExpired.event).toBe('auth_expired');
+    expect(JSON.parse(bearerExpired.data)).toEqual({ reason: 'session_invalid' });
+
+    const cookieExpired = await cookieStream.nextEvent(1500);
+    expect(cookieExpired.event).toBe('auth_expired');
+    expect(JSON.parse(cookieExpired.data)).toEqual({ reason: 'session_invalid' });
+
+    const deadline = Date.now() + 1000;
+    while (getActiveSseClientCount() > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15).unref());
+    }
+    expect(getActiveSseClientCount()).toBe(0);
+  });
+
+  it('bounds input length before redactSecrets on huge 100 KB payloads in formatLiveEventMessage', () => {
+    const secret = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456';
+    const hugePayload = `Capture prefix ${secret} ${'x'.repeat(102_400)} tail`;
+    const t0 = performance.now();
+    const formatted = formatLiveEventMessage(hugePayload, 180);
+    const elapsedMs = performance.now() - t0;
+
+    expect(elapsedMs).toBeLessThan(50);
+    expect(formatted).not.toContain(secret);
+    expect(formatted).toContain('[REDACTED_API_KEY]');
+    expect(formatted.length).toBeLessThanOrEqual(180);
   });
 });

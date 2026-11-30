@@ -457,7 +457,7 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
   it('uses idx_entities_dedup_user, isolates entities by user_id, and prunes dangling entity_edges in runCleanup', async () => {
     const db = getDb();
 
-    // 1. EXPLAIN QUERY PLAN verifies idx_entities_dedup_user is used for scoped dedup lookup
+    // 1. EXPLAIN QUERY PLAN verifies idx_entities_dedup_user is used for scoped dedup lookup with lower(name) = lower(?)
     const plan = db
       .prepare(
         `
@@ -467,12 +467,43 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
         WHERE COALESCE(project_id, '__SCOPE__:' || scope) = ?
           AND COALESCE(user_id, '') = ?
           AND entity_type = ?
-          AND lower(name) = ?
+          AND lower(name) = lower(?)
         LIMIT 1
         `
       )
       .all('nb-ent-user', 'alice', 'document', 'src/a.ts') as Array<{ detail: string }>;
     expect(plan.map((p) => p.detail).join(' ')).toContain('idx_entities_dedup_user');
+
+    // 1b. Non-ASCII uppercase quoted entities (e.g., "ÉCOLE Service") deduplicate into a single entities row
+    captureObservations([
+      {
+        id: 'obs-nonascii-1',
+        scope: 'project',
+        project_id: 'nb-ent-nonascii',
+        kind: 'tool_call',
+        tool_name: 'read_file',
+        input: 'Check config for "ÉCOLE Service" module',
+      },
+      {
+        id: 'obs-nonascii-2',
+        scope: 'project',
+        project_id: 'nb-ent-nonascii',
+        kind: 'tool_call',
+        tool_name: 'edit_file',
+        input: 'Update "ÉCOLE Service" endpoint',
+      },
+    ]);
+    await drainEmbedQueue({ target: 'live', batchSize: 10 });
+    const nonAsciiEntities = db
+      .prepare(
+        "SELECT id, name FROM entities WHERE project_id = 'nb-ent-nonascii' AND name = 'ÉCOLE Service'"
+      )
+      .all() as Array<{ id: string; name: string }>;
+    expect(nonAsciiEntities).toHaveLength(1);
+    const nonAsciiEdges = db
+      .prepare('SELECT target_id FROM entity_edges WHERE source_id = ? ORDER BY target_id')
+      .all(nonAsciiEntities[0].id) as Array<{ target_id: string }>;
+    expect(nonAsciiEdges.map((e) => e.target_id)).toEqual(['obs-nonascii-1', 'obs-nonascii-2']);
 
     // 2. Distinct users get separate entity rows while same-user & null-user observations deduplicate cleanly
     captureObservations([

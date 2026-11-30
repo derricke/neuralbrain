@@ -1198,6 +1198,10 @@ describe('Web Operator Dashboard & UI Route Tests', () => {
       expect(jsRes.text).toContain("new EventSource('/dashboard/api/events')");
       expect(jsRes.text).toContain('connectLiveFeed');
       expect(jsRes.text).toContain('disconnectLiveFeed');
+      expect(jsRes.text).toContain('shouldRefreshActiveTabForDomains');
+      expect(jsRes.text).toContain('auth_expired');
+      expect(jsRes.text).toContain('liveFeedMaxWaitTimer');
+      expect(jsRes.text).toContain('liveReconnectTimer');
       expect(jsRes.text).not.toContain('scheduleStatsRefresh');
       expect(() => new vm.Script(jsRes.text)).not.toThrow();
     });

@@ -34,6 +34,7 @@ import {
 } from '../memory/deadLetterStore';
 import { migrateAgentMemoryNotes } from '../scripts/migrateAgentMemory';
 import {
+  AuthRequest,
   hasActiveApiKeys,
   parseDashboardSessionCookie,
   setDashboardSessionCookie,
@@ -743,7 +744,12 @@ dashboardRouter.delete('/api/dead-letters', checkDashboardCsrf, (req: Request, r
 // Live Event Streaming (SSE)
 // ---------------------------------------------------------------------------
 export const MAX_SSE_CLIENTS = 32;
-const SSE_KEEPALIVE_MS = 25_000;
+const DEFAULT_SSE_KEEPALIVE_MS = 25_000;
+let sseKeepaliveMs = DEFAULT_SSE_KEEPALIVE_MS;
+
+export function setSseKeepaliveMsForTesting(ms: number | null): void {
+  sseKeepaliveMs = ms === null ? DEFAULT_SSE_KEEPALIVE_MS : ms;
+}
 
 const activeSseClients = new Set<Response>();
 const sseCleanupByRes = new Map<Response, () => void>();
@@ -752,20 +758,56 @@ export function getActiveSseClientCount(): number {
   return activeSseClients.size;
 }
 
-export function closeAllSseClientsForTesting(): void {
-  for (const res of Array.from(activeSseClients)) {
-    const cleanup = sseCleanupByRes.get(res);
-    if (cleanup) cleanup();
+export function closeAllSseClients(): void {
+  for (const [res, cleanup] of Array.from(sseCleanupByRes.entries())) {
+    try {
+      cleanup();
+    } catch {
+      // ignore cleanup errors during shutdown
+    }
     try {
       if (!res.writableEnded && !res.destroyed) {
         res.end();
       }
     } catch {
-      // ignore socket shutdown errors during test teardown
+      // ignore socket shutdown errors during shutdown
     }
   }
   activeSseClients.clear();
   sseCleanupByRes.clear();
+}
+
+export function closeAllSseClientsForTesting(): void {
+  closeAllSseClients();
+}
+
+function isSseStreamAuthValid(
+  boundApiKeyId: string | null,
+  boundCookieHeader: string | undefined,
+  usedCookieAuth: boolean
+): boolean {
+  if (process.env.BRAIN_REQUIRE_API_KEY === '0') {
+    return true;
+  }
+  try {
+    if (usedCookieAuth) {
+      return parseDashboardSessionCookie(boundCookieHeader) !== null;
+    }
+    if (boundApiKeyId) {
+      const db = getDb();
+      const row = db
+        .prepare(
+          `SELECT 1 FROM api_keys
+           WHERE id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > datetime('now'))
+           LIMIT 1`
+        )
+        .get(boundApiKeyId);
+      return Boolean(row);
+    }
+    return !hasActiveApiKeys();
+  } catch {
+    return false;
+  }
 }
 
 function toIsoTimestamp(raw: unknown): string {
@@ -992,6 +1034,13 @@ dashboardRouter.get('/api/events', (req: Request, res: Response) => {
     return;
   }
 
+  const boundApiKeyId = (req as AuthRequest).apiKeyId ?? null;
+  const boundCookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined;
+  const hasBearerHeader =
+    typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ');
+  const usedCookieAuth =
+    !hasBearerHeader && Boolean(boundCookieHeader && /(?:^|;\s*)brain_session=/.test(boundCookieHeader));
+
   activeSseClients.add(res);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -1048,12 +1097,28 @@ dashboardRouter.get('/api/events', (req: Request, res: Response) => {
       cleanup();
       return;
     }
+    if (!isSseStreamAuthValid(boundApiKeyId, boundCookieHeader, usedCookieAuth)) {
+      try {
+        res.write('event: auth_expired\ndata: {"reason":"session_invalid"}\n\n');
+      } catch {
+        // ignore write errors while closing invalid stream
+      }
+      cleanup();
+      try {
+        if (!res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+      } catch {
+        // ignore socket close errors
+      }
+      return;
+    }
     try {
       res.write(': keepalive\n\n');
     } catch {
       cleanup();
     }
-  }, SSE_KEEPALIVE_MS);
+  }, sseKeepaliveMs);
   if (typeof keepaliveTimer.unref === 'function') {
     keepaliveTimer.unref();
   }

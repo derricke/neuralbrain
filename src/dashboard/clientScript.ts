@@ -49,9 +49,20 @@ export const dashboardJs = `
 
   // Real-time SSE Live Feed state
   const MAX_LIVE_FEED_ROWS = 100;
+  const LIVE_DEBOUNCE_MS = 400;
+  const LIVE_MAX_WAIT_MS = 2000;
+  const LIVE_RECONNECT_BASE_MS = 1500;
+  const LIVE_RECONNECT_MAX_MS = 30000;
+  const LIVE_DISCONNECT_FALLBACK_MS = 30000;
   let liveEventSource = null;
   let liveFeedDebounceTimer = null;
+  let liveFeedMaxWaitTimer = null;
   let liveFeedTimeTimer = null;
+  let shouldMaintainLiveFeed = false;
+  let liveReconnectTimer = null;
+  let liveReconnectAttempt = 0;
+  let liveFallbackTimer = null;
+  const pendingLiveDomains = new Set();
   const liveFeedEvents = [];
   const liveFeedSeenSeqs = new Set();
 
@@ -133,18 +144,63 @@ export const dashboardJs = `
     }
   }
 
-  function scheduleLiveDebouncedRefresh() {
+  function shouldRefreshActiveTabForDomains(domains) {
+    if (!domains || domains.size === 0) return false;
+    if (activeTab === 'overview' || activeTab === 'search') return false;
+    if (activeTab === 'notes') return domains.has('notes');
+    if (activeTab === 'shortTerm') return domains.has('sessions') || domains.has('actions');
+    if (activeTab === 'trajectories') {
+      return domains.has('observations') || domains.has('trajectories') || domains.has('summaries');
+    }
+    if (activeTab === 'graph') return domains.has('graph');
+    if (activeTab === 'conformance') return domains.has('dead_letters') || domains.has('observations');
+    return false;
+  }
+
+  function flushLiveRefresh() {
+    if (liveFeedDebounceTimer) {
+      clearTimeout(liveFeedDebounceTimer);
+      liveFeedDebounceTimer = null;
+    }
+    if (liveFeedMaxWaitTimer) {
+      clearTimeout(liveFeedMaxWaitTimer);
+      liveFeedMaxWaitTimer = null;
+    }
+    const flushedDomains = new Set(pendingLiveDomains);
+    pendingLiveDomains.clear();
+    fetchStats();
+    if (shouldRefreshActiveTabForDomains(flushedDomains)) {
+      refreshActiveTab();
+    }
+  }
+
+  function scheduleLiveDebouncedRefresh(domain) {
+    if (typeof domain === 'string' && domain) {
+      pendingLiveDomains.add(domain);
+    }
     if (liveFeedDebounceTimer) {
       clearTimeout(liveFeedDebounceTimer);
     }
-    liveFeedDebounceTimer = setTimeout(() => {
-      liveFeedDebounceTimer = null;
-      fetchStats();
-      refreshActiveTab();
-    }, 400);
+    liveFeedDebounceTimer = setTimeout(flushLiveRefresh, LIVE_DEBOUNCE_MS);
+    if (liveFeedMaxWaitTimer === null) {
+      liveFeedMaxWaitTimer = setTimeout(flushLiveRefresh, LIVE_MAX_WAIT_MS);
+    }
+  }
+
+  function clearLiveRecoveryTimers() {
+    liveReconnectAttempt = 0;
+    if (liveReconnectTimer) {
+      clearTimeout(liveReconnectTimer);
+      liveReconnectTimer = null;
+    }
+    if (liveFallbackTimer) {
+      clearInterval(liveFallbackTimer);
+      liveFallbackTimer = null;
+    }
   }
 
   function disconnectLiveFeed() {
+    shouldMaintainLiveFeed = false;
     if (liveEventSource) {
       try {
         liveEventSource.close();
@@ -157,16 +213,27 @@ export const dashboardJs = `
       clearTimeout(liveFeedDebounceTimer);
       liveFeedDebounceTimer = null;
     }
+    if (liveFeedMaxWaitTimer) {
+      clearTimeout(liveFeedMaxWaitTimer);
+      liveFeedMaxWaitTimer = null;
+    }
+    clearLiveRecoveryTimers();
+    pendingLiveDomains.clear();
     setLiveFeedStatus('paused', 'subtle');
   }
 
   function connectLiveFeed() {
+    shouldMaintainLiveFeed = true;
     if (typeof EventSource !== 'function') {
       setLiveFeedStatus('paused', 'subtle');
       return;
     }
     if (liveEventSource && liveEventSource.readyState !== 2) {
       return;
+    }
+    if (liveReconnectTimer) {
+      clearTimeout(liveReconnectTimer);
+      liveReconnectTimer = null;
     }
 
     setLiveFeedStatus('connecting', 'subtle');
@@ -175,11 +242,13 @@ export const dashboardJs = `
 
     es.addEventListener('open', () => {
       if (liveEventSource !== es) return;
+      clearLiveRecoveryTimers();
       setLiveFeedStatus('connected', 'emerald');
     });
 
     es.addEventListener('snapshot', (e) => {
       if (liveEventSource !== es) return;
+      clearLiveRecoveryTimers();
       try {
         const rows = JSON.parse(e.data);
         if (Array.isArray(rows)) {
@@ -203,6 +272,7 @@ export const dashboardJs = `
 
     es.addEventListener('brain_event', (e) => {
       if (liveEventSource !== es) return;
+      clearLiveRecoveryTimers();
       try {
         const ev = JSON.parse(e.data);
         if (!ev || typeof ev !== 'object') return;
@@ -221,20 +291,58 @@ export const dashboardJs = `
         }
         renderLiveFeed();
         invalidateCacheForDomain(ev.domain);
-        scheduleLiveDebouncedRefresh();
+        scheduleLiveDebouncedRefresh(ev.domain);
       } catch {
         // ignore malformed event JSON
       }
       setLiveFeedStatus('connected', 'emerald');
     });
 
+    es.addEventListener('auth_expired', () => {
+      if (liveEventSource !== es) return;
+      disconnectLiveFeed();
+      isSessionAuthenticated = false;
+      sessionKeyName = '';
+      updateAuthStatusUI();
+      showToast('Live feed session expired. Re-authenticate to resume live updates.', 'amber', 6000);
+    });
+
     es.addEventListener('error', () => {
       if (liveEventSource !== es) return;
-      if (authRequiredFlag && !isSessionAuthenticated && es.readyState === 2) {
+      if (authRequiredFlag && !isSessionAuthenticated) {
         disconnectLiveFeed();
         return;
       }
       setLiveFeedStatus('reconnecting', 'amber');
+      if (es.readyState === 2) {
+        try {
+          es.close();
+        } catch {
+          // ignore close errors
+        }
+        liveEventSource = null;
+        if (shouldMaintainLiveFeed) {
+          if (!liveReconnectTimer) {
+            const delay = Math.min(
+              LIVE_RECONNECT_MAX_MS,
+              LIVE_RECONNECT_BASE_MS * Math.pow(2, liveReconnectAttempt++)
+            );
+            liveReconnectTimer = setTimeout(() => {
+              liveReconnectTimer = null;
+              if (shouldMaintainLiveFeed) {
+                connectLiveFeed();
+              }
+            }, delay);
+          }
+          if (!liveFallbackTimer) {
+            liveFallbackTimer = setInterval(() => {
+              if (!liveEventSource && shouldMaintainLiveFeed) {
+                fetchStats();
+              }
+            }, LIVE_DISCONNECT_FALLBACK_MS);
+          }
+        }
+      }
     });
   }
 
