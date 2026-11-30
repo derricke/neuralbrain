@@ -232,3 +232,23 @@ flowchart TD
    Update `store_meta` in SQLite inside a transaction.
 8. **Rollback Safety**:
    The previous Qdrant collection remains intact until manually dropped. If validation fails post-cutover, moving the alias back restores the previous vector space in milliseconds.
+
+---
+
+## 7. Observation Embed Text & Passage-Level Multi-Vector Chunking
+
+Long observations can dilute single-vector cosine similarity when a short relevant answer sits inside thousands of characters of unrelated preamble or tool logs. `src/learning/embedWorker.ts` and `src/learning/search.ts` handle observations with clean text formatting and overlapping passage vectors in Qdrant:
+
+1. **Clean Observation Embed Text (`buildObservationEmbedText`)**:
+   - Joins trimmed non-empty `[input, output]` without synthetic wrapper labels (`prompt: `, `input: `, `response: `, `output: `, `tool: `).
+   - Prepends `[tool_name file_path]` (or `[tool_name]` / `[file_path]`) only when present, and `[YYYY-MM-DD] ` from `event_at` when valid and not already present at the start of the text.
+   - SQLite `observations` rows remain 100% verbatim and single-row (Rule 2).
+
+2. **Overlapping Passage Chunking (`chunkObservationText`)**:
+   - Observations `<= 280` characters emit a single Qdrant point (`toQdrantPointId(obs.id)`, `chunk_idx: 0`, `chunk_count: 1`).
+   - Observations `> 280` characters are split into sentence/line spans (`150–300` characters per chunk with 1-sentence overlap, capped at `16` chunks preserving chunks `0..14` plus the final tail chunk) and indexed in Qdrant with deterministic point IDs `toQdrantPointId(obs.id + '#c' + chunk.idx)` and payload fields `record_id`, `chunk_idx`, `chunk_start`, `chunk_end`, `chunk_count`, and `text`.
+
+3. **Indexed Cleanup & Search Aggregation**:
+   - `createQdrantCollectionWithIndexes()` creates a `keyword` payload index on `record_id`.
+   - `deleteQdrantPoints()` batches record IDs in slices of `500` and deletes by payload filter `{ filter: { must: [{ key: 'record_id', match: { any: batch } }] } }`, removing single-point and multi-chunk points uniformly.
+   - `hybridSearch()` queries Qdrant with `limit: Math.max(limit * 4, 150)`, aggregates chunks per `(record_type, record_id)` using `max(score)`, and anchors `query_focused` snippet extraction (`formatObservationResult`) onto the highest-scoring chunk's passage via `preferredSpan`.

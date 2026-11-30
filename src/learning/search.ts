@@ -323,13 +323,79 @@ function capRawField(value: string | null | undefined, cap: number): string | nu
   return `${safeUtf16Slice(value, 0, cap - 3)}...`;
 }
 
+interface WinningChunkMeta {
+  score: number;
+  start?: number;
+  end?: number;
+  text?: string;
+}
+
+function stripLeadingChunkPrefix(raw: string): string {
+  let out = raw.trim();
+  out = out.replace(/^\[\d{4}-\d{2}-\d{2}\]\s*/, '');
+  out = out.replace(/^\[[^\]\r\n]{1,160}\]\s*/, '');
+  return out.trim();
+}
+
+function resolvePreferredSpanForTarget(
+  targetText: string,
+  chunk: WinningChunkMeta | undefined,
+  allowNumericFallback: boolean
+): { start: number; end: number } | undefined {
+  if (!targetText || !chunk) return undefined;
+
+  if (typeof chunk.text === 'string' && chunk.text.trim() !== '') {
+    const rawChunk = chunk.text.trim();
+    const stripped = stripLeadingChunkPrefix(rawChunk);
+    const anchors: string[] = [rawChunk];
+    if (stripped && stripped !== rawChunk) {
+      anchors.push(stripped);
+    }
+    const base = stripped || rawChunk;
+    if (base.length > 48) {
+      const firstLine = base.split(/\r?\n/)[0]?.trim();
+      if (firstLine && firstLine.length >= 16) anchors.push(firstLine);
+      anchors.push(base.slice(0, 64));
+      anchors.push(base.slice(-64));
+    }
+
+    for (const needle of anchors) {
+      if (!needle) continue;
+      const idx = targetText.indexOf(needle);
+      if (idx !== -1) {
+        const end = Math.min(targetText.length, idx + Math.max(needle.length, base.length));
+        if (end > idx) {
+          return { start: idx, end };
+        }
+      }
+    }
+  }
+
+  if (
+    allowNumericFallback &&
+    typeof chunk.start === 'number' &&
+    typeof chunk.end === 'number' &&
+    Number.isFinite(chunk.start) &&
+    Number.isFinite(chunk.end)
+  ) {
+    const s = Math.max(0, Math.trunc(chunk.start));
+    const e = Math.min(targetText.length, Math.trunc(chunk.end));
+    if (s < e) {
+      return { start: s, end: e };
+    }
+  }
+
+  return undefined;
+}
+
 function formatObservationResult(
   rawRecord: Record<string, any>,
   q: string,
   signals: ParsedQuerySignals,
   snippetMode: SnippetMode,
   explicitMaxChars?: number,
-  parsedWindow?: ParsedTemporalWindow | null
+  parsedWindow?: ParsedTemporalWindow | null,
+  winningChunk?: WinningChunkMeta
 ): { record: Record<string, any>; snippet: string } {
   const obsKind = (rawRecord.kind as ObservationSearchKind) || 'tool_call';
   const rawInput: string | null = typeof rawRecord.input === 'string' ? rawRecord.input : null;
@@ -366,10 +432,15 @@ function formatObservationResult(
 
   const previewCap = explicitMaxChars ?? (obsKind === 'prompt' ? 1000 : 600);
 
+  const combinedPreferred = resolvePreferredSpanForTarget(combinedAnnotated, winningChunk, true);
+
   if (snippetMode === 'raw') {
     const rawCap = explicitMaxChars ?? DEFAULT_RAW_SAFETY_CAP_CHARS;
     const snippet = combinedAnnotated
-      ? extractQueryFocusedSnippet(combinedAnnotated, snippetQuery, { maxChars: previewCap })
+      ? extractQueryFocusedSnippet(combinedAnnotated, snippetQuery, {
+          maxChars: previewCap,
+          preferredSpan: combinedPreferred,
+        })
       : '';
     return {
       record: {
@@ -441,21 +512,33 @@ function formatObservationResult(
     maxChars
   );
 
+  const inputPreferred = annotatedInput
+    ? resolvePreferredSpanForTarget(annotatedInput, winningChunk, !annotatedOutput)
+    : undefined;
+  const outputPreferred = annotatedOutput
+    ? resolvePreferredSpanForTarget(annotatedOutput, winningChunk, !annotatedInput)
+    : undefined;
+
   const formattedInput =
     annotatedInput === null
       ? null
       : extractQueryFocusedSnippet(annotatedInput, snippetQuery, {
           maxChars: Math.max(32, inBudget),
+          preferredSpan: inputPreferred,
         });
   const formattedOutput =
     annotatedOutput === null
       ? null
       : extractQueryFocusedSnippet(annotatedOutput, snippetQuery, {
           maxChars: Math.max(32, outBudget),
+          preferredSpan: outputPreferred,
         });
 
   const snippet = combinedAnnotated
-    ? extractQueryFocusedSnippet(combinedAnnotated, snippetQuery, { maxChars })
+    ? extractQueryFocusedSnippet(combinedAnnotated, snippetQuery, {
+        maxChars,
+        preferredSpan: combinedPreferred,
+      })
     : '';
 
   return {
@@ -2212,6 +2295,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
   }
 
   const denseScoresMap = new Map<string, number>();
+  const winningChunks = new Map<string, WinningChunkMeta>();
   let queryVec: number[] = [];
 
   if (mode === 'hybrid') {
@@ -2234,14 +2318,14 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
             const filter = buildQdrantFilter(params, recordTypes, includeGlobal, childProjectIds);
             const searchRes = await qdrant.search(alias, {
               vector: queryVec,
-              limit: Math.max(limit * 2, 50),
+              limit: Math.max(limit * 4, 150),
               with_payload: true,
               ...(filter ? { filter } : {}),
             });
 
             if (searchRes.length > 0) {
               qdrantReturnedHits = true;
-              const missingByType = new Map<MemoryRecordType, string[]>();
+              const missingByType = new Map<MemoryRecordType, Set<string>>();
 
               for (const pt of searchRes) {
                 const ptId =
@@ -2258,22 +2342,50 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
                     ? [ptType as MemoryRecordType]
                     : recordTypes;
 
+                const ptScore =
+                  typeof pt.score === 'number' && Number.isFinite(pt.score)
+                    ? pt.score
+                    : undefined;
+
                 for (const rType of typesForPt) {
                   const key = docKey(rType, ptId);
-                  denseScoresMap.set(key, pt.score);
-                  if (recordTypes.includes(rType) && !candidateMap.has(key)) {
-                    let list = missingByType.get(rType);
-                    if (!list) {
-                      list = [];
-                      missingByType.set(rType, list);
+                  if (ptScore !== undefined) {
+                    const prevScore = denseScoresMap.get(key);
+                    if (prevScore === undefined || ptScore > prevScore) {
+                      denseScoresMap.set(key, ptScore);
+                      const chunkStart =
+                        typeof pt.payload?.chunk_start === 'number' &&
+                        Number.isFinite(pt.payload.chunk_start)
+                          ? Math.trunc(pt.payload.chunk_start)
+                          : undefined;
+                      const chunkEnd =
+                        typeof pt.payload?.chunk_end === 'number' &&
+                        Number.isFinite(pt.payload.chunk_end)
+                          ? Math.trunc(pt.payload.chunk_end)
+                          : undefined;
+                      const chunkText =
+                        typeof pt.payload?.text === 'string' ? pt.payload.text : undefined;
+                      winningChunks.set(key, {
+                        score: ptScore,
+                        start: chunkStart,
+                        end: chunkEnd,
+                        text: chunkText,
+                      });
                     }
-                    list.push(ptId);
+                  }
+                  if (recordTypes.includes(rType) && !candidateMap.has(key)) {
+                    let idSet = missingByType.get(rType);
+                    if (!idSet) {
+                      idSet = new Set<string>();
+                      missingByType.set(rType, idSet);
+                    }
+                    idSet.add(ptId);
                   }
                 }
               }
 
-              for (const [rType, ids] of missingByType.entries()) {
-                for (const doc of queryTypeByIds(db, rType, ctx, ids)) {
+              for (const [rType, idSet] of missingByType.entries()) {
+                for (const doc of queryTypeByIds(db, rType, ctx, Array.from(idSet))) {
                   addCandidate(doc);
                 }
               }
@@ -2658,7 +2770,8 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
         querySignals,
         snippetMode,
         explicitMaxChars,
-        parsedWindow
+        parsedWindow,
+        winningChunks.get(docKey(c.record_type, c.id))
       );
       recordOut = formatted.record;
       snippetOut = formatted.snippet;
