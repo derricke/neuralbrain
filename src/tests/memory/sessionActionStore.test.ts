@@ -11,6 +11,8 @@ import {
   listSessions,
   getSessionDetails,
   getLatestSessionSummary,
+  isAgentScratchPath,
+  formatSessionFilePath,
 } from '../../memory/sessionStore';
 import {
   createAction,
@@ -134,8 +136,14 @@ describe('Phase 1+2: Sessions, Next Actions, Provenance, and Lesson Notes', () =
       const ended = endSession('sess-rollup');
       expect(ended).toBeDefined();
       expect(ended?.summary).toBe(
-        '2 observations (1 errors). Tools: read_file, run_command. Files: src/app.ts, src/memory/sessionStore.ts.'
+        '2 observations (1 errors). Tools: read_file, run_command. Files (2): src/app.ts, src/memory/sessionStore.ts.'
       );
+      expect(JSON.parse(ended!.files_touched_json!)).toEqual([
+        'src/app.ts',
+        'src/memory/sessionStore.ts',
+      ]);
+      expect(ended?.observation_count).toBe(2);
+      expect(ended?.error_count).toBe(1);
 
       // Session with zero observations
       startSession({
@@ -174,6 +182,157 @@ describe('Phase 1+2: Sessions, Next Actions, Provenance, and Lesson Notes', () =
       const reopened = getSession('sess-reopen');
       expect(reopened?.status).toBe('active');
       expect(reopened?.ended_at).toBeNull();
+      expect(reopened?.observation_count).toBe(1);
+      expect(reopened?.error_count).toBe(0);
+      expect(reopened?.summary).toBe('1 observations (0 errors). Tools: read_file.');
+    });
+
+    it('filters agent scratch paths, formats repo-relative paths safely, caps compact summaries, and hydrates live active session stats over store and HTTP', async () => {
+      // 1. Scratch-path detection
+      expect(
+        isAgentScratchPath('/home/derrick/.gemini/antigravity-cli/brain/44ce/steps/1/output.txt')
+      ).toBe(true);
+      expect(isAgentScratchPath('/home/derrick/.gemini/antigravity-cli/mcp/server.json')).toBe(true);
+      expect(isAgentScratchPath('/home/derrick/.gemini/antigravity-cli/builtin/skills/a.md')).toBe(
+        true
+      );
+      expect(
+        isAgentScratchPath('/home/derrick/.claude/projects/my-proj/tool-results/toolu_123.txt')
+      ).toBe(true);
+      expect(
+        isAgentScratchPath('/home/derrick/.claude/projects/my-proj/scratchpad/draft.md')
+      ).toBe(true);
+      expect(isAgentScratchPath('/tmp/claude-4821/scratchpad/out.log')).toBe(true);
+      expect(isAgentScratchPath('C:\\Users\\dev\\.neuralbrain\\spool\\item.json')).toBe(true);
+      expect(isAgentScratchPath('/home/derrick/.neuralbrain/sessions/sess_1.json')).toBe(true);
+      expect(isAgentScratchPath('/home/derrick/Projects/neuralbrain/src/app.ts')).toBe(false);
+      expect(isAgentScratchPath('/home/derrick/.claude/projects/my-proj/notes.md')).toBe(false);
+
+      // 2. Repo-relative formatting with strict directory-boundary check
+      expect(
+        formatSessionFilePath(
+          '/home/derrick/Projects/neuralbrain/src/learning/search.ts',
+          '/home/derrick/Projects/neuralbrain/'
+        )
+      ).toBe('src/learning/search.ts');
+      expect(formatSessionFilePath('/repo-other/a.ts', '/repo')).toBe('/repo-other/a.ts');
+      expect(formatSessionFilePath('./src/app.ts', '/repo')).toBe('src/app.ts');
+      expect(formatSessionFilePath('C:\\repo\\src\\cli.ts', 'C:\\repo')).toBe('src/cli.ts');
+
+      // 3. Compact summary caps (>12 tools, >5 files) + full filtered files_touched_json + live reactivation
+      startSession({
+        id: 'sess-live-compact',
+        scope: 'project',
+        project_id: 'nb-live',
+        cwd: '/workspace/repo',
+      });
+
+      const obsBatch: Parameters<typeof captureObservations>[0] = [];
+      for (let i = 1; i <= 14; i++) {
+        obsBatch.push({
+          scope: 'project',
+          project_id: 'nb-live',
+          session_id: 'sess-live-compact',
+          kind: 'tool_call',
+          tool_name: `tool_${String(i).padStart(2, '0')}`,
+          file_path:
+            i <= 7
+              ? `/workspace/repo/src/file_${i}.ts`
+              : i === 8
+                ? '/home/derrick/.gemini/antigravity-cli/brain/id/scratch/output.txt'
+                : i === 9
+                  ? '/home/derrick/.claude/projects/p/tool-results/out.txt'
+                  : undefined,
+          input: `raw input ${i}`,
+          failed: i === 1 ? 1 : 0,
+        });
+      }
+      captureObservations(obsBatch);
+
+      // Ended at 14 observations -> summary capped to 12 tools + 5 files, while files_touched_json keeps all 7 filtered repo-relative paths
+      const ended1 = endSession('sess-live-compact');
+      expect(ended1?.observation_count).toBe(14);
+      expect(ended1?.error_count).toBe(1);
+      expect(ended1?.summary).toBe(
+        '14 observations (1 errors). Tools: tool_01, tool_02, tool_03, tool_04, tool_05, tool_06, tool_07, tool_08, tool_09, tool_10, tool_11, tool_12 (+2 more). Files (7): src/file_1.ts, src/file_2.ts, src/file_3.ts, src/file_4.ts, src/file_5.ts (+2 more).'
+      );
+      expect(JSON.parse(ended1!.files_touched_json!)).toEqual([
+        'src/file_1.ts',
+        'src/file_2.ts',
+        'src/file_3.ts',
+        'src/file_4.ts',
+        'src/file_5.ts',
+        'src/file_6.ts',
+        'src/file_7.ts',
+      ]);
+
+      // Reactivate with a 15th observation (error) -> active session MUST show live 15 observations (2 errors), not stale 14
+      captureObservations([
+        {
+          scope: 'project',
+          project_id: 'nb-live',
+          session_id: 'sess-live-compact',
+          kind: 'tool_call',
+          tool_name: 'tool_01',
+          file_path: '/workspace/repo-other/external.ts',
+          input: 'raw input 15',
+          failed: 1,
+        },
+      ]);
+
+      const live = getSession('sess-live-compact');
+      expect(live?.status).toBe('active');
+      expect(live?.observation_count).toBe(15);
+      expect(live?.error_count).toBe(2);
+      expect(live?.summary).toContain('15 observations (2 errors).');
+      expect(live?.summary).toContain('Files (8):');
+
+      const listed = listSessions({ projectId: 'nb-live' }).find(
+        (s) => s.id === 'sess-live-compact'
+      );
+      expect(listed?.observation_count).toBe(15);
+      expect(listed?.error_count).toBe(2);
+      expect(listed?.summary).toContain('15 observations (2 errors).');
+
+      const details = getSessionDetails('sess-live-compact');
+      expect(details?.session.observation_count).toBe(15);
+      expect(details?.session.summary).toContain('15 observations (2 errors).');
+
+      // HTTP GET /sessions and GET /sessions/:id surface live counts and live summary
+      const apiKey = 'test-sess-live-key';
+      getDb()
+        .prepare('INSERT INTO api_keys (id, name, key) VALUES (?, ?, ?)')
+        .run('key-sess-live', 'sess-live', apiKey);
+      const app = createApp();
+
+      const httpList = await request(app)
+        .get('/sessions?project_id=nb-live')
+        .set('Authorization', `Bearer ${apiKey}`);
+      expect(httpList.status).toBe(200);
+      const httpSess = httpList.body.sessions.find((s: any) => s.id === 'sess-live-compact');
+      expect(httpSess.observation_count).toBe(15);
+      expect(httpSess.error_count).toBe(2);
+      expect(httpSess.summary).toContain('15 observations (2 errors).');
+
+      const httpDetail = await request(app)
+        .get('/sessions/sess-live-compact')
+        .set('Authorization', `Bearer ${apiKey}`);
+      expect(httpDetail.status).toBe(200);
+      expect(httpDetail.body.session.observation_count).toBe(15);
+      expect(httpDetail.body.session.error_count).toBe(2);
+
+      // Raw observations remain 100% untouched
+      const rawObs1 = getDb()
+        .prepare("SELECT file_path, input FROM observations WHERE session_id = 'sess-live-compact' ORDER BY rowid ASC LIMIT 1")
+        .get() as { file_path: string; input: string };
+      expect(rawObs1.file_path).toBe('/workspace/repo/src/file_1.ts');
+      expect(rawObs1.input).toBe('raw input 1');
+
+      // Explicit files_touched still overrides rollup.files when provided
+      const explicitOverride = endSession('sess-live-compact', {
+        files_touched: ['explicit/override.ts'],
+      });
+      expect(JSON.parse(explicitOverride!.files_touched_json!)).toEqual(['explicit/override.ts']);
     });
 
     it('lists sessions with filters and returns full session details with provenance', () => {
@@ -574,7 +733,7 @@ describe('Phase 1+2: Sessions, Next Actions, Provenance, and Lesson Notes', () =
       ).toThrow(/conflicts|already exists/i);
     });
 
-    it('redacts secrets in endSession summary and actionStore createAction/updateAction', () => {
+    it('redacts secrets in endSession summary, files_touched_json, and actionStore createAction/updateAction', () => {
       const secret = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456';
       startSession({ id: 'sess-redact', scope: 'global' });
       const ended = endSession('sess-redact', {
@@ -582,6 +741,50 @@ describe('Phase 1+2: Sessions, Next Actions, Provenance, and Lesson Notes', () =
       });
       expect(ended?.summary).not.toContain(secret);
       expect(ended?.summary).toContain('[REDACTED_API_KEY]');
+
+      // Observation file_path containing secret is redacted in BOTH summary and auto-populated files_touched_json
+      startSession({ id: 'sess-redact-obs-path', scope: 'global' });
+      captureObservations([
+        {
+          scope: 'global',
+          session_id: 'sess-redact-obs-path',
+          kind: 'tool_call',
+          tool_name: 'read_file',
+          file_path: `configs/${secret}.json`,
+          input: 'read config',
+        },
+      ]);
+      const endedObsPath = endSession('sess-redact-obs-path');
+      expect(endedObsPath?.summary).not.toContain(secret);
+      expect(endedObsPath?.summary).toContain('configs/[REDACTED_API_KEY].json');
+      expect(endedObsPath?.files_touched_json).not.toContain(secret);
+      expect(JSON.parse(endedObsPath!.files_touched_json!)).toEqual([
+        'configs/[REDACTED_API_KEY].json',
+      ]);
+
+      // Explicit files_touched filters non-string/blank items and redacts secrets
+      startSession({ id: 'sess-redact-explicit-files', scope: 'global' });
+      const endedExplicit = endSession('sess-redact-explicit-files', {
+        files_touched: [
+          `  secrets/${secret}.env  `,
+          null as any,
+          123 as any,
+          {} as any,
+          '   ',
+          'src/app.ts',
+        ],
+      });
+      expect(endedExplicit?.files_touched_json).not.toContain(secret);
+      expect(JSON.parse(endedExplicit!.files_touched_json!)).toEqual([
+        'secrets/[REDACTED_API_KEY].env',
+        'src/app.ts',
+      ]);
+
+      // Explicit files_touched with only invalid/blank elements preserves empty array '[]'
+      const endedEmptyExplicit = endSession('sess-redact-explicit-files', {
+        files_touched: [null as any, 42 as any, '  '],
+      });
+      expect(endedEmptyExplicit?.files_touched_json).toBe('[]');
 
       const act = createAction({
         scope: 'global',

@@ -43,6 +43,8 @@ export interface SessionRecord {
   files_touched_json: string | null;
   handoff_summary_id: string | null;
   match_tier?: MatchTier;
+  observation_count?: number;
+  error_count?: number;
 }
 
 export interface StartSessionInput {
@@ -177,14 +179,87 @@ export function startSession(input: StartSessionInput = {}): SessionRecord {
   return getSession(id)!;
 }
 
+const MAX_SUMMARY_TOOLS = 12;
+const MAX_SUMMARY_FILES = 5;
+const STATS_BATCH_SIZE = 500;
+
 /**
- * Build a deterministic arithmetic summary from observations for a session.
- * Never uses an LLM (Rule 1).
+ * Returns true for internal agent scratch, spool, or tool-result metadata paths
+ * that should be excluded from human-facing session summaries and files_touched_json.
  */
-function buildArithmeticSessionSummary(
+export function isAgentScratchPath(filePath: string): boolean {
+  if (typeof filePath !== 'string') return false;
+  const norm = filePath.trim().replace(/\\/g, '/').replace(/\/+/g, '/').toLowerCase();
+  if (!norm) return false;
+  const p = norm.startsWith('/') ? norm : `/${norm}`;
+
+  if (
+    p.includes('/.gemini/antigravity-cli/brain/') ||
+    p.includes('/.gemini/antigravity-cli/mcp/') ||
+    p.includes('/.gemini/antigravity-cli/builtin/')
+  ) {
+    return true;
+  }
+  if (
+    p.includes('/.claude/projects/') &&
+    (p.includes('/tool-results/') || p.includes('/scratchpad/'))
+  ) {
+    return true;
+  }
+  if (p.includes('/tmp/claude-')) {
+    return true;
+  }
+  if (p.includes('/.neuralbrain/spool/') || p.includes('/.neuralbrain/sessions/')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Normalizes a file path and strips `cwd` (at a strict directory boundary)
+ * when `filePath` lies beneath `cwd`.
+ */
+export function formatSessionFilePath(filePath: string, cwd?: string | null): string {
+  let normPath = filePath.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  while (normPath.startsWith('./')) {
+    normPath = normPath.slice(2);
+  }
+  if (!normPath) return '';
+
+  if (typeof cwd === 'string' && cwd.trim() !== '') {
+    let normCwd = cwd.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+    while (normCwd.length > 1 && normCwd.endsWith('/')) {
+      normCwd = normCwd.slice(0, -1);
+    }
+    const prefix = normCwd === '/' ? '/' : `${normCwd}/`;
+    if (normPath.startsWith(prefix)) {
+      let rel = normPath.slice(prefix.length);
+      while (rel.startsWith('./')) {
+        rel = rel.slice(2);
+      }
+      if (rel) return rel;
+    }
+  }
+
+  return normPath;
+}
+
+interface SessionSummaryRollup {
+  total: number;
+  errors: number;
+  files: string[];
+  summary: string;
+}
+
+/**
+ * Collect compact deterministic rollup counts, filtered repo-relative files,
+ * and summary prose from observations for a session. Never uses an LLM (Rule 1).
+ */
+function collectSessionSummaryData(
   db: ReturnType<typeof getDb>,
-  sessionId: string
-): string {
+  sessionId: string,
+  cwd?: string | null
+): SessionSummaryRollup {
   const stats = db
     .prepare(
       `
@@ -198,7 +273,12 @@ function buildArithmeticSessionSummary(
     .get(sessionId) as { total: number; errors: number };
 
   if (stats.total === 0) {
-    return '0 observations recorded.';
+    return {
+      total: 0,
+      errors: 0,
+      files: [],
+      summary: '0 observations recorded.',
+    };
   }
 
   const toolRows = db
@@ -223,27 +303,99 @@ function buildArithmeticSessionSummary(
     )
     .all(sessionId) as Array<{ file_path: string }>;
 
-  const parts = [`${stats.total} observations (${stats.errors} errors)`];
-  if (toolRows.length > 0) {
-    parts.push(`Tools: ${toolRows.map((r) => r.tool_name).join(', ')}`);
+  const fileSet = new Set<string>();
+  for (const r of fileRows) {
+    if (isAgentScratchPath(r.file_path)) continue;
+    const formatted = formatSessionFilePath(r.file_path, cwd);
+    if (formatted) {
+      fileSet.add(redactSecrets(formatted));
+    }
   }
-  if (fileRows.length > 0) {
-    parts.push(`Files: ${fileRows.map((r) => r.file_path).join(', ')}`);
+  const files = Array.from(fileSet).sort();
+  const tools = toolRows.map((r) => r.tool_name);
+
+  const parts = [`${stats.total} observations (${stats.errors} errors)`];
+  if (tools.length > 0) {
+    const visibleTools = tools.slice(0, MAX_SUMMARY_TOOLS).join(', ');
+    const extraTools =
+      tools.length > MAX_SUMMARY_TOOLS ? ` (+${tools.length - MAX_SUMMARY_TOOLS} more)` : '';
+    parts.push(`Tools: ${visibleTools}${extraTools}`);
+  }
+  if (files.length > 0) {
+    const visibleFiles = files.slice(0, MAX_SUMMARY_FILES).join(', ');
+    const extraFiles =
+      files.length > MAX_SUMMARY_FILES ? ` (+${files.length - MAX_SUMMARY_FILES} more)` : '';
+    parts.push(`Files (${files.length}): ${visibleFiles}${extraFiles}`);
   }
 
-  return `${parts.join('. ')}.`;
+  return {
+    total: stats.total,
+    errors: stats.errors,
+    files,
+    summary: `${parts.join('. ')}.`,
+  };
+}
+
+function getSessionRaw(db: ReturnType<typeof getDb>, id: string): SessionRecord | undefined {
+  return db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as
+    | SessionRecord
+    | undefined;
+}
+
+function hydrateLiveSessionStats(
+  db: ReturnType<typeof getDb>,
+  sessions: SessionRecord[]
+): SessionRecord[] {
+  if (sessions.length === 0) return sessions;
+
+  const countsBySessionId = new Map<string, { total: number; errors: number }>();
+  const uniqueIds = Array.from(new Set(sessions.map((s) => s.id)));
+  for (let i = 0; i < uniqueIds.length; i += STATS_BATCH_SIZE) {
+    const batch = uniqueIds.slice(i, i + STATS_BATCH_SIZE);
+    const placeholders = batch.map(() => '?').join(',');
+    const rows = db
+      .prepare(
+        `
+        SELECT
+          session_id,
+          COUNT(*) AS total,
+          COALESCE(SUM(CASE WHEN failed = 1 THEN 1 ELSE 0 END), 0) AS errors
+        FROM observations
+        WHERE session_id IN (${placeholders})
+        GROUP BY session_id
+        `
+      )
+      .all(...batch) as Array<{ session_id: string; total: number; errors: number }>;
+    for (const r of rows) {
+      countsBySessionId.set(r.session_id, { total: r.total, errors: r.errors });
+    }
+  }
+
+  return sessions.map((sess) => {
+    const counts = countsBySessionId.get(sess.id) ?? { total: 0, errors: 0 };
+    let summary = sess.summary;
+    if (sess.status === 'active' && counts.total > 0) {
+      summary = redactSecrets(collectSessionSummaryData(db, sess.id, sess.cwd).summary);
+    }
+    return {
+      ...sess,
+      observation_count: counts.total,
+      error_count: counts.errors,
+      summary,
+    };
+  });
 }
 
 /**
- * End a session, setting ended_at, status, files_touched_json, and an
- * arithmetic summary if none was provided.
+ * End a session, setting ended_at, status, files_touched_json, and a
+ * compact arithmetic summary if none was provided.
  */
 export function endSession(
   id: string,
   input: EndSessionInput = {}
 ): SessionRecord | undefined {
   const db = getDb();
-  const existing = getSession(id);
+  const existing = getSessionRaw(db, id);
   if (!existing) return undefined;
 
   const status: SessionStatus = input.status ?? 'completed';
@@ -253,13 +405,22 @@ export function endSession(
     );
   }
 
+  const rollup = collectSessionSummaryData(db, id, existing.cwd);
+
   const filesTouched = input.filesTouched ?? input.files_touched;
-  const filesTouchedJson = Array.isArray(filesTouched)
-    ? JSON.stringify(filesTouched)
-    : existing.files_touched_json;
+  let filesTouchedJson = existing.files_touched_json;
+  if (Array.isArray(filesTouched)) {
+    const sanitizedFiles = filesTouched
+      .filter((f): f is string => typeof f === 'string')
+      .map((f) => redactSecrets(f.trim()))
+      .filter((f) => f.length > 0);
+    filesTouchedJson = JSON.stringify(sanitizedFiles);
+  } else if (rollup.files.length > 0) {
+    filesTouchedJson = JSON.stringify(rollup.files);
+  }
 
   const providedSummary = optionalString(input.summary, 'summary');
-  const summary = redactSecrets(providedSummary ?? buildArithmeticSessionSummary(db, id));
+  const summary = redactSecrets(providedSummary ?? rollup.summary);
 
   const rawHandoff =
     input.handoffSummaryId !== undefined
@@ -285,9 +446,9 @@ export function endSession(
 
 export function getSession(id: string): SessionRecord | undefined {
   const db = getDb();
-  return db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as
-    | SessionRecord
-    | undefined;
+  const row = getSessionRaw(db, id);
+  if (!row) return undefined;
+  return hydrateLiveSessionStats(db, [row])[0];
 }
 
 export function listSessions(filters?: {
@@ -371,11 +532,13 @@ export function listSessions(filters?: {
     )
     .all(...params) as SessionRecord[];
 
+  const hydrated = hydrateLiveSessionStats(db, rows);
+
   if (!shouldAttachTier) {
-    return rows;
+    return hydrated;
   }
 
-  return rows.map((row) => ({
+  return hydrated.map((row) => ({
     ...row,
     match_tier: classifyMatchTier(row.scope, row.project_id, queryProjectId).match_tier,
   }));
