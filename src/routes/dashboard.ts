@@ -19,6 +19,11 @@ import {
   upsertEntity,
 } from '../memory/graphStore';
 import { getDueActions } from '../memory/actionStore';
+import {
+  clearDeadLetters,
+  getDeadLetterStats,
+  listDeadLetters,
+} from '../memory/deadLetterStore';
 import { migrateAgentMemoryNotes } from '../scripts/migrateAgentMemory';
 import {
   hasActiveApiKeys,
@@ -676,6 +681,50 @@ dashboardRouter.post('/api/drain-embed', checkDashboardCsrf, async (_req: Reques
     res.json({
       success: true,
       ...result,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /dashboard/api/dead-letters: List and summarize dead letters with optional filters
+dashboardRouter.get('/api/dead-letters', (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const source = parseOptionalStringQuery(req.query.source);
+    const reason = parseOptionalStringQuery(req.query.reason);
+    const producer = parseOptionalStringQuery(req.query.producer);
+    const rawLimit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : 100;
+    const rawOffset = typeof req.query.offset === 'string' ? parseInt(req.query.offset, 10) : 0;
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 200) : 100;
+    const offset = Number.isFinite(rawOffset) ? Math.max(rawOffset, 0) : 0;
+
+    const stats = getDeadLetterStats();
+    const items = listDeadLetters({ source, reason, producer, limit, offset });
+
+    res.json({
+      ...stats,
+      items,
+      limit,
+      offset,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /dashboard/api/dead-letters: Clear dead letters (optionally filtered by source/reason)
+dashboardRouter.delete('/api/dead-letters', checkDashboardCsrf, (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rawBody = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const source = parseOptionalStringQuery(rawBody.source ?? req.query.source);
+    const reason = parseOptionalStringQuery(rawBody.reason ?? req.query.reason);
+
+    const result = clearDeadLetters({ source, reason });
+    logger.info({ source: source ?? null, reason: reason ?? null, deleted: result.deleted }, 'dead letters cleared via dashboard');
+
+    res.json({
+      success: true,
+      deleted: result.deleted,
     });
   } catch (err) {
     next(err);

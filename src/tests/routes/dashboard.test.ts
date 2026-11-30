@@ -13,6 +13,7 @@ import { captureTrajectories } from '../../memory/trajectoryStore';
 import { createAction } from '../../memory/actionStore';
 import { upsertEntity } from '../../memory/graphStore';
 import { startSession } from '../../memory/sessionStore';
+import { recordDeadLetter } from '../../memory/deadLetterStore';
 
 describe('Web Operator Dashboard & UI Route Tests', () => {
   const originalEnv = { ...process.env };
@@ -1118,6 +1119,58 @@ describe('Web Operator Dashboard & UI Route Tests', () => {
       expect(css).toContain('.summary-collapsible-row');
       expect(js).toContain('summary-collapsible-row');
       expect(html).not.toContain('id="projectQuickCarousel"');
+    });
+
+    it('GET /dashboard/api/dead-letters and DELETE /dashboard/api/dead-letters inspect and clear dead letters', async () => {
+      recordDeadLetter({
+        source: 'capture',
+        reason: 'schema_invalid',
+        producer: null,
+        payload: { session_id: 's1', scope: 'project' },
+      });
+      recordDeadLetter({
+        source: 'consolidate',
+        reason: 'not_verbatim',
+        producer: 'agent',
+        payload: { lease_id: 'l-1', claims: [] },
+      });
+
+      const listAll = await request(app)
+        .get('/dashboard/api/dead-letters')
+        .set('Authorization', `Bearer ${testApiKey}`);
+      expect(listAll.status).toBe(200);
+      expect(listAll.body.total).toBe(2);
+      expect(listAll.body.items).toHaveLength(2);
+      expect(listAll.body.bySource.capture).toBe(1);
+      expect(listAll.body.bySource.consolidate).toBe(1);
+
+      const listFiltered = await request(app)
+        .get('/dashboard/api/dead-letters?source=capture&reason=schema_invalid')
+        .set('Authorization', `Bearer ${testApiKey}`);
+      expect(listFiltered.status).toBe(200);
+      expect(listFiltered.body.items).toHaveLength(1);
+      expect(listFiltered.body.items[0].source).toBe('capture');
+
+      const clearRes = await request(app)
+        .delete('/dashboard/api/dead-letters')
+        .set('Authorization', `Bearer ${testApiKey}`);
+      expect(clearRes.status).toBe(200);
+      expect(clearRes.body.success).toBe(true);
+      expect(clearRes.body.deleted).toBe(2);
+
+      const afterClear = await request(app)
+        .get('/dashboard/api/dead-letters')
+        .set('Authorization', `Bearer ${testApiKey}`);
+      expect(afterClear.status).toBe(200);
+      expect(afterClear.body.total).toBe(0);
+      expect(afterClear.body.items).toHaveLength(0);
+
+      const htmlRes = await request(app)
+        .get('/dashboard')
+        .set('Authorization', `Bearer ${testApiKey}`);
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.text).toContain('id="btnInspectDeadLetters"');
+      expect(htmlRes.text).toContain('id="btnClearDeadLetters"');
     });
   });
 });

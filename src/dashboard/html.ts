@@ -1028,7 +1028,7 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
       </div>
 
       <!-- Dead Letters Inspector -->
-      <div class="card">
+      <div id="deadLettersCard" class="card">
         <div class="card-header">
           <div>
             <h2 class="card-title">
@@ -1039,6 +1039,22 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
               Dead Letters Inspector
             </h2>
             <div class="card-subtitle">Rule 3 guarantee: Dead letters are strictly for malformed records, never for capacity or volume</div>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button id="btnInspectDeadLetters" type="button" class="btn">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"></circle>
+                <path d="m21 21-4.3-4.3"></path>
+              </svg>
+              <span class="btn-label">Inspect</span>
+            </button>
+            <button id="btnClearDeadLetters" type="button" class="btn btn-rose">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <polyline points="3 6 5 6 21 6"></polyline>
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+              </svg>
+              <span class="btn-label">Clear</span>
+            </button>
           </div>
         </div>
         <div id="deadLettersBreakdownContainer" class="dead-letters-breakdown"></div>

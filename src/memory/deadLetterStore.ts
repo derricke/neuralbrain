@@ -124,7 +124,7 @@ export function getDeadLetterStats(): {
   }
 
   const producerRows = db
-    .prepare('SELECT COALESCE(producer, "unknown") as producer, COUNT(*) as count FROM dead_letters GROUP BY producer')
+    .prepare("SELECT COALESCE(producer, 'unknown') as producer, COUNT(*) as count FROM dead_letters GROUP BY producer")
     .all() as Array<{ producer: string; count: number }>;
   const byProducer: Record<string, number> = {};
   for (const row of producerRows) {
@@ -140,4 +140,26 @@ export function getDeadLetterStats(): {
   }
 
   return { total, byReason, byProducer, bySource };
+}
+
+export function clearDeadLetters(filters?: {
+  source?: string;
+  reason?: string;
+}): { deleted: number } {
+  const db = getDb();
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+
+  if (filters?.source) {
+    conditions.push('source = ?');
+    params.push(filters.source);
+  }
+  if (filters?.reason) {
+    conditions.push('reason = ?');
+    params.push(filters.reason);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const info = db.prepare(`DELETE FROM dead_letters ${whereClause}`).run(...params);
+  return { deleted: info.changes };
 }

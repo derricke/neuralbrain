@@ -1272,14 +1272,33 @@ export const dashboardJs = `
         isStaleRevalidating
       ));
 
-      // Card 7: Dead Letters
+      // Card 7: Dead Letters (clickable -> Dead Letters Inspector)
       const dlCount = counts.dead_letters || 0;
-      kpiGrid.appendChild(createKpiCard(
+      const dlCard = createKpiCard(
         'Dead Letters (Malformed)',
         dlCount,
         [createBadge('Rule 3: 0 volume drops', dlCount > 0 ? 'rose' : 'subtle', true)],
         isStaleRevalidating
-      ));
+      );
+      dlCard.classList.add('kpi-card-interactive');
+      dlCard.setAttribute('role', 'button');
+      dlCard.setAttribute('tabindex', '0');
+      dlCard.setAttribute('title', 'Open Dead Letters Inspector');
+      const openDeadLettersView = () => {
+        switchTab('conformance');
+        requestAnimationFrame(() => {
+          const card = document.getElementById('deadLettersCard');
+          if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      };
+      dlCard.addEventListener('click', openDeadLettersView);
+      dlCard.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openDeadLettersView();
+        }
+      });
+      kpiGrid.appendChild(dlCard);
 
       // Card 8: Entities (Graph)
       const entitiesCount = typeof statsData.entities_count === 'number' ? statsData.entities_count : 0;
@@ -4092,6 +4111,14 @@ export const dashboardJs = `
     if (btnRun) {
       btnRun.addEventListener('click', runConformanceDiagnostics);
     }
+    const btnInspectDl = document.getElementById('btnInspectDeadLetters');
+    if (btnInspectDl) {
+      btnInspectDl.addEventListener('click', openDeadLettersInspectorModal);
+    }
+    const btnClearDl = document.getElementById('btnClearDeadLetters');
+    if (btnClearDl) {
+      btnClearDl.addEventListener('click', confirmClearDeadLetters);
+    }
   }
 
   async function runConformanceDiagnostics() {
@@ -4244,7 +4271,12 @@ export const dashboardJs = `
     const deadLettersData = statsData.dead_letters || {};
     const items = deadLettersData.items || [];
     const byReason = deadLettersData.by_reason || [];
-    const byProducer = deadLettersData.by_producer || [];
+    const totalCount = (statsData.counts && typeof statsData.counts.dead_letters === 'number')
+      ? statsData.counts.dead_letters
+      : items.length;
+
+    const btnClearDl = document.getElementById('btnClearDeadLetters');
+    if (btnClearDl) btnClearDl.disabled = totalCount === 0;
 
     // Breakdown Pills
     const breakdownPills = el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } });
@@ -4310,6 +4342,148 @@ export const dashboardJs = `
     );
 
     tableContainer.appendChild(table);
+  }
+
+  async function openDeadLettersInspectorModal() {
+    const filterSource = el('select', { className: 'form-select', style: { width: 'auto', minWidth: '140px' } },
+      el('option', { value: '' }, 'All sources'),
+      el('option', { value: 'capture' }, 'capture'),
+      el('option', { value: 'consolidate' }, 'consolidate'),
+      el('option', { value: 'summarize' }, 'summarize')
+    );
+    const filterReason = el('select', { className: 'form-select', style: { width: 'auto', minWidth: '160px' } },
+      el('option', { value: '' }, 'All reasons'),
+      el('option', { value: 'schema_invalid' }, 'schema_invalid'),
+      el('option', { value: 'not_verbatim' }, 'not_verbatim'),
+      el('option', { value: 'citation_unresolved' }, 'citation_unresolved'),
+      el('option', { value: 'unparseable' }, 'unparseable'),
+      el('option', { value: 'empty_content' }, 'empty_content'),
+      el('option', { value: 'truncated' }, 'truncated')
+    );
+
+    const summaryBar = el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' } });
+    const listWrap = el('div', { style: { maxHeight: '420px', overflowY: 'auto' } });
+
+    async function loadFiltered() {
+      listWrap.replaceChildren(el('div', { className: 'text-muted', style: { padding: '16px' } }, 'Loading dead letters...'));
+      const params = new URLSearchParams({ limit: '100' });
+      if (filterSource.value) params.set('source', filterSource.value);
+      if (filterReason.value) params.set('reason', filterReason.value);
+
+      try {
+        const resp = await apiFetch('/dashboard/api/dead-letters?' + params.toString());
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data?.error?.message || 'Failed to load dead letters');
+
+        summaryBar.replaceChildren(
+          createBadge('TOTAL: ' + (data.total || 0), (data.total || 0) > 0 ? 'rose' : 'subtle', true),
+          ...Object.entries(data.bySource || {}).map(([k, v]) => createBadge(k + ': ' + v, 'subtle', true)),
+          ...Object.entries(data.byReason || {}).map(([k, v]) => createBadge(k + ': ' + v, 'rose', true))
+        );
+
+        const rows = data.items || [];
+        if (rows.length === 0) {
+          listWrap.replaceChildren(el('div', { className: 'text-muted', style: { padding: '20px', textAlign: 'center' } }, 'No matching dead letters.'));
+          return;
+        }
+
+        const tbl = el('table', { className: 'data-table' },
+          el('thead', {},
+            el('tr', {},
+              el('th', {}, 'ID'),
+              el('th', {}, 'Source'),
+              el('th', {}, 'Reason'),
+              el('th', {}, 'Producer'),
+              el('th', {}, 'Recorded'),
+              el('th', {}, 'Payload')
+            )
+          ),
+          el('tbody', {},
+            ...rows.map((dl) => el('tr', {},
+              el('td', {}, el('span', { className: 'code-pill text-mono' }, dl.id)),
+              el('td', {}, createBadge(dl.source, 'subtle', true)),
+              el('td', {}, createBadge(dl.reason, 'rose', true)),
+              el('td', {}, el('span', { className: 'code-pill' }, dl.producer || 'unknown')),
+              el('td', {}, el('span', { className: 'text-mono', style: { fontSize: '12px' } }, formatTimestamp(dl.created_at))),
+              el('td', {},
+                el('button', {
+                  type: 'button',
+                  className: 'btn hit-slop',
+                  style: { height: '28px', padding: '0 10px', fontSize: '12px' },
+                  onClick: () => {
+                    let pretty = dl.payload;
+                    try { pretty = JSON.stringify(JSON.parse(dl.payload), null, 2); } catch {}
+                    showModal('Dead Letter Payload (' + dl.id + ')', [
+                      el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' } },
+                        createBadge('SOURCE: ' + dl.source, 'subtle', true),
+                        createBadge('REASON: ' + dl.reason, 'rose', true),
+                        createBadge('PRODUCER: ' + (dl.producer || 'unknown'), 'subtle', true)
+                      ),
+                      el('pre', { className: 'code-block', style: { maxHeight: '400px' }, textContent: pretty }),
+                      createProvenanceLine('id: ' + dl.id + ' · recorded: ' + formatTimestamp(dl.created_at))
+                    ]);
+                  }
+                }, 'View')
+              )
+            ))
+          )
+        );
+        listWrap.replaceChildren(tbl);
+      } catch (err) {
+        listWrap.replaceChildren(el('div', { className: 'text-rose', style: { padding: '16px' } }, err?.message || 'Failed to load dead letters'));
+      }
+    }
+
+    filterSource.addEventListener('change', loadFiltered);
+    filterReason.addEventListener('change', loadFiltered);
+
+    const filterRow = el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px', alignItems: 'center' } },
+      filterSource,
+      filterReason,
+      el('span', { className: 'text-muted', style: { fontSize: '12px' } }, 'Showing up to 100 most recent')
+    );
+
+    showModal('Dead Letters Inspector', [summaryBar, filterRow, listWrap]);
+    loadFiltered();
+  }
+
+  function confirmClearDeadLetters() {
+    const totalCount = (statsData && statsData.counts && typeof statsData.counts.dead_letters === 'number')
+      ? statsData.counts.dead_letters
+      : 0;
+    if (totalCount === 0) {
+      showToast('No dead letters to clear.', 'subtle');
+      return;
+    }
+
+    showModal('Clear Dead Letters', [
+      el('p', { style: { margin: '0 0 8px 0' } },
+        'This will permanently delete all ' + totalCount + ' dead letter record(s) from the database.'
+      ),
+      el('p', { className: 'text-muted', style: { margin: 0, fontSize: '13px' } },
+        'Only clear after you have inspected or resolved the underlying ingestion/consolidation errors.'
+      )
+    ], [
+      {
+        label: 'Clear ' + totalCount + ' Dead Letter(s)',
+        variant: 'rose btn-solid',
+        onClick: async (e, close) => {
+          const btn = e.currentTarget;
+          if (btn) btn.disabled = true;
+          try {
+            const resp = await apiFetch('/dashboard/api/dead-letters', { method: 'DELETE' });
+            const result = await resp.json();
+            if (!resp.ok) throw new Error(result?.error?.message || 'Failed to clear dead letters');
+            close();
+            showToast('Cleared ' + result.deleted + ' dead letter(s).', 'emerald');
+            await fetchStats();
+          } catch (err) {
+            if (btn) btn.disabled = false;
+            showToast(err?.message || 'Failed to clear dead letters', 'rose');
+          }
+        }
+      }
+    ]);
   }
 
   // API Key Management & Generator Modal (Safe DOM only)
