@@ -376,7 +376,7 @@ describe('Phase 2: Cross-Agent Handoff, MCP Action Tools, Hooks, and BRAIN_HOME'
         'http://127.0.0.1:3000/inject?project_id=neuralbrain&limit=5'
       );
 
-      const sysMsg = result.hookSpecificOutput?.systemMessage;
+      const sysMsg = result.injectSteps?.[0]?.systemMessage?.systemMessage;
       expect(sysMsg).toBeDefined();
       expect(sysMsg).toContain('READY NEXT ACTIONS:');
       expect(sysMsg).toContain('- [HIGH] Run full jest suite (ready): Verify zero regressions');
@@ -388,10 +388,30 @@ describe('Phase 2: Cross-Agent Handoff, MCP Action Tools, Hooks, and BRAIN_HOME'
       expect(sysMsg).toContain('Previous session completed Phase 1 schema migrations.');
       expect(sysMsg).toContain('CURATED MEMORIES:');
       expect(sysMsg).toContain('[architecture] Single writer: Only the brain service writes to SQLite.');
-      expect(result.systemMessage).toBe(sysMsg);
-      expect(result.hookSpecificOutput?.additionalContext).toBe(sysMsg);
-      expect(result.hookSpecificOutput?.hookEventName).toBe('SessionStart');
-      expect(result.injectSteps?.[0]?.systemMessage?.systemMessage).toBe(sysMsg);
+      // Antigravity uses strict protojson: unknown top-level fields would drop the injection
+      expect(Object.keys(result)).toEqual(['injectSteps']);
+      expect(result.systemMessage).toBeUndefined();
+      expect(result.hookSpecificOutput).toBeUndefined();
+
+      // Claude Code / non-Antigravity receives systemMessage + hookSpecificOutput (no injectSteps)
+      const claudeResult = await sessionStartHook.runSessionStart(
+        {
+          session_id: 'sess-hook-start-claude',
+          transcript_path: '/home/user/.claude/projects/neuralbrain/transcript.jsonl',
+          cwd: '/tmp/neuralbrain',
+        },
+        {
+          apiUrl: 'http://127.0.0.1:3000',
+          apiKey: 'hook-key',
+          projectId: 'neuralbrain',
+          fetchFn: mockFetch,
+        }
+      );
+      expect(claudeResult.systemMessage).toBe(sysMsg);
+      expect(claudeResult.hookSpecificOutput?.systemMessage).toBe(sysMsg);
+      expect(claudeResult.hookSpecificOutput?.additionalContext).toBe(sysMsg);
+      expect(claudeResult.hookSpecificOutput?.hookEventName).toBe('SessionStart');
+      expect(claudeResult.injectSteps).toBeUndefined();
     });
 
     it('detects agent_name as claude via transcript_path and antigravity via conversationId', async () => {

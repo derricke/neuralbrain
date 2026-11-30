@@ -2264,7 +2264,7 @@ export const dashboardJs = `
       const card = el('div', { className: 'result-card' });
 
       // Header row
-      const recordType = item.record_type || item.grain || 'record';
+      const recordType = item.record_type || 'record';
       const typeVariant = (recordType === 'note' || recordType === 'summary' || recordType === 'entity')
         ? 'emerald'
         : (recordType === 'action' ? 'rose' : (recordType === 'trajectory' ? 'subtle' : 'amber'));
@@ -3933,7 +3933,7 @@ export const dashboardJs = `
 
     const bodyNodes = [
       el('div', {},
-        el('label', { for: 'captureGrain', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'GRAIN'),
+        el('label', { for: 'captureGrain', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'MODEL TYPE'),
         grainSelect
       ),
       el('div', {},

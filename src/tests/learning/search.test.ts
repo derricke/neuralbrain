@@ -159,7 +159,7 @@ describe('hybridSearch', () => {
     expect(unknownIds).not.toContain(noteGlobal.id);
   });
 
-  it('filters by grains correctly', async () => {
+  it('filters by record_types correctly', async () => {
     verifyOrCreateStoreMeta();
     setCustomEmbedder(async () => [1, 0, 0, 0]);
 

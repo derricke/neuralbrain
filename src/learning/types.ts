@@ -43,10 +43,8 @@ export type SnippetMode = 'query_focused' | 'condensed' | 'raw';
 
 export interface SearchRequest {
   q: string;
-  /** Record types to search (replaces legacy `grains`). Defaults to ['note', 'trajectory']. */
+  /** Model types to search. Defaults to ['note', 'trajectory']. */
   record_types?: MemoryRecordType[];
-  /** @deprecated Use `record_types` instead. */
-  grains?: MemoryRecordType[];
   scope?: 'project' | 'global' | 'unknown';
   project_id?: string;
   include_global?: boolean;

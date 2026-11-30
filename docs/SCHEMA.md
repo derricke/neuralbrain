@@ -216,7 +216,7 @@ require unarchivable.
 
 ## notes — curated knowledge, never auto-deleted
 
-The grain most memory tools mean by "memories". Authored on purpose by an agent or
+The model type most memory tools mean by "memories". Authored on purpose by an agent or
 a human; edited by supersede, never updated in place.
 
 ```sql

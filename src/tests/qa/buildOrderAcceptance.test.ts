@@ -562,7 +562,7 @@ describe('Build Order Acceptance & Standing Invariants Suite (Steps 1–10 & Inv
       expect(matchB?.score).toBeGreaterThan(0);
     });
 
-    it('filters accurately by type, file_path, task_type, scope, include_global and grains', async () => {
+    it('filters accurately by type, file_path, task_type, scope, include_global and record_types', async () => {
       // 1. Create notes with various types and file paths
       createNote({
         scope: 'project',
@@ -616,7 +616,7 @@ describe('Build Order Acceptance & Standing Invariants Suite (Steps 1–10 & Inv
       });
       expect(noGlobalRes.results.length).toBe(0);
 
-      // Grains filter excludes summaries when grains=['note']
+      // record_types filter excludes summaries when record_types=['note']
       const notesOnly = await hybridSearch({
         q: 'Note',
         project_id: 'filter-proj',

@@ -292,7 +292,7 @@ describe('Web Operator Dashboard & UI Route Tests', () => {
 
   describe('Dashboard BFF API Endpoints', () => {
     it('GET /dashboard/api/stats returns full telemetry snapshot', async () => {
-      // Seed data across grains
+      // Seed data across model types
       createNote({
         scope: 'project',
         projectId: 'example-app',

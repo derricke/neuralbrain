@@ -83,7 +83,6 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
   const brainSearch = async (args: {
     q: string;
     record_types?: string[];
-    grains?: string[];
     project_id?: string;
     include_ancestors?: boolean;
     include_children?: boolean;
@@ -110,12 +109,10 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
     limit?: number;
   }) => {
     const targetProjectId = args.project_id || defaultProjectId;
-    const requestedTypes =
-      args.record_types && args.record_types.length > 0 ? args.record_types : args.grains;
     const body: Record<string, any> = {
       q: args.q,
       record_types:
-        requestedTypes && requestedTypes.length > 0 ? requestedTypes : ['note', 'trajectory'],
+        args.record_types && args.record_types.length > 0 ? args.record_types : ['note', 'trajectory'],
       include_ancestors: args.include_ancestors !== false,
       include_children: Boolean(args.include_children),
       include_global: args.include_global !== false,

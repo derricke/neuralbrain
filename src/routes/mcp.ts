@@ -93,12 +93,10 @@ export function createDirectBrainMcpHandlers(
         if (args.signal_tag) filters.signal_tag = args.signal_tag;
         if (args.user_id) filters.user_id = args.user_id;
 
-        const requestedTypes =
-          args.record_types && args.record_types.length > 0 ? args.record_types : args.grains;
         const data = await hybridSearch({
           q: args.q,
-          record_types: (requestedTypes && requestedTypes.length > 0
-            ? requestedTypes
+          record_types: (args.record_types && args.record_types.length > 0
+            ? args.record_types
             : ['note', 'trajectory']) as any,
           include_ancestors: args.include_ancestors !== false,
           include_children: Boolean(args.include_children),

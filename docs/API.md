@@ -76,7 +76,7 @@ The hot path. Accepts one observation or a batch.
 
 ### `POST /capture/trajectories`
 
-Same shape for the trajectory grain. Fields per `docs/SCHEMA.md`. If
+Same shape for the trajectory model type. Fields per `docs/SCHEMA.md`. If
 `observation_ids` are supplied, the rollup is computed **arithmetically** — count,
 sum durations, first prompt as `description`. `success` is tri-state: `0` on any
 failed source, `1` only for a client-signalled rollup with no failure, and `NULL`
@@ -133,7 +133,7 @@ and temporal bias/validity adjustments.
 for derived rows. When `q` expresses a natural-language or calendar temporal
 window, the response also includes `temporal_window: { start, end, expressions }`.
 
-- `record_types` supports `'note' | 'trajectory' | 'observation' | 'summary' | 'entity' | 'action'` (default `['note', 'trajectory']`; legacy `grains` alias still accepted).
+- `record_types` supports `'note' | 'trajectory' | 'observation' | 'summary' | 'entity' | 'action'` (default `['note', 'trajectory']`).
 - `reference_date` (optional UTC ISO-8601 timestamp; defaults to server `now`) anchors natural-language temporal query parsing (`"four weeks ago"`, `"in the past two weeks"`, `"last Saturday"`, `"in March"`, `"May 20, 2023"`, `"Q2 2024"`, `"between March and May 2023"`) and `temporal_bias`. When a temporal window is detected, search performs auxiliary SQLite recall over in-window notes/observations and `resolved_dates_json` overlaps, applies a soft cosine temporal boost (`1.22x..1.40x` inside the window, tapering to `1.0x` across a 1x half-width grace zone without hard-dropping out-of-window context), and returns `temporal_window`.
 - `snippet_mode` (`'query_focused' | 'condensed' | 'raw'`, default `'query_focused'`) controls how `observation` records are windowed at read time without mutating stored `input`/`output`:
   - `'query_focused'` (default): annotates relative dates inline (`[YYYY-MM-DD]`) and scans the full untruncated `input`/`output` to extract query-matching passages (joining non-adjacent spans with ` [...] `) within `max_record_chars` (default `1000` for `prompt`, `600` for `response`/`tool_call`) and populates `snippet`.
@@ -439,7 +439,7 @@ rows. It is accepted in the payload only so the same contract serves agents that
 cannot omit it.
 
 > [!NOTE]
-> **`BRAIN_AI_SUMMARIZE` Placeholder**: `BRAIN_AI_SUMMARIZE` is an explicit configuration placeholder (reserved for future session-grain workers; currently no separate table or leasing surface exists for session-grain summaries aside from `/consolidate/*`). It inherits `BRAIN_AI`.
+> **`BRAIN_AI_SUMMARIZE` Placeholder**: `BRAIN_AI_SUMMARIZE` is an explicit configuration placeholder (reserved for future session-level workers; currently no separate table or leasing surface exists for session-level summaries aside from `/consolidate/*`). It inherits `BRAIN_AI`.
 
 ---
 

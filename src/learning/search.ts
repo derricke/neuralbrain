@@ -1944,15 +1944,10 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
   const requestedTypesRaw =
     Array.isArray(params.record_types) && params.record_types.length > 0
       ? params.record_types
-      : Array.isArray(params.grains) && params.grains.length > 0
-        ? params.grains
-        : typeof (params.record_types as unknown) === 'string' &&
-            (params.record_types as unknown as string).trim() !== ''
-          ? [(params.record_types as unknown as string).trim()]
-          : typeof (params.grains as unknown) === 'string' &&
-              (params.grains as unknown as string).trim() !== ''
-            ? [(params.grains as unknown as string).trim()]
-            : null;
+      : typeof (params.record_types as unknown) === 'string' &&
+          (params.record_types as unknown as string).trim() !== ''
+        ? [(params.record_types as unknown as string).trim()]
+        : null;
   const recordTypes: MemoryRecordType[] = (requestedTypesRaw ?? ['note', 'trajectory']).filter(
     (t): t is MemoryRecordType =>
       typeof t === 'string' && VALID_RECORD_TYPES.has(t as MemoryRecordType)

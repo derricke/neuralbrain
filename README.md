@@ -28,7 +28,7 @@ Each of those became a rule here.
 2. **SQLite is the source of truth. Qdrant is an index.** You can inspect and repair anything with SQL. If Qdrant goes away, it gets rebuilt from SQLite.
 3. **Never reject a write for capacity.** No per-session caps, no rate limit on `/capture/*`. Backpressure is fine, rejection isn't. Dead letters are only for malformed payloads, never for volume or an outage.
 4. **Scope is stated, never inferred.** Every record is `project` (with a `project_id`), `global` (on purpose) or `unknown` (the writer didn't say). Unknown records go to a repair queue on the dashboard. Nothing gets backfilled by guessing.
-5. **Three grains, one schema.**
+5. **Three model types, one schema.**
    - `observations`: tool calls and prompts, captured by hooks. High volume. Archived at 30 days, purged at 90.
    - `trajectories`: task attempts with arithmetic outcomes. Low volume, kept.
    - `notes`: facts, decisions, patterns, bugs, workflows, preferences and lessons. Written on purpose, edited by supersede, never auto-deleted.

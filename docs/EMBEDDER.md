@@ -208,7 +208,7 @@ flowchart TD
 1. **Create Target Collection**:
    A new Qdrant collection is provisioned with a timestamped name (e.g., `trajectories_20261111_094000`), configured with the new target dimension and distance metric (Cosine).
 2. **Apply Payload Indexes**:
-   Create indexes on all query filters (`project_id`, `scope`, `type`, `concepts`, `files`, `grain`).
+   Create indexes on all query filters (`project_id`, `scope`, `type`, `concepts`, `files`, `record_type`).
 3. **Queue SQLite Records**:
    Read all primary records from SQLite (`notes`, `trajectories`, `observations`) and populate `embed_queue` with target collection metadata.
 4. **Batch Processing**:

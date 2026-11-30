@@ -30,6 +30,7 @@ import {
 } from './scripts/installAgent';
 
 export type RuntimeMode = 'docker' | 'qdrant-docker' | 'local-only';
+export type ConfiguredMode = RuntimeMode | 'agents-only';
 
 export interface InitializeBrainHomeOptions {
   homeDir?: string;
@@ -75,6 +76,7 @@ export interface InitializeAgentClientHomeOptions {
 export interface InitializeAgentClientHomeResult {
   brainHome: string;
   envPath: string;
+  modePath: string;
   apiUrl: string;
   apiKey?: string;
   createdEnv: boolean;
@@ -98,11 +100,11 @@ function getLogFilePath(homeDir?: string): string {
   return path.join(getBrainHomeDir(homeDir), 'brain.log');
 }
 
-export function readRuntimeMode(homeDir?: string): RuntimeMode | null {
+export function readRuntimeMode(homeDir?: string): ConfiguredMode | null {
   const modePath = getModeFilePath(homeDir);
   if (!fs.existsSync(modePath)) return null;
   const raw = fs.readFileSync(modePath, 'utf8').trim();
-  if (raw === 'docker' || raw === 'qdrant-docker' || raw === 'local-only') {
+  if (raw === 'docker' || raw === 'qdrant-docker' || raw === 'local-only' || raw === 'agents-only') {
     return raw;
   }
   return null;
@@ -233,6 +235,7 @@ export function initializeAgentClientHome(
   const brainHome = getBrainHomeDir(options.homeDir);
   const spoolDir = getDefaultSpoolDir(options.homeDir);
   const envPath = getBrainEnvPath(options.homeDir);
+  const modePath = getModeFilePath(options.homeDir);
   const packageRoot = options.packageRoot ?? getPackageRoot();
   const cwd = options.cwd ?? process.cwd();
   const homeDir = options.homeDir ?? os.homedir();
@@ -240,6 +243,8 @@ export function initializeAgentClientHome(
   for (const dir of [brainHome, spoolDir]) {
     fs.mkdirSync(dir, { recursive: true });
   }
+
+  fs.writeFileSync(modePath, 'agents-only\n', 'utf8');
 
   const createdEnv = !fs.existsSync(envPath);
   const existingRaw = createdEnv ? '' : fs.readFileSync(envPath, 'utf8');
@@ -277,6 +282,7 @@ export function initializeAgentClientHome(
   return {
     brainHome,
     envPath,
+    modePath,
     apiUrl: resolvedUrl,
     apiKey: resolvedKey,
     createdEnv,
@@ -542,8 +548,8 @@ function isLocalGpuEmbed(parsedEnv: Record<string, string>): boolean {
  * @huggingface/transformers dependency on the host. BRAIN_EMBED defaults to
  * `local` when unset.
  */
-export function hostNeedsLocalEmbedder(mode: RuntimeMode, parsedEnv: Record<string, string>): boolean {
-  if (mode === 'docker') return false;
+export function hostNeedsLocalEmbedder(mode: ConfiguredMode, parsedEnv: Record<string, string>): boolean {
+  if (mode === 'docker' || mode === 'agents-only') return false;
   const tier = (parsedEnv.BRAIN_EMBED || 'local').toLowerCase().trim();
   return tier === 'local';
 }
@@ -1015,6 +1021,13 @@ async function cmdStart(): Promise<void> {
   loadBrainEnv();
   const packageRoot = getPackageRoot();
   const mode = readRuntimeMode() || 'local-only';
+  if (mode === 'agents-only') {
+    const apiUrl = resolveApiUrl({}, packageRoot, process.cwd(), os.homedir()).replace(/\/+$/, '');
+    console.log(
+      `Configured in agents-only mode (remote client: ${apiUrl}). Start the Brain service on the host machine, or run \`neuralbrain install\` to switch modes.`
+    );
+    return;
+  }
   const envPath = getBrainEnvPath();
   if (!fs.existsSync(envPath)) {
     throw new Error(`Not initialized. Run \`neuralbrain install\` first (missing ${envPath}).`);
@@ -1036,18 +1049,22 @@ async function cmdStart(): Promise<void> {
  * compose from a `local-only` home would stop some other install's containers.
  * Only modes that start compose stop it; an unknown mode stops nothing in Docker.
  */
-export function modeUsesCompose(mode: RuntimeMode | null): boolean {
+export function modeUsesCompose(mode: ConfiguredMode | null): boolean {
   return mode === 'docker' || mode === 'qdrant-docker';
 }
 
 function cmdStop(): void {
+  const mode = readRuntimeMode();
+  if (mode === 'agents-only') {
+    console.log('Configured in agents-only mode (remote client). No local Brain service is managed here.');
+    return;
+  }
   const packageRoot = getPackageRoot();
   const envPath = getBrainEnvPath();
   const stoppedHost = stopHostDaemon();
   if (stoppedHost) {
     console.log('Stopped host Brain daemon.');
   }
-  const mode = readRuntimeMode();
   if (fs.existsSync(envPath) && modeUsesCompose(mode) && hasDockerCompose()) {
     const extraFiles =
       mode === 'qdrant-docker' ? [path.join(packageRoot, 'docker-compose.qdrant-port.yml')] : [];
@@ -1082,6 +1099,13 @@ export async function waitForShutdown(
 
 async function cmdRestart(): Promise<void> {
   loadBrainEnv();
+  if (readRuntimeMode() === 'agents-only') {
+    const apiUrl = resolveApiUrl({}, getPackageRoot(), process.cwd(), os.homedir()).replace(/\/+$/, '');
+    console.log(
+      `Configured in agents-only mode (remote client: ${apiUrl}). Restart the Brain service on the host machine, or run \`neuralbrain install\` to switch modes.`
+    );
+    return;
+  }
   const envPath = getBrainEnvPath();
   if (!fs.existsSync(envPath)) {
     throw new Error(`Not initialized. Run \`neuralbrain install\` first (missing ${envPath}).`);
@@ -1107,6 +1131,24 @@ async function cmdStatus(): Promise<void> {
   loadBrainEnv();
   const brainHome = getBrainHomeDir();
   const mode = readRuntimeMode() || 'unconfigured';
+
+  if (mode === 'agents-only') {
+    const apiUrl = resolveApiUrl({}, getPackageRoot(), process.cwd(), os.homedir()).replace(/\/+$/, '');
+    let healthStatus = 'unreachable';
+    try {
+      const tlsFetch = createLocalTlsFetch();
+      const res = await tlsFetch(`${apiUrl}/health`, { signal: AbortSignal.timeout(3000) });
+      healthStatus = res.ok ? `healthy (${res.status})` : `unhealthy (${res.status})`;
+    } catch {
+      healthStatus = 'unreachable';
+    }
+    console.log(`Home:   ${brainHome}`);
+    console.log('Mode:   agents-only (remote client)');
+    console.log('Daemon: n/a (remote client)');
+    console.log(`API:    ${apiUrl} (${healthStatus})`);
+    return;
+  }
+
   const port = parseInt(process.env.PORT || '3737', 10);
   const pidFile = getPidFilePath();
   let pidStatus = 'not running';
@@ -1132,6 +1174,10 @@ async function cmdStatus(): Promise<void> {
 
 function cmdLogs(): void {
   const mode = readRuntimeMode();
+  if (mode === 'agents-only') {
+    console.log('Configured in agents-only mode (remote client). Check logs on the host running the Brain service.');
+    return;
+  }
   const envPath = getBrainEnvPath();
   const packageRoot = getPackageRoot();
   if (mode === 'docker' && fs.existsSync(envPath) && hasDockerCompose()) {

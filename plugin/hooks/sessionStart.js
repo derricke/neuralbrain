@@ -525,6 +525,25 @@ async function runSessionStart(inputObj = {}, options = {}) {
 
     const systemMessage = parts.join('\n\n');
 
+    // Antigravity parses SessionStart stdout with strict protojson, which rejects
+    // unknown top-level fields (like Claude Code's systemMessage/hookSpecificOutput)
+    // and silently drops the entire injection. Emit only injectSteps for Antigravity.
+    const isAntigravity =
+      String(agentName).toLowerCase() === 'antigravity' ||
+      Boolean(inputObj?.conversationId);
+
+    if (isAntigravity) {
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage,
+            },
+          },
+        ],
+      };
+    }
+
     return {
       systemMessage,
       hookSpecificOutput: {
@@ -532,13 +551,6 @@ async function runSessionStart(inputObj = {}, options = {}) {
         additionalContext: systemMessage,
         systemMessage,
       },
-      injectSteps: [
-        {
-          systemMessage: {
-            systemMessage,
-          },
-        },
-      ],
     };
   } catch {
     return {};
