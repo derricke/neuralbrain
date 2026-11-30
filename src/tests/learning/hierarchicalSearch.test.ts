@@ -57,7 +57,8 @@ describe('hierarchical multi-memory search', () => {
 
     expect(res.mode).toBe('bm25');
     expect(res.results).toHaveLength(1);
-    expect(res.results[0].record.input).toContain('zephyr_canary_token');
+    expect(res.results[0].snippet).toContain('zephyr_canary_token');
+    expect(res.results[0].record.input).toBeUndefined();
     expect(res.results[0].match_tier).toBe('exact');
   });
 

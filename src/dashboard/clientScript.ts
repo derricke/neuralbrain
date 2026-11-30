@@ -2296,7 +2296,9 @@ export const dashboardJs = `
 
       // Title & Content
       const titleText = rec.title || rec.name || rec.task_type || rec.tool_name || item.title || item.id;
-      const bodyText = rec.content || rec.description || rec.input || rec.output || item.content || '';
+      const bodyText = recordType === 'observation'
+        ? (item.snippet || rec.input || rec.output || rec.condensed_text || '')
+        : (rec.content || rec.description || item.snippet || rec.input || rec.output || rec.condensed_text || item.content || '');
 
       const titleEl = el('div', { className: 'result-title', textContent: titleText });
       const bodyEl = el('div', { className: 'result-body', textContent: bodyText });

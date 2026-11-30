@@ -139,7 +139,8 @@ describe('Task 1: Extractive Condensation, Query-Focused Snippets, and Intent-Aw
       },
     ]);
 
-    // 1. Default mode ('query_focused'): rescues char 4,200+ match with [...] and total chars <= 600
+    // 1. Default mode ('query_focused'): rescues char 4,200+ match with [...] and total chars <= 600;
+    // omits redundant input/output/condensed_text/resolved_dates_json by default unless include_full_record is true
     const focusedRes = await hybridSearch({
       q: 'Redis Sentinel quorum endpoint 26379',
       project_id: 'nb-tail',
@@ -147,17 +148,29 @@ describe('Task 1: Extractive Condensation, Query-Focused Snippets, and Intent-Aw
     });
     expect(focusedRes.results).toHaveLength(1);
     const focusedHit = focusedRes.results[0];
-    expect(focusedHit.record.output).toContain('sentinel-prod-03.internal:26379');
-    expect(focusedHit.record.output).toContain('[...]');
+    expect(focusedHit.record.input).toBeUndefined();
+    expect(focusedHit.record.output).toBeUndefined();
+    expect(focusedHit.record.condensed_text).toBeUndefined();
+    expect(focusedHit.record.resolved_dates_json).toBeUndefined();
     expect(focusedHit.snippet).toBeDefined();
     expect(focusedHit.snippet).toContain('sentinel-prod-03.internal:26379');
     expect(focusedHit.snippet).toContain('[...]');
-    const totalFocusedChars =
-      (focusedHit.record.input?.length ?? 0) + (focusedHit.record.output?.length ?? 0);
-    expect(totalFocusedChars).toBeLessThanOrEqual(600);
     expect(focusedHit.snippet!.length).toBeLessThanOrEqual(600);
 
-    // 2. 'condensed' mode: uses condensed_text capped at max_record_chars
+    const focusedFullRes = await hybridSearch({
+      q: 'Redis Sentinel quorum endpoint 26379',
+      project_id: 'nb-tail',
+      record_types: ['observation'],
+      include_full_record: true,
+    });
+    const focusedFullHit = focusedFullRes.results[0];
+    expect(focusedFullHit.record.output).toContain('sentinel-prod-03.internal:26379');
+    expect(focusedFullHit.record.output).toContain('[...]');
+    const totalFocusedChars =
+      (focusedFullHit.record.input?.length ?? 0) + (focusedFullHit.record.output?.length ?? 0);
+    expect(totalFocusedChars).toBeLessThanOrEqual(600);
+
+    // 2. 'condensed' mode: uses condensed_text capped at max_record_chars (compact by default, bounded I/O on opt-in)
     const condensedRes = await hybridSearch({
       q: 'Redis Sentinel quorum endpoint 26379',
       project_id: 'nb-tail',
@@ -168,8 +181,19 @@ describe('Task 1: Extractive Condensation, Query-Focused Snippets, and Intent-Aw
     const condensedHit = condensedRes.results[0];
     expect(condensedHit.snippet).toBeTruthy();
     expect(condensedHit.snippet!.length).toBeLessThanOrEqual(600);
+    expect(condensedHit.record.input).toBeUndefined();
+    expect(condensedHit.record.output).toBeUndefined();
+
+    const condensedFullRes = await hybridSearch({
+      q: 'Redis Sentinel quorum endpoint 26379',
+      project_id: 'nb-tail',
+      record_types: ['observation'],
+      snippet_mode: 'condensed',
+      include_full_record: true,
+    });
     expect(
-      (condensedHit.record.input?.length ?? 0) + (condensedHit.record.output?.length ?? 0)
+      (condensedFullRes.results[0].record.input?.length ?? 0) +
+        (condensedFullRes.results[0].record.output?.length ?? 0)
     ).toBeLessThanOrEqual(600);
 
     // 3. 'raw' mode: preserves full 5,000+ char output while still attaching query-focused snippet
@@ -193,6 +217,7 @@ describe('Task 1: Extractive Condensation, Query-Focused Snippets, and Intent-Aw
       record_types: ['observation'],
       snippet_mode: 'query_focused',
       max_record_chars: 240,
+      include_full_record: true,
     });
     expect(customCapRes.results[0].snippet!.length).toBeLessThanOrEqual(240);
     expect(
@@ -549,5 +574,161 @@ describe('Task 1: Extractive Condensation, Query-Focused Snippets, and Intent-Aw
 
     // 6. Verify storeDiagnostics schema alignment checks condensed_text on observations & observations_archive
     expect(inspectSchemaAlignment(getDb())).toEqual({ aligned: true, issues: [] });
+  });
+
+  it('omits redundant input/output/condensed_text/resolved_dates_json by default on non-raw observations, preserves metadata, shrinks payload, and packs under max_tokens', async () => {
+    const padding = ' telemetry filler entry '.repeat(35);
+    const fullInput1 = `Run migration audit yesterday for canary_dedup_alpha ${padding}`;
+    const fullOutput1 = `Migration audit succeeded yesterday with checksum canary_dedup_alpha ${padding}`;
+    const fullInput2 = `Run verification script yesterday for canary_dedup_alpha ${padding}`;
+    const fullOutput2 = `Verification passed yesterday for canary_dedup_alpha ${padding}`;
+
+    captureObservations([
+      {
+        id: 'obs-dedup-1',
+        scope: 'project',
+        project_id: 'nb-dedup',
+        user_id: 'alice',
+        agent_id: 'agent-dedup-test',
+        note_ref: 'note_ref_1',
+        task_ref: 'task_ref_1',
+        session_id: 'sess_dedup_1',
+        agent: 'claude',
+        kind: 'tool_call',
+        tool_name: 'Bash',
+        file_path: 'src/migrations/001.sql',
+        input: fullInput1,
+        output: fullOutput1,
+        duration_ms: 42,
+        failed: false,
+        event_at: '2026-06-15T10:00:00Z',
+      },
+      {
+        id: 'obs-dedup-2',
+        scope: 'project',
+        project_id: 'nb-dedup',
+        kind: 'tool_call',
+        tool_name: 'Bash',
+        file_path: 'src/migrations/002.sql',
+        input: fullInput2,
+        output: fullOutput2,
+        duration_ms: 17,
+        failed: false,
+        event_at: '2026-06-15T10:01:00Z',
+      },
+    ]);
+
+    // Ensure session exists only for FK/provenance if needed; captureObservations creates plain row
+    // Verify condensed_text and resolved_dates_json are actually populated in SQLite first
+    const dbRow = getDb()
+      .prepare('SELECT condensed_text, resolved_dates_json FROM observations WHERE id = ?')
+      .get('obs-dedup-1') as { condensed_text: string | null; resolved_dates_json: string | null };
+    expect(dbRow.condensed_text).toBeTruthy();
+    expect(dbRow.resolved_dates_json).toBeTruthy();
+
+    // 1. Default (query_focused, include_full_record omitted -> false): strips payload fields, preserves metadata
+    const compactDefault = await hybridSearch({
+      q: 'canary_dedup_alpha',
+      project_id: 'nb-dedup',
+      record_types: ['observation'],
+    });
+    expect(compactDefault.results).toHaveLength(2);
+    const defaultHit1 = compactDefault.results.find((r) => r.id === 'obs-dedup-1')!;
+    expect(defaultHit1.snippet).toContain('canary_dedup_alpha');
+    for (const omittedKey of ['input', 'output', 'condensed_text', 'resolved_dates_json']) {
+      expect(Object.prototype.hasOwnProperty.call(defaultHit1.record, omittedKey)).toBe(false);
+    }
+    expect(defaultHit1.record).toEqual(
+      expect.objectContaining({
+        id: 'obs-dedup-1',
+        scope: 'project',
+        project_id: 'nb-dedup',
+        user_id: 'alice',
+        agent_id: 'agent-dedup-test',
+        note_ref: 'note_ref_1',
+        task_ref: 'task_ref_1',
+        session_id: 'sess_dedup_1',
+        agent: 'claude',
+        kind: 'tool_call',
+        tool_name: 'Bash',
+        file_path: 'src/migrations/001.sql',
+        duration_ms: 42,
+        failed: 0,
+        event_at: '2026-06-15T10:00:00.000Z',
+      })
+    );
+    expect('created_at' in defaultHit1.record).toBe(true);
+    expect('archived_at' in defaultHit1.record).toBe(true);
+    expect('signal_tags' in defaultHit1.record).toBe(true);
+
+    // 2. Explicit include_full_record: false behaves identically; include_full_record: true restores payload fields
+    const compactExplicitFalse = await hybridSearch({
+      q: 'canary_dedup_alpha',
+      project_id: 'nb-dedup',
+      record_types: ['observation'],
+      include_full_record: false,
+    });
+    expect(compactExplicitFalse.results.map((r) => r.record)).toEqual(
+      compactDefault.results.map((r) => r.record)
+    );
+
+    const fullOptIn = await hybridSearch({
+      q: 'canary_dedup_alpha',
+      project_id: 'nb-dedup',
+      record_types: ['observation'],
+      include_full_record: true,
+    });
+    const fullHit1 = fullOptIn.results.find((r) => r.id === 'obs-dedup-1')!;
+    expect(fullHit1.record.input).toContain('canary_dedup_alpha');
+    expect(fullHit1.record.output).toContain('canary_dedup_alpha');
+    expect(fullHit1.record.condensed_text).toBe(dbRow.condensed_text);
+    expect(fullHit1.record.resolved_dates_json).toBe(dbRow.resolved_dates_json);
+    expect(JSON.stringify(compactDefault).length).toBeLessThan(JSON.stringify(fullOptIn).length);
+
+    // 3. Condensed mode omits redundant payload fields by default too, and restores on include_full_record: true
+    const compactCondensed = await hybridSearch({
+      q: 'canary_dedup_alpha',
+      project_id: 'nb-dedup',
+      record_types: ['observation'],
+      snippet_mode: 'condensed',
+    });
+    const condensedHit = compactCondensed.results.find((r) => r.id === 'obs-dedup-1')!;
+    expect(condensedHit.snippet).toBeTruthy();
+    for (const omittedKey of ['input', 'output', 'condensed_text', 'resolved_dates_json']) {
+      expect(Object.prototype.hasOwnProperty.call(condensedHit.record, omittedKey)).toBe(false);
+    }
+
+    // 4. Raw mode preserves verbatim input/output even when include_full_record is explicitly false
+    const rawMode = await hybridSearch({
+      q: 'canary_dedup_alpha',
+      project_id: 'nb-dedup',
+      record_types: ['observation'],
+      snippet_mode: 'raw',
+      include_full_record: false,
+    });
+    const rawHit1 = rawMode.results.find((r) => r.id === 'obs-dedup-1')!;
+    expect(rawHit1.record.input).toBe(fullInput1);
+    expect(rawHit1.record.output).toBe(fullOutput1);
+
+    // 5. max_tokens packing works accurately off item.snippet when record.input/output are omitted
+    const singleItemTokens = Math.max(
+      1,
+      Math.ceil((defaultHit1.snippet?.length ?? 0) / 4)
+    );
+    const budgetedCompact = await hybridSearch({
+      q: 'canary_dedup_alpha',
+      project_id: 'nb-dedup',
+      record_types: ['observation'],
+      max_record_chars: 120,
+      max_tokens: 45,
+    });
+    expect(singleItemTokens).toBeGreaterThan(0);
+    expect(budgetedCompact.tokens_used).toBeLessThanOrEqual(45);
+    expect(budgetedCompact.results.length).toBeGreaterThanOrEqual(1);
+    const totalExpectedTokens = budgetedCompact.results.reduce(
+      (sum, item) => sum + Math.max(1, Math.ceil((item.snippet?.length ?? 0) / 4)),
+      0
+    );
+    expect(budgetedCompact.tokens_used).toBe(totalExpectedTokens);
   });
 });

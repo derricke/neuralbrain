@@ -37,6 +37,7 @@ reference_date    string   optional ISO-8601 reference timestamp used to resolve
 temporal_bias     string   none|recent|upcoming (optional)
 snippet_mode      string   query_focused|condensed|raw (default: query_focused for observation hits)
 max_record_chars  integer  optional character cap for observation fields and snippet
+include_full_record boolean default false; include redundant input/output/condensed_text/resolved_dates_json on observation hits when snippet_mode !== 'raw'
 kind_weights      object   optional { prompt?, response?, tool_call? } multipliers in [0.1, 5.0]
 max_kind_share    object   optional { prompt?, response?, tool_call? } result-set share caps in (0, 1]
 entity_type       string   optional entity_type filter (e.g. brand, person, asset, metric, document, tool)
@@ -60,7 +61,11 @@ condensed passage preview with inline `[YYYY-MM-DD]` relative-date annotations o
 `observation` hits), optional top-level `temporal_window` (`{ start, end, expressions }`
 when `q` contains a temporal constraint), optional `tokens_used` and
 `truncated_by_budget` (whenever `max_tokens` is set), and for derived rows `claims` /
-`sources` so the agent can verify a claim against what it cites.
+`sources` so the agent can verify a claim against what it cites. By default
+(`include_full_record: false`, `snippet_mode !== 'raw'`), `observation` results return
+compact `record` metadata without duplicating `input`, `output`, `condensed_text`, or
+`resolved_dates_json` alongside `snippet`; pass `include_full_record: true` to restore
+the bounded `record.input`/`record.output` fields or `snippet_mode: "raw"` for verbatim fields.
 
 Surfaces `"degraded"` verbatim when vector search is unavailable. An agent must
 be able to tell BM25-only results from hybrid ones.

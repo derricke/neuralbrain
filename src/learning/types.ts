@@ -62,6 +62,8 @@ export interface SearchRequest {
   snippet_mode?: SnippetMode;
   /** Optional character budget cap for observation fields and snippet. */
   max_record_chars?: number;
+  /** Include redundant observation payload fields (input, output, condensed_text, resolved_dates_json) in non-raw modes (default false). */
+  include_full_record?: boolean;
   /** Optional per-kind score multipliers overriding intent-aware defaults for observations. */
   kind_weights?: Partial<Record<ObservationSearchKind, number>>;
   /** Optional per-kind result-set diversity cap in (0, 1] with score-ordered backfill. */

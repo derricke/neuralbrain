@@ -388,6 +388,17 @@ function resolvePreferredSpanForTarget(
   return undefined;
 }
 
+function stripObservationPayloadFields(rawRecord: Record<string, any>): Record<string, any> {
+  const {
+    input: _input,
+    output: _output,
+    condensed_text: _condensedText,
+    resolved_dates_json: _resolvedDatesJson,
+    ...compactRecord
+  } = rawRecord;
+  return compactRecord;
+}
+
 function formatObservationResult(
   rawRecord: Record<string, any>,
   q: string,
@@ -395,7 +406,8 @@ function formatObservationResult(
   snippetMode: SnippetMode,
   explicitMaxChars?: number,
   parsedWindow?: ParsedTemporalWindow | null,
-  winningChunk?: WinningChunkMeta
+  winningChunk?: WinningChunkMeta,
+  includeFullRecord = false
 ): { record: Record<string, any>; snippet: string } {
   const obsKind = (rawRecord.kind as ObservationSearchKind) || 'tool_call';
   const rawInput: string | null = typeof rawRecord.input === 'string' ? rawRecord.input : null;
@@ -469,6 +481,14 @@ function formatObservationResult(
       storedOrComputed.length <= maxChars
         ? storedOrComputed
         : condenseText(storedOrComputed, { kind: obsKind, maxChars });
+    const boundedSnippet = capRawField(snippet, maxChars) || '';
+
+    if (!includeFullRecord) {
+      return {
+        record: stripObservationPayloadFields(rawRecord),
+        snippet: boundedSnippet,
+      };
+    }
 
     const [inBudget, outBudget] = allocateFieldBudgets(
       annotatedInput?.length ?? 0,
@@ -497,12 +517,26 @@ function formatObservationResult(
         input: formattedInput !== null ? capRawField(formattedInput, inBudget) : null,
         output: formattedOutput !== null ? capRawField(formattedOutput, outBudget) : null,
       },
-      snippet: capRawField(snippet, maxChars) || '',
+      snippet: boundedSnippet,
     };
   }
 
   // Default: 'query_focused'
   const maxChars = previewCap;
+  const snippet = combinedAnnotated
+    ? extractQueryFocusedSnippet(combinedAnnotated, snippetQuery, {
+        maxChars,
+        preferredSpan: combinedPreferred,
+      })
+    : '';
+
+  if (!includeFullRecord) {
+    return {
+      record: stripObservationPayloadFields(rawRecord),
+      snippet,
+    };
+  }
+
   const effectiveSignals = parsedWindow ? parseQuerySignals(snippetQuery) : signals;
   const [inBudget, outBudget] = allocateFieldBudgets(
     annotatedInput?.length ?? 0,
@@ -533,13 +567,6 @@ function formatObservationResult(
           maxChars: Math.max(32, outBudget),
           preferredSpan: outputPreferred,
         });
-
-  const snippet = combinedAnnotated
-    ? extractQueryFocusedSnippet(combinedAnnotated, snippetQuery, {
-        maxChars,
-        preferredSpan: combinedPreferred,
-      })
-    : '';
 
   return {
     record: {
@@ -2629,6 +2656,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
     params.max_record_chars > 0
       ? Math.max(32, Math.trunc(params.max_record_chars))
       : undefined;
+  const includeFullRecord = params.include_full_record === true;
 
   for (const c of candidates) {
     const key = docKey(c.record_type, c.id);
@@ -2771,7 +2799,8 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
         snippetMode,
         explicitMaxChars,
         parsedWindow,
-        winningChunks.get(docKey(c.record_type, c.id))
+        winningChunks.get(docKey(c.record_type, c.id)),
+        includeFullRecord
       );
       recordOut = formatted.record;
       snippetOut = formatted.snippet;

@@ -227,11 +227,43 @@ describe('Web Operator Dashboard & UI Route Tests', () => {
       expect(res.text).toContain('/dashboard/api/graph/entities');
       expect(res.text).toContain('/dashboard/api/graph/edges');
       expect(res.text).toContain('https?:\\/\\/');
+      expect(res.text).toContain("recordType === 'observation'");
+      expect(res.text).toContain('item.snippet');
 
       // Permanent check: Validate that app.js is syntactically valid JavaScript
       expect(() => {
         new vm.Script(res.text);
       }).not.toThrow();
+    });
+
+    it('POST /search observation hit returns populated snippet without redundant record.input/output for dashboard search cards', async () => {
+      captureObservations([
+        {
+          id: 'obs-dash-search-1',
+          scope: 'project',
+          project_id: 'nb-dash-obs',
+          kind: 'tool_call',
+          tool_name: 'Bash',
+          input: 'run smoke test',
+          output: 'dashboard observation compact snippet check passed',
+        },
+      ]);
+
+      const searchRes = await request(app)
+        .post('/search')
+        .set('Authorization', `Bearer ${testApiKey}`)
+        .send({
+          q: 'compact snippet check',
+          project_id: 'nb-dash-obs',
+          record_types: ['observation'],
+        });
+
+      expect(searchRes.status).toBe(200);
+      expect(searchRes.body.results).toHaveLength(1);
+      const hit = searchRes.body.results[0];
+      expect(hit.snippet).toContain('dashboard observation compact snippet check passed');
+      expect('input' in hit.record).toBe(false);
+      expect('output' in hit.record).toBe(false);
     });
   });
 

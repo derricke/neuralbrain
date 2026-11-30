@@ -514,6 +514,11 @@ describe('Relevance Score Floor & Token-Budgeted Retrieval', () => {
       { max_tokens: '100' },
       { max_tokens: null },
       { max_tokens: {} },
+      { include_full_record: 'true' },
+      { include_full_record: 'false' },
+      { include_full_record: 1 },
+      { include_full_record: null },
+      { include_full_record: {} },
     ];
 
     for (const extra of invalidPayloads) {
@@ -672,12 +677,68 @@ describe('Relevance Score Floor & Token-Budgeted Retrieval', () => {
         { q: 'Redis', min_results: 1.5 },
         { q: 'Redis', max_tokens: 0 },
         { q: 'Redis', max_tokens: 1_000_001 },
+        { q: 'Redis', include_full_record: 'yes' },
       ]) {
         const badStdio = await stdioClient.callTool({ name: 'brain_search', arguments: badArgs });
         const badHttp = await httpClient.callTool({ name: 'brain_search', arguments: badArgs });
         expect(badStdio.isError).toBe(true);
         expect(badHttp.isError).toBe(true);
       }
+
+      // Observation compact default vs include_full_record parity across stdio MCP, HTTP /mcp, and direct handlers
+      getDb()
+        .prepare(
+          `INSERT INTO observations (id, scope, project_id, kind, tool_name, input, output, condensed_text, resolved_dates_json, created_at)
+           VALUES (?, 'project', 'nb-mcp-budget', 'tool_call', 'Bash', ?, ?, 'summary sentinel obs', '[{"phrase":"today"}]', ?)`
+        )
+        .run(
+          'obs-mcp-dedup-1',
+          'check parity sentinel_obs_token',
+          'parity output sentinel_obs_token',
+          Date.now()
+        );
+
+      const obsCompactArgs = {
+        q: 'sentinel_obs_token',
+        project_id: 'nb-mcp-budget',
+        record_types: ['observation'],
+      };
+      const obsCompactStdio = JSON.parse(
+        ((await stdioClient.callTool({ name: 'brain_search', arguments: obsCompactArgs })) as any).content[0].text
+      );
+      const obsCompactHttp = JSON.parse(
+        ((await httpClient.callTool({ name: 'brain_search', arguments: obsCompactArgs })) as any).content[0].text
+      );
+      const obsCompactRest = JSON.parse((await restHandlers.brainSearch(obsCompactArgs)).content[0].text);
+      const obsCompactDirect = JSON.parse((await directHandlers.brainSearch(obsCompactArgs)).content[0].text);
+
+      expect(obsCompactStdio.results).toHaveLength(1);
+      expect(obsCompactStdio).toEqual(obsCompactHttp);
+      expect(obsCompactStdio).toEqual(obsCompactRest);
+      expect(obsCompactStdio).toEqual(obsCompactDirect);
+      expect(obsCompactStdio.results[0].snippet).toContain('sentinel_obs_token');
+      expect('input' in obsCompactStdio.results[0].record).toBe(false);
+      expect('output' in obsCompactStdio.results[0].record).toBe(false);
+      expect('condensed_text' in obsCompactStdio.results[0].record).toBe(false);
+      expect('resolved_dates_json' in obsCompactStdio.results[0].record).toBe(false);
+
+      const obsFullArgs = { ...obsCompactArgs, include_full_record: true };
+      const obsFullStdio = JSON.parse(
+        ((await stdioClient.callTool({ name: 'brain_search', arguments: obsFullArgs })) as any).content[0].text
+      );
+      const obsFullHttp = JSON.parse(
+        ((await httpClient.callTool({ name: 'brain_search', arguments: obsFullArgs })) as any).content[0].text
+      );
+      const obsFullRest = JSON.parse((await restHandlers.brainSearch(obsFullArgs)).content[0].text);
+      const obsFullDirect = JSON.parse((await directHandlers.brainSearch(obsFullArgs)).content[0].text);
+
+      expect(obsFullStdio).toEqual(obsFullHttp);
+      expect(obsFullStdio).toEqual(obsFullRest);
+      expect(obsFullStdio).toEqual(obsFullDirect);
+      expect(obsFullStdio.results[0].record.input).toContain('sentinel_obs_token');
+      expect(obsFullStdio.results[0].record.output).toContain('sentinel_obs_token');
+      expect(obsFullStdio.results[0].record.condensed_text).toBe('summary sentinel obs');
+      expect(obsFullStdio.results[0].record.resolved_dates_json).toBe('[{"phrase":"today"}]');
     } finally {
       await httpTransport.close();
       await stdioClient.close();

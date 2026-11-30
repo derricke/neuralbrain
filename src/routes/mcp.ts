@@ -111,6 +111,7 @@ export function createDirectBrainMcpHandlers(
           ...(args.temporal_bias !== undefined ? { temporal_bias: args.temporal_bias } : {}),
           ...(args.snippet_mode !== undefined ? { snippet_mode: args.snippet_mode } : {}),
           ...(args.max_record_chars !== undefined ? { max_record_chars: args.max_record_chars } : {}),
+          ...(args.include_full_record !== undefined ? { include_full_record: args.include_full_record } : {}),
           ...(args.kind_weights !== undefined ? { kind_weights: args.kind_weights } : {}),
           ...(args.max_kind_share !== undefined ? { max_kind_share: args.max_kind_share } : {}),
           ...(args.sources_limit !== undefined ? { sources_limit: clampLimit(args.sources_limit, 20, 100) } : {}),

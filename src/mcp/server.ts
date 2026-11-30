@@ -96,6 +96,7 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
     temporal_bias?: 'none' | 'recent' | 'upcoming';
     snippet_mode?: 'query_focused' | 'condensed' | 'raw';
     max_record_chars?: number;
+    include_full_record?: boolean;
     kind_weights?: Partial<Record<'prompt' | 'response' | 'tool_call', number>>;
     max_kind_share?: Partial<Record<'prompt' | 'response' | 'tool_call', number>>;
     entity_type?: string;
@@ -130,6 +131,7 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
       ...(args.temporal_bias !== undefined ? { temporal_bias: args.temporal_bias } : {}),
       ...(args.snippet_mode !== undefined ? { snippet_mode: args.snippet_mode } : {}),
       ...(args.max_record_chars !== undefined ? { max_record_chars: args.max_record_chars } : {}),
+      ...(args.include_full_record !== undefined ? { include_full_record: args.include_full_record } : {}),
       ...(args.kind_weights !== undefined ? { kind_weights: args.kind_weights } : {}),
       ...(args.max_kind_share !== undefined ? { max_kind_share: args.max_kind_share } : {}),
       ...(args.sources_limit !== undefined ? { sources_limit: args.sources_limit } : {}),
@@ -864,6 +866,12 @@ export function createBrainMcpServer(options: BrainMcpServerOptions = {}): McpSe
         .max(100000)
         .optional()
         .describe('Optional character budget cap for returned observation fields and snippet'),
+      include_full_record: z
+        .boolean()
+        .optional()
+        .describe(
+          'Include redundant observation payload fields (input, output, condensed_text, resolved_dates_json) alongside snippet when snippet_mode is not raw (default false)'
+        ),
       kind_weights: z
         .object({
           prompt: z.number().min(0.1).max(5).optional(),

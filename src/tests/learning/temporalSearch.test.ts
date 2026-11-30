@@ -154,8 +154,19 @@ describe('Task 2: Relative-Date Anchoring, Temporal Query Window Recall, and Sof
       snippet_mode: 'query_focused',
     });
     expect(focusedSearch.results[0].id).toBe('obs-puppy');
-    expect(focusedSearch.results[0].record.input).toContain('last Saturday [2023-05-20]');
     expect(focusedSearch.results[0].snippet).toContain('last Saturday [2023-05-20]');
+    expect(focusedSearch.results[0].record.input).toBeUndefined();
+    expect(focusedSearch.results[0].record.output).toBeUndefined();
+    expect(focusedSearch.results[0].record.resolved_dates_json).toBeUndefined();
+
+    const focusedFullSearch = await hybridSearch({
+      q: 'what happened on May 20, 2023?',
+      project_id: 'nb-resolved',
+      record_types: ['observation'],
+      snippet_mode: 'query_focused',
+      include_full_record: true,
+    });
+    expect(focusedFullSearch.results[0].record.input).toContain('last Saturday [2023-05-20]');
 
     // 3. 'condensed' mode also includes inline [2023-05-20]
     const condensedSearch = await hybridSearch({
@@ -166,6 +177,7 @@ describe('Task 2: Relative-Date Anchoring, Temporal Query Window Recall, and Sof
     });
     expect(condensedSearch.results[0].id).toBe('obs-puppy');
     expect(condensedSearch.results[0].snippet).toContain('last Saturday [2023-05-20]');
+    expect(condensedSearch.results[0].record.input).toBeUndefined();
 
     // 4. 'raw' mode returns 100% verbatim record.input/record.output while snippet stays annotated
     const rawSearch = await hybridSearch({

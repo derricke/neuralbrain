@@ -485,7 +485,7 @@ describe('Clean Observation Embed Text & Passage-Level Multi-Vector Chunking', (
     // obs-tail-anchor kept score 0.96 (ranked #1 over obs-decoy's 0.72), not overwritten by 0.31
     expect(res10.results[0].score).toBeGreaterThan(res10.results[1].score);
     expect(res10.results[0].snippet).toContain(tailFact);
-    expect(res10.results[0].record.output).toContain(tailFact);
+    expect(res10.results[0].record.output).toBeUndefined();
 
     // Verify limit scaling when limit=50 -> Math.max(50 * 4, 150) = 200
     await hybridSearch({
@@ -495,6 +495,18 @@ describe('Clean Observation Embed Text & Passage-Level Multi-Vector Chunking', (
       limit: 50,
     });
     expect(searchCalls[1].limit).toBe(200);
+
+    // Explicit include_full_record: true restores anchored record.output alongside snippet
+    const res10Full = await hybridSearch({
+      q: 'xylophone cascade conjecture',
+      project_id: 'nb-qdrant-anchor',
+      record_types: ['observation'],
+      snippet_mode: 'query_focused',
+      max_record_chars: 250,
+      include_full_record: true,
+      limit: 10,
+    });
+    expect(res10Full.results[0].record.output).toContain(tailFact);
 
     // Non-finite NaN score on earlier chunk must not block later 0.9 chunk from winning max(score) & winningChunks
     const nanFirstQdrant = {

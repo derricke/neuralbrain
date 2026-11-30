@@ -221,7 +221,10 @@ export function createApp(): express.Application {
   // -------------------------------------------------------------------------
   // Retrieval & Search
   // -------------------------------------------------------------------------
-  function validateSearchBudgetAndFloorParams(body: Record<string, unknown>): string | null {
+  function validateSearchRequestParams(body: Record<string, unknown>): string | null {
+    if (body.include_full_record !== undefined && typeof body.include_full_record !== 'boolean') {
+      return 'include_full_record must be a boolean';
+    }
     if (body.min_score !== undefined) {
       const v = body.min_score;
       if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
@@ -261,7 +264,7 @@ export function createApp(): express.Application {
         });
         return;
       }
-      const validationErr = validateSearchBudgetAndFloorParams(req.body as Record<string, unknown>);
+      const validationErr = validateSearchRequestParams(req.body as Record<string, unknown>);
       if (validationErr) {
         res.status(400).json({
           error: {
