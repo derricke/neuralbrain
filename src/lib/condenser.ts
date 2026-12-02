@@ -1160,6 +1160,57 @@ export function parseQuerySignals(query: string): ParsedQuerySignals {
   };
 }
 
+const MONTH_NAME_SRC =
+  '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+const LIST_NOUN_SRC =
+  '(?:items?|steps?|options?|points?|parameters?|entry|entries|rules?|tips?|ideas?|suggestions?|recommendations?|reasons?|questions?|examples?|bullets?)';
+const NUMERIC_ORDINAL_RE = /\b(\d{1,3})(?:st|nd|rd|th)\b/g;
+const DATE_BEFORE_ORDINAL_RE = new RegExp(`\\b${MONTH_NAME_SRC}\\.?\\s{1,3}(?:the\\s{1,3})?$`);
+const NON_LIST_AFTER_ORDINAL_RE = new RegExp(
+  `^\\s{1,3}(?:(?:of\\s{1,3})?${MONTH_NAME_SRC}\\b|century|birthday|anniversary|street|avenue|floor|grade)`
+);
+const WORD_ORDINALS: Record<string, number> = {
+  first: 1, second: 2, third: 3, fourth: 4, fifth: 5,
+  sixth: 6, seventh: 7, eighth: 8, ninth: 9, tenth: 10,
+};
+const WORD_ORDINAL_RE = new RegExp(
+  `\\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\\s{1,3}${LIST_NOUN_SRC}\\b`,
+  'g'
+);
+const NUMBERED_ITEM_RE = new RegExp(`(?:\\b(?:${LIST_NOUN_SRC}|number)\\s{1,3}#?|#)(\\d{1,3})\\b`, 'g');
+const ORDINAL_ITEM_BONUS = 12;
+const LIST_MARKER_RE = /^[ \t]*(?:\*\*)?(\d{1,3})[.)](?=\s|\*)/;
+
+/** Numbered-list positions a query asks for ("the 27th parameter", "step 3", "#4"). */
+function parseListOrdinals(query: string): Set<number> {
+  const lower = query.toLowerCase();
+  const out = new Set<number>();
+  for (const m of lower.matchAll(NUMERIC_ORDINAL_RE)) {
+    const before = lower.slice(Math.max(0, m.index - 20), m.index);
+    const after = lower.slice(m.index + m[0].length, m.index + m[0].length + 24);
+    if (DATE_BEFORE_ORDINAL_RE.test(before) || NON_LIST_AFTER_ORDINAL_RE.test(after)) continue;
+    out.add(Number(m[1]));
+  }
+  for (const m of lower.matchAll(WORD_ORDINAL_RE)) out.add(WORD_ORDINALS[m[1]]);
+  for (const m of lower.matchAll(NUMBERED_ITEM_RE)) out.add(Number(m[1]));
+  return out;
+}
+
+/** Passages that are the requested items of a real numbered list (an adjacent number must exist). */
+function findOrdinalPassages(passages: PassageSpan[], ordinals: Set<number>): Set<number> {
+  const hits = new Set<number>();
+  if (ordinals.size === 0) return hits;
+  const markers = passages.map((p) => {
+    const m = LIST_MARKER_RE.exec(p.text);
+    return m ? Number(m[1]) : null;
+  });
+  const present = new Set(markers);
+  markers.forEach((n, i) => {
+    if (n !== null && ordinals.has(n) && (present.has(n - 1) || present.has(n + 1))) hits.add(i);
+  });
+  return hits;
+}
+
 function windowAroundMatch(
   passageText: string,
   signals: ParsedQuerySignals,
@@ -1269,6 +1320,8 @@ export function extractQueryFocusedSnippet(
     new Set([...stems, ...signals.phrases, ...signals.specialLiterals].filter(Boolean))
   );
 
+  const ordinalPassages = findOrdinalPassages(passages, parseListOrdinals(cleanFullQuery));
+
   const passageTokenSets: Array<Set<string> | null> = new Array(passages.length).fill(null);
   const passageStemSets: Array<Set<string> | null> = new Array(passages.length).fill(null);
   const passageLowers: string[] = new Array(passages.length);
@@ -1281,6 +1334,7 @@ export function extractQueryFocusedSnippet(
     passageLowers[i] = lower;
 
     let maybeMatches =
+      ordinalPassages.has(i) ||
       Boolean(preferredSpan && p.start < preferredSpan.end && p.end > preferredSpan.start) ||
       (cleanFullQuery.length >= 4 && lower.includes(cleanFullQuery));
 
@@ -1378,6 +1432,11 @@ export function extractQueryFocusedSnippet(
       if (lower.includes(lit)) {
         qScore += 4.0;
       }
+    }
+
+    // Requested numbered-list item ("the 27th parameter") shares no words with the query
+    if (ordinalPassages.has(i)) {
+      qScore += ORDINAL_ITEM_BONUS;
     }
 
     // Preferred span overlap bonus

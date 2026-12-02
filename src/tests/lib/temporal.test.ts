@@ -122,6 +122,33 @@ describe('src/lib/temporal — deterministic relative-date resolver and temporal
       expect(resolveRelativeDates(falsePositives, anchor).annotatedText).toBe(falsePositives);
     });
 
+    it('treats "in N weeks" as a date only with a future cue, not as a duration', () => {
+      const durations = [
+        'Given your reading pace of 440 pages in 5 weeks, you might finish sooner.',
+        'I finished the whole series in 3 days.',
+        'It is my fastest run in two weeks.',
+        "We haven't met in 2 years.",
+        'I will read 440 pages in 5 weeks.',
+        'In 3 days of hiking we saw two bears.',
+        'In 3 days we climbed two peaks.',
+      ];
+      for (const text of durations) {
+        expect(resolveRelativeDates(text, anchor).annotatedText).toBe(text);
+      }
+
+      const futures: Array<[string, string]> = [
+        ['My flight is in 3 days.', '2023-05-27'],
+        ["I'm moving to Denver in two weeks.", '2023-06-07'],
+        ['The report is due in 3 days.', '2023-05-27'],
+        ['I have an exam in 3 days.', '2023-05-27'],
+        ["In 3 days I'll know.", '2023-05-27'],
+        ["See you in 2 weeks' time.", '2023-06-07'],
+      ];
+      for (const [text, date] of futures) {
+        expect(resolveRelativeDates(text, anchor).resolved.map((r) => r.resolved_date)).toEqual([date]);
+      }
+    });
+
     it('resolves week, month, and year period spans and guarantees idempotent annotation', () => {
       const text =
         'Compared metrics from last week, last month, earlier this month, and last year.';

@@ -286,6 +286,21 @@ describe('condenser: deterministic passage splitter, extractive condenser, and q
       expect(accentedSnippet.length).toBeLessThanOrEqual(240);
     });
 
+    it('finds the numbered-list item an ordinal query asks for', () => {
+      const list = Array.from({ length: 60 }, (_, i) => `${i + 1}. Choice${i + 1} (e.g., alpha, beta, etc.)`);
+      const doc = `Sure, here are prompt parameters that you can specify:\n\n${list.join('\n')}`;
+      const snip = (q: string) => extractQueryFocusedSnippet(doc, q, { maxChars: 400 });
+
+      expect(snip('You gave me prompt parameters. What was the 27th parameter?')).toContain('Choice27 ');
+      expect(snip('What was the third parameter?')).toContain('Choice3 ');
+      expect(snip('What did parameter 41 say?')).toContain('Choice41 ');
+      expect(snip('the 52nd one').length).toBeLessThanOrEqual(400);
+
+      // Calendar dates are not list positions
+      expect(snip('What prompt parameters did you give me on March 27th?')).not.toContain('Choice27 ');
+      expect(snip('What prompt parameters did you give me on the 27th of March?')).not.toContain('Choice27 ');
+    });
+
     it('handles null, undefined, empty, whitespace-only, boilerplate-only, and pure-stopword inputs safely', () => {
       expect(condenseObservation({ kind: 'prompt', input: null, output: null })).toBeNull();
       expect(condenseObservation({ kind: 'response', input: '   ', output: '\n\t  ' })).toBeNull();

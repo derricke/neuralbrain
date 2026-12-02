@@ -257,6 +257,37 @@ const EXPLICIT_DATE_AFTER_WEEKDAY_RE =
 const FUTURE_CONTEXT_BEFORE_ON_RE =
   /\b(?:will|won't|going\s{1,3}to|gonna|plan(?:ning)?\s{1,3}to|scheduled(?:\s{1,3}for)?|due|deploying|launching|releasing|meet(?:ing)?|let'?s|can\s{1,3}we|see\s{1,3}you)\s{1,4}[a-z0-9_,'"-]{0,20}$/i;
 
+// "in <N> weeks" is a future offset only with a prospective cue; otherwise it is usually a
+// duration ("440 pages in 5 weeks", "finished it in 3 days"), which must not become a date.
+const IN_OFFSET_FUTURE_CUE_RE =
+  /\b(?:will|won't|shall|gonna|going\s{1,3}to|let's|plan(?:s|ning)?|scheduled|due|deadline|starts?|starting|begins?|beginning|leaves?|leaving|arriv(?:e|es|ing)|expires?|launch(?:es|ing)?|deploying|releasing|upcoming|coming\s{1,3}up|meet|(?:need|have|want|hope|expect|intend|about|got)\s{1,3}to|(?:have|has|got)\s{1,3}(?:a|an|my|the|another)\s)|(?:\b(?:am|is|are)|['’](?:m|s|re))\s{1,3}[a-z]{2,20}ing\b|['’]ll\b/i;
+
+const IN_OFFSET_COPULA_BEFORE_RE = /(?:\b(?:am|is|are|be)|['’](?:m|s|re))\s{1,4}$/i;
+
+const IN_OFFSET_QUANTITY_BEFORE_RE = /\b\d[\d,.]{0,10}(?:\s{1,3}|-)[a-z]{1,20}(?:\s{1,3}[a-z]{1,20})?\s{1,4}$/i;
+
+const IN_OFFSET_FOLLOWING_FUTURE_RE =
+  /\b(?:will|won't|shall|gonna|going\s{1,3}to)\b|['’]ll\b|(?:\b(?:am|is|are)|['’](?:m|re))\s{1,3}[a-z]{2,20}ing\b/i;
+
+const IN_OFFSET_CONTEXT_CHARS = 80;
+
+function isFutureInOffset(text: string, start: number, end: number): boolean {
+  const before = text.slice(Math.max(0, start - IN_OFFSET_CONTEXT_CHARS), start);
+  const after = text.slice(end, Math.min(text.length, end + IN_OFFSET_CONTEXT_CHARS));
+  if (/^\s{1,4}of\b/i.test(after)) return false;
+  if (/^['’]?\s{1,4}time\b/i.test(after)) return true;
+
+  const beforeSentence = before.slice(before.search(/[^.!?;\n]*$/));
+  const afterSentence = after.split(/[.!?;\n]/, 1)[0];
+  if (beforeSentence.trim() === '') {
+    return afterSentence.trim() === '' || IN_OFFSET_FOLLOWING_FUTURE_RE.test(afterSentence);
+  }
+  if (IN_OFFSET_QUANTITY_BEFORE_RE.test(beforeSentence)) return false;
+  return (
+    IN_OFFSET_COPULA_BEFORE_RE.test(beforeSentence) || IN_OFFSET_FUTURE_CUE_RE.test(beforeSentence)
+  );
+}
+
 const ALREADY_ANNOTATED_AFTER_RE = /^\s*\[\d{4}-\d{2}-\d{2}/;
 
 function selectNonOverlappingLongest<T extends { start: number; end: number }>(
@@ -472,6 +503,7 @@ export function resolveRelativeDates(
       const phrase = m[0];
       const start = m.index;
       const end = start + phrase.length;
+      if (futureRe === REL_IN_OFFSET_RE && !isFutureInOffset(scanText, start, end)) continue;
       const targetYmd = resolveShiftedDay(base, n, unit);
       candidates.push({
         phrase,
