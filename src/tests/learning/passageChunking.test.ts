@@ -13,7 +13,7 @@ import {
   OBS_MAX_CHUNKS,
   toQdrantPointId,
 } from '../../learning/embedWorker';
-import { hybridSearch } from '../../learning/search';
+import { hybridSearch, QDRANT_SEARCH_PAYLOAD_FIELDS } from '../../learning/search';
 import { verifyOrCreateStoreMeta } from '../../learning/storeMeta';
 import { getPendingEmbedCount } from '../../memory/embedQueueStore';
 import { createNote } from '../../memory/noteStore';
@@ -733,7 +733,8 @@ describe('Clean Observation Embed Text & Passage-Level Multi-Vector Chunking', (
     embedding.setCustomEmbedder(async () => [0.1, 0.2, 0.3, 0.4]);
 
     // 1. Plain qdrant.search is called (searchGroups is never invoked), deduplicating multiple chunks
-    //    for obs-grp-1 by keeping the highest-scoring chunk (tailChunk at 0.94 over headChunk at 0.61).
+    //    for obs-grp-1 by keeping the highest-scoring chunk (tailChunk at 0.94 over headChunk at 0.61),
+    //    and requesting only projected payload fields (omitting full `text` over HTTP JSON).
     const searchGroupsSpy = jest.fn(async () => ({ groups: [] }));
     const searchMock = jest.fn(async (_col: string, _opts: any) => [
       {
@@ -742,10 +743,8 @@ describe('Clean Observation Embed Text & Passage-Level Multi-Vector Chunking', (
         payload: {
           record_id: 'obs-grp-1',
           record_type: 'observation',
-          chunk_idx: headChunk.idx,
           chunk_start: headChunk.start,
           chunk_end: headChunk.end,
-          text: headChunk.text,
         },
       },
       {
@@ -754,10 +753,8 @@ describe('Clean Observation Embed Text & Passage-Level Multi-Vector Chunking', (
         payload: {
           record_id: 'obs-grp-1',
           record_type: 'observation',
-          chunk_idx: tailChunk.idx,
           chunk_start: tailChunk.start,
           chunk_end: tailChunk.end,
-          text: tailChunk.text,
         },
       },
       {
@@ -766,10 +763,8 @@ describe('Clean Observation Embed Text & Passage-Level Multi-Vector Chunking', (
         payload: {
           record_id: 'obs-grp-2',
           record_type: 'observation',
-          chunk_idx: 0,
           chunk_start: 0,
           chunk_end: 35,
-          text: 'second distinct observation content',
         },
       },
     ]);
@@ -790,8 +785,9 @@ describe('Clean Observation Embed Text & Passage-Level Multi-Vector Chunking', (
     expect(searchMock).toHaveBeenCalledTimes(1);
     expect(searchMock.mock.calls[0][1]).toMatchObject({
       limit: 150,
-      with_payload: true,
+      with_payload: [...QDRANT_SEARCH_PAYLOAD_FIELDS],
     });
+    expect(searchMock.mock.calls[0][1].with_payload).not.toContain('text');
     expect(flatRes.results.map((r) => r.id)).toEqual(['obs-grp-1', 'obs-grp-2']);
     expect(flatRes.results[0].snippet).toContain(tailFact);
 

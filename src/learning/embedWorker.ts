@@ -92,11 +92,23 @@ export async function probeQdrant(timeoutMs: number = QDRANT_PROBE_TIMEOUT_MS): 
   }
 }
 
+let cachedQdrantClient: { url: string; apiKey: string | undefined; client: QdrantClient } | null =
+  null;
+
 export function getQdrantClient(): QdrantClient | null {
   const url = process.env.QDRANT_URL || 'http://localhost:6333';
   const apiKey = process.env.QDRANT_API_KEY?.trim() || undefined;
+  if (
+    cachedQdrantClient &&
+    cachedQdrantClient.url === url &&
+    cachedQdrantClient.apiKey === apiKey
+  ) {
+    return cachedQdrantClient.client;
+  }
   try {
-    return new QdrantClient({ url, apiKey, checkCompatibility: false });
+    const client = new QdrantClient({ url, apiKey, checkCompatibility: false });
+    cachedQdrantClient = { url, apiKey, client };
+    return client;
   } catch (err) {
     logger.warn({ error: err instanceof Error ? err.message : String(err) }, 'failed to construct QdrantClient');
     return null;

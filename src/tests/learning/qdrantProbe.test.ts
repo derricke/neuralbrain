@@ -3,7 +3,7 @@ import net from 'net';
 import { AddressInfo } from 'net';
 import request from 'supertest';
 import { resetDb } from '../../lib/db';
-import { probeQdrant, QDRANT_PROBE_TIMEOUT_MS } from '../../learning/embedWorker';
+import { getQdrantClient, probeQdrant, QDRANT_PROBE_TIMEOUT_MS } from '../../learning/embedWorker';
 import { createApp } from '../../app';
 
 /**
@@ -88,5 +88,34 @@ describe('Qdrant status probe', () => {
     expect(res.status).toBe(200);
     expect(res.body.qdrant).toBe('offline');
     expect(elapsed).toBeLessThan(QDRANT_PROBE_TIMEOUT_MS + 5000);
+  });
+
+  test('getQdrantClient caches instance per (QDRANT_URL, QDRANT_API_KEY) and invalidates on env change', () => {
+    process.env.QDRANT_URL = 'http://127.0.0.1:6333';
+    delete process.env.QDRANT_API_KEY;
+    const c1 = getQdrantClient();
+    const c2 = getQdrantClient();
+    expect(c1).not.toBeNull();
+    expect(c2).toBe(c1);
+
+    // Changing URL invalidates cache
+    process.env.QDRANT_URL = 'http://127.0.0.1:6334';
+    const c3 = getQdrantClient();
+    expect(c3).not.toBeNull();
+    expect(c3).not.toBe(c1);
+    expect(getQdrantClient()).toBe(c3);
+
+    // Changing API key invalidates cache
+    process.env.QDRANT_API_KEY = 'secret-key-1';
+    const c4 = getQdrantClient();
+    expect(c4).not.toBeNull();
+    expect(c4).not.toBe(c3);
+    expect(getQdrantClient()).toBe(c4);
+
+    // Different API key invalidates cache again
+    process.env.QDRANT_API_KEY = 'secret-key-2';
+    const c5 = getQdrantClient();
+    expect(c5).not.toBeNull();
+    expect(c5).not.toBe(c4);
   });
 });

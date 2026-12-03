@@ -43,6 +43,7 @@ export interface QueryFocusedSnippetOptions {
   maxChars?: number;
   contextSentences?: number;
   preferredSpan?: { start: number; end: number };
+  precomputedSignals?: ParsedQuerySignals;
 }
 
 export interface InformationDensityMetrics {
@@ -1035,7 +1036,7 @@ export function extractQueryFocusedSnippet(
     return clipCleanly(text, maxChars);
   }
 
-  const signals = parseQuerySignals(query);
+  const signals = options?.precomputedSignals ?? parseQuerySignals(query);
   const stems = signals.contentTokens.map(lightStem);
   const cleanFullQuery =
     query.length > MAX_QUERY_PARSE_CHARS

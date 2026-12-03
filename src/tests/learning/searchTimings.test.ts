@@ -236,4 +236,61 @@ describe('SearchResponse timings_ms (S1)', () => {
     expect(httpRes.body.results.map((r: any) => r.id)).toEqual([note.id]);
     expectValidTimings(httpRes.body.timings_ms);
   });
+
+  it('starts dense query embedding before SQLite FTS5 executes so I/O overlaps', async () => {
+    process.env.BRAIN_EMBED = 'local';
+    process.env.BRAIN_EMBED_MODEL = 'nomic';
+    process.env.BRAIN_EMBED_DIM = '4';
+    resetDb();
+    verifyOrCreateStoreMeta();
+
+    const note = createNote({
+      scope: 'project',
+      projectId: 'timings-overlap',
+      type: 'fact',
+      title: 'Overlapped embedding and FTS5',
+      content: 'Embedding request starts before synchronous SQLite FTS5 runs.',
+    });
+
+    const events: string[] = [];
+    const db = getDb();
+    const origPrepare = db.prepare.bind(db);
+    jest.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      if (sql.includes('fts_notes MATCH')) {
+        events.push('fts_prepare');
+      }
+      return origPrepare(sql);
+    }) as any);
+
+    setCustomEmbedder(async () => {
+      events.push('embed_start');
+      await new Promise((r) => setTimeout(r, 5));
+      events.push('embed_resolve');
+      return [1, 0, 0, 0];
+    });
+
+    jest.spyOn(embedWorker, 'getQdrantClient').mockReturnValue({
+      search: jest.fn().mockResolvedValue([
+        {
+          id: 'pt-overlap',
+          score: 0.95,
+          payload: { record_id: note.id, record_type: 'note' },
+        },
+      ]),
+    } as any);
+
+    const res = await hybridSearch({
+      q: 'Overlapped embedding FTS5',
+      project_id: 'timings-overlap',
+      record_types: ['note'],
+    });
+
+    expect(res.mode).toBe('hybrid');
+    expect(res.results.map((r) => r.id)).toEqual([note.id]);
+    expectValidTimings(res.timings_ms);
+    expect(res.timings_ms.embed).toBeGreaterThanOrEqual(4);
+    expect(events[0]).toBe('embed_start');
+    expect(events.indexOf('fts_prepare')).toBeGreaterThan(events.indexOf('embed_start'));
+    expect(events.indexOf('embed_resolve')).toBeGreaterThan(events.indexOf('fts_prepare'));
+  });
 });

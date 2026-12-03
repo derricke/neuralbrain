@@ -36,9 +36,9 @@ import {
   normalizeProjectId,
   type MatchTier,
 } from '../lib/scope';
-import { deserializeEmbedding, embedQuery, resolveEmbedderRecipe } from './embedding';
+import { deserializeEmbeddingFloat32, embedQuery, resolveEmbedderRecipe } from './embedding';
 import { verifyOrCreateStoreMeta } from './storeMeta';
-import { getQdrantClient } from './embedWorker';
+import { buildObservationEmbedText, getQdrantClient } from './embedWorker';
 import type {
   MemoryRecordType,
   ObservationSearchKind,
@@ -86,6 +86,14 @@ const EMBEDDED_SCAN_LIMIT = 500; // Bounded SQLite cosine fallback scan when Qdr
 // Plain qdrant.search limit: tests.md bisect showed 1fb3f66 searchGroups added ~10 ms at S4 with zero recall gain
 const QDRANT_DEFAULT_LIMIT_MULT = 4;
 const QDRANT_DEFAULT_MIN_LIMIT = 150;
+// Projected Qdrant payload fields read by hydrateQdrantDenseHits (omits full `text` over HTTP JSON)
+export const QDRANT_SEARCH_PAYLOAD_FIELDS = [
+  'record_id',
+  'record_type',
+  'grain',
+  'chunk_start',
+  'chunk_end',
+] as const;
 const TEMPORAL_WINDOW_ROW_LIMIT = 150;
 const TEMPORAL_RESOLVED_OVERLAP_LIMIT = 100;
 
@@ -573,17 +581,58 @@ function stripObservationPayloadFields(rawRecord: Record<string, any>): Record<s
   return compactRecord;
 }
 
+function resolveWinningChunkForRecord(
+  rawRecord: Record<string, any>,
+  chunk: WinningChunkMeta | undefined
+): WinningChunkMeta | undefined {
+  if (!chunk) return undefined;
+  if (typeof chunk.text === 'string' && chunk.text.trim() !== '') {
+    return chunk;
+  }
+  if (
+    typeof chunk.start === 'number' &&
+    typeof chunk.end === 'number' &&
+    Number.isFinite(chunk.start) &&
+    Number.isFinite(chunk.end)
+  ) {
+    const embedText = buildObservationEmbedText(rawRecord);
+    const s = Math.max(0, Math.trunc(chunk.start));
+    const e = Math.min(embedText.length, Math.trunc(chunk.end));
+    if (s < e) {
+      return { ...chunk, text: embedText.slice(s, e) };
+    }
+  }
+  return chunk;
+}
+
 function formatObservationResult(
   rawRecord: Record<string, any>,
-  q: string,
   signals: ParsedQuerySignals,
+  snippetQuery: string,
+  snippetSignals: ParsedQuerySignals,
   snippetMode: SnippetMode,
   explicitMaxChars?: number,
-  parsedWindow?: ParsedTemporalWindow | null,
   winningChunk?: WinningChunkMeta,
   includeFullRecord = false
 ): { record: Record<string, any>; snippet: string } {
   const obsKind = (rawRecord.kind as ObservationSearchKind) || 'tool_call';
+
+  if (
+    snippetMode === 'condensed' &&
+    !includeFullRecord &&
+    typeof rawRecord.condensed_text === 'string' &&
+    rawRecord.condensed_text.trim() !== ''
+  ) {
+    const maxChars = explicitMaxChars ?? OTHER_SNIPPET_DEFAULT_MAX_CHARS;
+    const stored = rawRecord.condensed_text;
+    const snippet =
+      stored.length <= maxChars ? stored : condenseText(stored, { kind: obsKind, maxChars });
+    return {
+      record: stripObservationPayloadFields(rawRecord),
+      snippet: capRawField(snippet, maxChars) || '',
+    };
+  }
+
   const rawInput: string | null = typeof rawRecord.input === 'string' ? rawRecord.input : null;
   const rawOutput: string | null = typeof rawRecord.output === 'string' ? rawRecord.output : null;
 
@@ -602,43 +651,6 @@ function formatObservationResult(
     rawOutput !== null && obsAnchor !== null
       ? resolveRelativeDates(rawOutput, obsAnchor).annotatedText
       : rawOutput;
-
-  const toolPrefix = [rawRecord.tool_name, rawRecord.file_path].filter(Boolean).join(' ');
-  const combinedAnnotated = [
-    toolPrefix ? `[${toolPrefix}]` : '',
-    annotatedInput || '',
-    annotatedOutput || '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  const snippetQuery = parsedWindow
-    ? `${q} ${new Date(parsedWindow.centerMs).toISOString().slice(0, 10)}`
-    : q;
-
-  const previewCap =
-    explicitMaxChars ??
-    (obsKind === 'prompt' ? PROMPT_SNIPPET_DEFAULT_MAX_CHARS : OTHER_SNIPPET_DEFAULT_MAX_CHARS);
-
-  const combinedPreferred = resolvePreferredSpanForTarget(combinedAnnotated, winningChunk, true);
-
-  if (snippetMode === 'raw') {
-    const rawCap = explicitMaxChars ?? DEFAULT_RAW_SAFETY_CAP_CHARS;
-    const snippet = combinedAnnotated
-      ? extractQueryFocusedSnippet(combinedAnnotated, snippetQuery, {
-          maxChars: previewCap,
-          preferredSpan: combinedPreferred,
-        })
-      : '';
-    return {
-      record: {
-        ...rawRecord,
-        input: capRawField(rawInput, rawCap),
-        output: capRawField(rawOutput, rawCap),
-      },
-      snippet,
-    };
-  }
 
   if (snippetMode === 'condensed') {
     const maxChars = explicitMaxChars ?? OTHER_SNIPPET_DEFAULT_MAX_CHARS;
@@ -701,15 +713,54 @@ function formatObservationResult(
     };
   }
 
-  // Default: 'query_focused'
-  const maxChars = previewCap;
-  const snippet = combinedAnnotated
-    ? extractQueryFocusedSnippet(combinedAnnotated, snippetQuery, {
-        maxChars,
-        preferredSpan: combinedPreferred,
-      })
-    : '';
+  const toolPrefix = [rawRecord.tool_name, rawRecord.file_path].filter(Boolean).join(' ');
+  const combinedAnnotated = [
+    toolPrefix ? `[${toolPrefix}]` : '',
+    annotatedInput || '',
+    annotatedOutput || '',
+  ]
+    .filter(Boolean)
+    .join('\n');
 
+  const previewCap =
+    explicitMaxChars ??
+    (obsKind === 'prompt' ? PROMPT_SNIPPET_DEFAULT_MAX_CHARS : OTHER_SNIPPET_DEFAULT_MAX_CHARS);
+
+  let resolvedChunk: WinningChunkMeta | undefined;
+  const getResolvedChunk = (): WinningChunkMeta | undefined => {
+    if (resolvedChunk === undefined && winningChunk !== undefined) {
+      resolvedChunk = resolveWinningChunkForRecord(rawRecord, winningChunk);
+    }
+    return resolvedChunk;
+  };
+
+  const snippet = !combinedAnnotated
+    ? ''
+    : combinedAnnotated.length <= previewCap
+      ? combinedAnnotated
+      : extractQueryFocusedSnippet(combinedAnnotated, snippetQuery, {
+          maxChars: previewCap,
+          preferredSpan: resolvePreferredSpanForTarget(
+            combinedAnnotated,
+            getResolvedChunk(),
+            true
+          ),
+          precomputedSignals: snippetSignals,
+        });
+
+  if (snippetMode === 'raw') {
+    const rawCap = explicitMaxChars ?? DEFAULT_RAW_SAFETY_CAP_CHARS;
+    return {
+      record: {
+        ...rawRecord,
+        input: capRawField(rawInput, rawCap),
+        output: capRawField(rawOutput, rawCap),
+      },
+      snippet,
+    };
+  }
+
+  // Default: 'query_focused'
   if (!includeFullRecord) {
     return {
       record: stripObservationPayloadFields(rawRecord),
@@ -717,36 +768,46 @@ function formatObservationResult(
     };
   }
 
-  const effectiveSignals = parsedWindow ? parseQuerySignals(snippetQuery) : signals;
+  const maxChars = previewCap;
   const [inBudget, outBudget] = allocateFieldBudgets(
     annotatedInput?.length ?? 0,
     annotatedOutput?.length ?? 0,
-    hasAnyQueryTerm(annotatedInput, effectiveSignals),
-    hasAnyQueryTerm(annotatedOutput, effectiveSignals),
+    hasAnyQueryTerm(annotatedInput, snippetSignals),
+    hasAnyQueryTerm(annotatedOutput, snippetSignals),
     maxChars
   );
 
-  const inputPreferred = annotatedInput
-    ? resolvePreferredSpanForTarget(annotatedInput, winningChunk, !annotatedOutput)
-    : undefined;
-  const outputPreferred = annotatedOutput
-    ? resolvePreferredSpanForTarget(annotatedOutput, winningChunk, !annotatedInput)
-    : undefined;
+  const inMax = Math.max(FIELD_BUDGET_MIN_CHARS, inBudget);
+  const outMax = Math.max(FIELD_BUDGET_MIN_CHARS, outBudget);
 
   const formattedInput =
     annotatedInput === null
       ? null
-      : extractQueryFocusedSnippet(annotatedInput, snippetQuery, {
-          maxChars: Math.max(FIELD_BUDGET_MIN_CHARS, inBudget),
-          preferredSpan: inputPreferred,
-        });
+      : annotatedInput.length <= inMax
+        ? annotatedInput
+        : extractQueryFocusedSnippet(annotatedInput, snippetQuery, {
+            maxChars: inMax,
+            preferredSpan: resolvePreferredSpanForTarget(
+              annotatedInput,
+              getResolvedChunk(),
+              !annotatedOutput
+            ),
+            precomputedSignals: snippetSignals,
+          });
   const formattedOutput =
     annotatedOutput === null
       ? null
-      : extractQueryFocusedSnippet(annotatedOutput, snippetQuery, {
-          maxChars: Math.max(FIELD_BUDGET_MIN_CHARS, outBudget),
-          preferredSpan: outputPreferred,
-        });
+      : annotatedOutput.length <= outMax
+        ? annotatedOutput
+        : extractQueryFocusedSnippet(annotatedOutput, snippetQuery, {
+            maxChars: outMax,
+            preferredSpan: resolvePreferredSpanForTarget(
+              annotatedOutput,
+              getResolvedChunk(),
+              !annotatedInput
+            ),
+            precomputedSignals: snippetSignals,
+          });
 
   return {
     record: {
@@ -773,15 +834,41 @@ function docKey(recordType: string, id: string): string {
   return `${recordType}:${id}`;
 }
 
-function cosineSimilarity(a: number[], b: number[]): number {
-  if (!a || !b || a.length === 0 || b.length === 0 || a.length !== b.length) return 0;
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
+function vectorNorm(a: ArrayLike<number>): number {
+  let sumSq = 0;
   for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
+    const v = a[i];
+    sumSq += v * v;
+  }
+  return Math.sqrt(sumSq);
+}
+
+function cosineSimilarity(
+  a: ArrayLike<number>,
+  b: ArrayLike<number>,
+  precomputedNormA?: number
+): number {
+  if (!a || !b || a.length === 0 || b.length === 0 || a.length !== b.length) return 0;
+  const len = a.length;
+  let dot = 0;
+  let normB = 0;
+  if (precomputedNormA !== undefined) {
+    if (precomputedNormA === 0) return 0;
+    for (let i = 0; i < len; i++) {
+      const bv = b[i];
+      dot += a[i] * bv;
+      normB += bv * bv;
+    }
+    const denom = precomputedNormA * Math.sqrt(normB);
+    return denom === 0 ? 0 : dot / denom;
+  }
+  let normA = 0;
+  for (let i = 0; i < len; i++) {
+    const av = a[i];
+    const bv = b[i];
+    dot += av * bv;
+    normA += av * av;
+    normB += bv * bv;
   }
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
   return denom === 0 ? 0 : dot / denom;
@@ -1776,14 +1863,18 @@ function findEntitySeeds(
       )
       .all(...queryParams) as Array<{ id: string; name: string; embedding: Buffer }>;
 
-    for (const r of embRows) {
-      const qdrantScore = denseScoresMap.get(docKey('entity', r.id));
-      const sim = qdrantScore !== undefined
-        ? qdrantScore
-        : cosineSimilarity(queryVec, deserializeEmbedding(r.embedding));
-      if (sim >= MIN_ENTITY_DENSE_SIM) {
-        nameById.set(r.id, r.name);
-        denseHitsMap.set(r.id, sim);
+    if (embRows.length > 0) {
+      const queryNorm = vectorNorm(queryVec);
+      for (const r of embRows) {
+        const qdrantScore = denseScoresMap.get(docKey('entity', r.id));
+        const sim =
+          qdrantScore !== undefined
+            ? qdrantScore
+            : cosineSimilarity(queryVec, deserializeEmbeddingFloat32(r.embedding), queryNorm);
+        if (sim >= MIN_ENTITY_DENSE_SIM) {
+          nameById.set(r.id, r.name);
+          denseHitsMap.set(r.id, sim);
+        }
       }
     }
   }
@@ -1829,13 +1920,14 @@ function countScopedCorpusSize(db: ReturnType<typeof getDb>, ctx: FilterContext)
   const obsScopeSql = buildHierarchicalScopeSql({ tableAlias: 'o', ...scopeOpts });
   const noteScopeSql = buildHierarchicalScopeSql({ tableAlias: 'n', ...scopeOpts });
 
-  const obsRow = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM observations o WHERE ${obsScopeSql.clause}`)
-    .get(...obsScopeSql.params) as { cnt: number } | undefined;
-  const noteRow = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM notes n WHERE ${noteScopeSql.clause}`)
-    .get(...noteScopeSql.params) as { cnt: number } | undefined;
-  return (obsRow?.cnt ?? 0) + (noteRow?.cnt ?? 0);
+  const row = db
+    .prepare(
+      `SELECT
+        (SELECT COUNT(*) FROM observations o WHERE ${obsScopeSql.clause}) +
+        (SELECT COUNT(*) FROM notes n WHERE ${noteScopeSql.clause}) AS cnt`
+    )
+    .get(...obsScopeSql.params, ...noteScopeSql.params) as { cnt: number } | undefined;
+  return row?.cnt ?? 0;
 }
 
 function pruneStopEntitySeeds(
@@ -1844,8 +1936,6 @@ function pruneStopEntitySeeds(
   entitySeeds: Map<string, EntitySeed>
 ): void {
   if (entitySeeds.size === 0) return;
-  const corpusSize = countScopedCorpusSize(db, ctx);
-  if (corpusSize < STOP_ENTITY_MIN_CORPUS) return;
 
   const seedIds = Array.from(entitySeeds.keys());
   const seedPlaceholders = seedIds.map(() => '?').join(',');
@@ -1866,6 +1956,16 @@ function pruneStopEntitySeeds(
       `
     )
     .all(...seedIds, ...seedIds) as Array<{ seed_id: string; degree: number }>;
+
+  // Any prunable seed must exceed STOP_ENTITY_MIN_CORPUS * STOP_ENTITY_MAX_RATIO;
+  // skip the scoped corpus COUNT(*) scan whenever no seed can possibly be pruned.
+  const minPrunableDegree = STOP_ENTITY_MIN_CORPUS * STOP_ENTITY_MAX_RATIO;
+  if (!degreeRows.some((row) => row.degree > minPrunableDegree)) {
+    return;
+  }
+
+  const corpusSize = countScopedCorpusSize(db, ctx);
+  if (corpusSize < STOP_ENTITY_MIN_CORPUS) return;
 
   const maxDegree = corpusSize * STOP_ENTITY_MAX_RATIO;
   for (const row of degreeRows) {
@@ -2408,16 +2508,22 @@ function gatherTemporalCandidates(
   }
 }
 
-async function embedDenseQuery(parsed: ParsedSearchQuery): Promise<DenseEmbedStepResult> {
+async function embedDenseQuery(
+  parsed: ParsedSearchQuery,
+  timings: SearchStageTimingsMs
+): Promise<DenseEmbedStepResult> {
+  const tEmbed = performance.now();
   const recipe = resolveEmbedderRecipe();
   const verification = verifyOrCreateStoreMeta();
   const isMismatch = !verification.match && recipe.embed_tier !== 'none';
   const qdrantAlias = verification.meta?.qdrant_alias || 'brain';
 
   if (recipe.embed_tier === 'none') {
+    timings.embed = roundMs(performance.now() - tEmbed);
     return { mode: 'bm25', degradedMessage: undefined, queryVec: [], qdrantAlias };
   }
   if (isMismatch) {
+    timings.embed = roundMs(performance.now() - tEmbed);
     return {
       mode: 'bm25',
       degradedMessage: verification.mismatchReason,
@@ -2428,6 +2534,7 @@ async function embedDenseQuery(parsed: ParsedSearchQuery): Promise<DenseEmbedSte
 
   try {
     const queryVec = await embedQuery(parsed.q);
+    timings.embed = roundMs(performance.now() - tEmbed);
     return {
       mode: 'hybrid',
       degradedMessage: undefined,
@@ -2435,6 +2542,7 @@ async function embedDenseQuery(parsed: ParsedSearchQuery): Promise<DenseEmbedSte
       qdrantAlias,
     };
   } catch (err) {
+    timings.embed = roundMs(performance.now() - tEmbed);
     logger.warn(
       { error: err instanceof Error ? err.message : String(err) },
       'dense query embedding failed, falling back to BM25'
@@ -2471,7 +2579,7 @@ async function queryQdrantDenseHits(
       parsed.limit * QDRANT_DEFAULT_LIMIT_MULT,
       QDRANT_DEFAULT_MIN_LIMIT
     ),
-    with_payload: true,
+    with_payload: [...QDRANT_SEARCH_PAYLOAD_FIELDS],
     ...(filter ? { filter } : {}),
   });
 }
@@ -2568,6 +2676,7 @@ function gatherDenseFallbackCandidates(
 async function gatherDenseCandidates(
   db: ReturnType<typeof getDb>,
   parsed: ParsedSearchQuery,
+  embedPromise: Promise<DenseEmbedStepResult>,
   candidateMap: Map<string, CandidateDoc>,
   timings: SearchStageTimingsMs
 ): Promise<{
@@ -2580,9 +2689,7 @@ async function gatherDenseCandidates(
   const denseScoresMap = new Map<string, number>();
   const winningChunks = new Map<string, WinningChunkMeta>();
 
-  const tEmbed = performance.now();
-  const { mode, degradedMessage, queryVec, qdrantAlias } = await embedDenseQuery(parsed);
-  timings.embed = roundMs(performance.now() - tEmbed);
+  const { mode, degradedMessage, queryVec, qdrantAlias } = await embedPromise;
 
   if (mode === 'hybrid' && queryVec.length > 0) {
     let qdrantReturnedHits = false;
@@ -2730,19 +2837,28 @@ async function gatherSearchCandidates(
 ): Promise<GatheredCandidates> {
   const candidateMap = new Map<string, CandidateDoc>();
 
-  // Signal 1: Two-tier SQLite FTS5 BM25 retrieval across all requested record types
-  const tFts = performance.now();
-  gatherFtsCandidates(db, parsed, candidateMap);
-  timings.fts = roundMs(performance.now() - tFts);
+  // Kick off dense query embedding before synchronous SQLite FTS5 + temporal queries
+  // so remote/GPU/ONNX I/O overlaps with local SQLite execution.
+  const embedPromise = embedDenseQuery(parsed, timings);
 
-  // Signal 1b: Auxiliary Temporal Window Recall (when query expresses a temporal window)
-  const tTemporal = performance.now();
-  gatherTemporalCandidates(db, parsed, candidateMap);
-  timings.temporal = roundMs(performance.now() - tTemporal);
+  try {
+    // Signal 1: Two-tier SQLite FTS5 BM25 retrieval across all requested record types
+    const tFts = performance.now();
+    gatherFtsCandidates(db, parsed, candidateMap);
+    timings.fts = roundMs(performance.now() - tFts);
+
+    // Signal 1b: Auxiliary Temporal Window Recall (when query expresses a temporal window)
+    const tTemporal = performance.now();
+    gatherTemporalCandidates(db, parsed, candidateMap);
+    timings.temporal = roundMs(performance.now() - tTemporal);
+  } catch (err) {
+    embedPromise.catch(() => {});
+    throw err;
+  }
 
   // Signal 2: Dense vector retrieval (Qdrant + bounded SQLite scan fallback)
   const { mode, degradedMessage, queryVec, denseScoresMap, winningChunks } =
-    await gatherDenseCandidates(db, parsed, candidateMap, timings);
+    await gatherDenseCandidates(db, parsed, embedPromise, candidateMap, timings);
 
   // Signal 3: Entity-Graph 1-hop discovery & boosting
   const tEntity = performance.now();
@@ -2766,12 +2882,16 @@ function backfillLocalCosineScores(gathered: GatheredCandidates): void {
   const { candidates, mode, queryVec, denseScoresMap } = gathered;
   if (mode !== 'hybrid' || queryVec.length === 0) return;
 
+  let queryNorm: number | undefined;
   for (const c of candidates) {
     const key = docKey(c.record_type, c.id);
     if (!denseScoresMap.has(key) && c.embedding) {
-      const vec = deserializeEmbedding(c.embedding);
+      const vec = deserializeEmbeddingFloat32(c.embedding);
       if (vec.length === queryVec.length) {
-        denseScoresMap.set(key, cosineSimilarity(queryVec, vec));
+        if (queryNorm === undefined) {
+          queryNorm = vectorNorm(queryVec);
+        }
+        denseScoresMap.set(key, cosineSimilarity(queryVec, vec, queryNorm));
       }
     }
   }
@@ -3050,17 +3170,22 @@ function postProcessSearchResults(
     sliced = selected;
   }
 
+  const snippetQuery = parsedWindow
+    ? `${q} ${new Date(parsedWindow.centerMs).toISOString().slice(0, 10)}`
+    : q;
+  const snippetSignals = parsedWindow ? parseQuerySignals(snippetQuery) : querySignals;
+
   const results: SearchResultItem[] = sliced.map((c) => {
     let recordOut = c.record;
     let snippetOut: string | undefined;
     if (c.record_type === 'observation') {
       const formatted = formatObservationResult(
         c.record,
-        q,
         querySignals,
+        snippetQuery,
+        snippetSignals,
         snippetMode,
         explicitMaxChars,
-        parsedWindow,
         winningChunks.get(docKey(c.record_type, c.id)),
         includeFullRecord
       );

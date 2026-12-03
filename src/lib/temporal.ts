@@ -205,6 +205,11 @@ const NUM_TOKEN_SRC =
 const NUM_TOKEN_NO_ARTICLE_SRC =
   'a\\s{1,4}couple(?:\\s{1,4}of)?|a\\s{1,4}few|twenty|nineteen|eighteen|seventeen|sixteen|fifteen|fourteen|thirteen|twelve|eleven|ten|nine|eight|seven|six|five|four|three|two|one|\\d{1,3}';
 
+// Fast single-pass superset cue check: if none of these temporal tokens appear,
+// none of the 6 relative-date regexes below can match.
+const RELATIVE_DATE_QUICK_CUE_RE =
+  /\b(?:yesterday|tomorrow|tonight|today|morning|afternoon|evening|days?|weeks?|months?|years?|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b/i;
+
 const DAY_ANCHOR_RE =
   /\b(the\s{1,4}day\s{1,4}before\s{1,4}yesterday|the\s{1,4}day\s{1,4}after\s{1,4}tomorrow|this\s{1,4}morning|this\s{1,4}afternoon|this\s{1,4}evening|yesterday|tomorrow|tonight|today)\b/gi;
 
@@ -370,13 +375,17 @@ export function resolveRelativeDates(
     return { resolved: [], annotatedText: text ?? '' };
   }
 
+  const scanEnd = alignUtf16End(text, Math.min(text.length, MAX_TEMPORAL_SCAN_CHARS), 0);
+  const scanText = scanEnd === text.length ? text : text.slice(0, scanEnd);
+  if (!RELATIVE_DATE_QUICK_CUE_RE.test(scanText)) {
+    return { resolved: [], annotatedText: text };
+  }
+
   const anchorDate = parseTimestampUtc(anchor, ANCHOR_PARSE_OPTIONS);
   if (!anchorDate) {
     return { resolved: [], annotatedText: text };
   }
 
-  const scanEnd = alignUtf16End(text, Math.min(text.length, MAX_TEMPORAL_SCAN_CHARS), 0);
-  const scanText = scanEnd === text.length ? text : text.slice(0, scanEnd);
   const base = toUtcYmd(anchorDate);
   const candidates: ResolvedDateAnnotation[] = [];
 

@@ -615,16 +615,20 @@ export function serializeEmbedding(vector: number[]): Buffer {
   return Buffer.from(Float32Array.from(vector).buffer);
 }
 
-export function deserializeEmbedding(blob: Buffer): number[] {
+export function deserializeEmbeddingFloat32(blob: Buffer): Float32Array {
   const byteLength = blob.byteLength - (blob.byteLength % Float32Array.BYTES_PER_ELEMENT);
-  if (byteLength === 0) return [];
+  if (byteLength === 0) return new Float32Array(0);
   if (blob.byteOffset % Float32Array.BYTES_PER_ELEMENT !== 0) {
     const aligned = new Uint8Array(byteLength);
     aligned.set(blob.subarray(0, byteLength));
-    return Array.from(new Float32Array(aligned.buffer, 0, byteLength / Float32Array.BYTES_PER_ELEMENT));
+    return new Float32Array(aligned.buffer, 0, byteLength / Float32Array.BYTES_PER_ELEMENT);
   }
-  const vector = new Float32Array(blob.buffer, blob.byteOffset, byteLength / Float32Array.BYTES_PER_ELEMENT);
-  return Array.from(vector);
+  return new Float32Array(blob.buffer, blob.byteOffset, byteLength / Float32Array.BYTES_PER_ELEMENT);
+}
+
+export function deserializeEmbedding(blob: Buffer): number[] {
+  const view = deserializeEmbeddingFloat32(blob);
+  return view.length === 0 ? [] : Array.from(view);
 }
 
 // Legacy class export for backwards compatibility
