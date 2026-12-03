@@ -83,10 +83,9 @@ const FTS_STRICT_QUERY_LIMIT = 100; // Tier-1 AND/NEAR strict FTS5 candidate cap
 const FTS_STRICT_BM25_MULT = 1.6; // Strict AND/NEAR BM25 promotion over relaxed OR
 const FTS_RELAXED_BM25_OVERLAP_MULT = 1.35; // Floor boost when a doc matches both strict & relaxed FTS5
 const EMBEDDED_SCAN_LIMIT = 500; // Bounded SQLite cosine fallback scan when Qdrant returns no hits
+// Plain qdrant.search limit: tests.md bisect showed 1fb3f66 searchGroups added ~10 ms at S4 with zero recall gain
 const QDRANT_DEFAULT_LIMIT_MULT = 4;
 const QDRANT_DEFAULT_MIN_LIMIT = 150;
-const QDRANT_OBS_FLAT_LIMIT_MULT = 8; // Wider flat Qdrant fetch when chunked observations bypass searchGroups
-const QDRANT_OBS_FLAT_MIN_LIMIT = 300;
 const TEMPORAL_WINDOW_ROW_LIMIT = 150;
 const TEMPORAL_RESOLVED_OVERLAP_LIMIT = 100;
 
@@ -2466,56 +2465,15 @@ async function queryQdrantDenseHits(
     parsed.includeGlobal,
     childProjectIds
   );
-  let searchRes: QdrantSearchHit[] = [];
-
-  if (
-    parsed.recordTypes.includes('observation') &&
-    typeof (qdrant as any).searchGroups === 'function'
-  ) {
-    try {
-      const groupsRes = await (qdrant as any).searchGroups(alias, {
-        vector: queryVec,
-        group_by: 'record_id',
-        group_size: 1,
-        limit: Math.max(
-          parsed.limit * QDRANT_DEFAULT_LIMIT_MULT,
-          QDRANT_DEFAULT_MIN_LIMIT
-        ),
-        with_payload: true,
-        ...(filter ? { filter } : {}),
-      });
-      if (Array.isArray(groupsRes?.groups)) {
-        searchRes = groupsRes.groups.flatMap((g: any) =>
-          Array.isArray(g?.hits) ? g.hits : []
-        );
-      }
-    } catch (groupErr) {
-      logger.warn(
-        { error: groupErr instanceof Error ? groupErr.message : String(groupErr) },
-        'qdrant searchGroups failed; falling back to qdrant.search'
-      );
-      searchRes = [];
-    }
-  }
-
-  if (searchRes.length === 0) {
-    searchRes = await qdrant.search(alias, {
-      vector: queryVec,
-      limit: parsed.recordTypes.includes('observation')
-        ? Math.max(
-            parsed.limit * QDRANT_OBS_FLAT_LIMIT_MULT,
-            QDRANT_OBS_FLAT_MIN_LIMIT
-          )
-        : Math.max(
-            parsed.limit * QDRANT_DEFAULT_LIMIT_MULT,
-            QDRANT_DEFAULT_MIN_LIMIT
-          ),
-      with_payload: true,
-      ...(filter ? { filter } : {}),
-    });
-  }
-
-  return searchRes;
+  return qdrant.search(alias, {
+    vector: queryVec,
+    limit: Math.max(
+      parsed.limit * QDRANT_DEFAULT_LIMIT_MULT,
+      QDRANT_DEFAULT_MIN_LIMIT
+    ),
+    with_payload: true,
+    ...(filter ? { filter } : {}),
+  });
 }
 
 function hydrateQdrantDenseHits(

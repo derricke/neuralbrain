@@ -478,7 +478,7 @@ describe('Clean Observation Embed Text & Passage-Level Multi-Vector Chunking', (
       limit: 10,
     });
 
-    expect(searchCalls[0].limit).toBe(300);
+    expect(searchCalls[0].limit).toBe(150);
     expect(res10.mode).toBe('hybrid');
     expect(res10.results.map((r) => r.id)).toEqual(['obs-tail-anchor', 'obs-decoy']);
 
@@ -487,14 +487,14 @@ describe('Clean Observation Embed Text & Passage-Level Multi-Vector Chunking', (
     expect(res10.results[0].snippet).toContain(tailFact);
     expect(res10.results[0].record.output).toBeUndefined();
 
-    // Verify limit scaling when limit=50 -> Math.max(50 * 8, 300) = 400 in qdrant.search fallback
+    // Verify limit scaling when limit=50 -> Math.max(50 * 4, 150) = 200
     await hybridSearch({
       q: 'xylophone cascade conjecture',
       project_id: 'nb-qdrant-anchor',
       record_types: ['observation'],
       limit: 50,
     });
-    expect(searchCalls[1].limit).toBe(400);
+    expect(searchCalls[1].limit).toBe(200);
 
     // Explicit include_full_record: true restores anchored record.output alongside snippet
     const res10Full = await hybridSearch({
@@ -706,7 +706,7 @@ describe('Clean Observation Embed Text & Passage-Level Multi-Vector Chunking', (
     }
   });
 
-  it('uses qdrant.searchGroups for observation searches to prevent multi-chunk crowding and falls back cleanly on error or empty groups', async () => {
+  it('uses plain qdrant.search at Math.max(limit * 4, 150), deduplicates multi-chunk hits by max score, and falls back cleanly on error', async () => {
     const tailFact = 'grouped tail anchor endpoint aurora-group-8899';
     const longOutput = `${'preamble filler text '.repeat(35)} ${tailFact}.`;
     captureObservations([
@@ -727,56 +727,58 @@ describe('Clean Observation Embed Text & Passage-Level Multi-Vector Chunking', (
     ]);
     const obs1 = getObservation('obs-grp-1')!;
     const chunks1 = embedWorker.chunkObservationText(buildObservationEmbedText(obs1));
+    const headChunk = chunks1[0];
     const tailChunk = chunks1[chunks1.length - 1];
 
     embedding.setCustomEmbedder(async () => [0.1, 0.2, 0.3, 0.4]);
 
-    // 1. searchGroups succeeds -> qdrant.search NOT called, group_by='record_id', group_size=1
-    const searchGroupsMock = jest.fn(async (_col: string, _opts: any) => ({
-      groups: [
-        {
-          id: 'obs-grp-1',
-          hits: [
-            {
-              id: toQdrantPointId(`obs-grp-1#c${tailChunk.idx}`),
-              score: 0.94,
-              payload: {
-                record_id: 'obs-grp-1',
-                record_type: 'observation',
-                chunk_idx: tailChunk.idx,
-                chunk_start: tailChunk.start,
-                chunk_end: tailChunk.end,
-                text: tailChunk.text,
-              },
-            },
-          ],
+    // 1. Plain qdrant.search is called (searchGroups is never invoked), deduplicating multiple chunks
+    //    for obs-grp-1 by keeping the highest-scoring chunk (tailChunk at 0.94 over headChunk at 0.61).
+    const searchGroupsSpy = jest.fn(async () => ({ groups: [] }));
+    const searchMock = jest.fn(async (_col: string, _opts: any) => [
+      {
+        id: toQdrantPointId(`obs-grp-1#c${headChunk.idx}`),
+        score: 0.61,
+        payload: {
+          record_id: 'obs-grp-1',
+          record_type: 'observation',
+          chunk_idx: headChunk.idx,
+          chunk_start: headChunk.start,
+          chunk_end: headChunk.end,
+          text: headChunk.text,
         },
-        {
-          id: 'obs-grp-2',
-          hits: [
-            {
-              id: toQdrantPointId('obs-grp-2'),
-              score: 0.77,
-              payload: {
-                record_id: 'obs-grp-2',
-                record_type: 'observation',
-                chunk_idx: 0,
-                chunk_start: 0,
-                chunk_end: 35,
-                text: 'second distinct observation content',
-              },
-            },
-          ],
+      },
+      {
+        id: toQdrantPointId(`obs-grp-1#c${tailChunk.idx}`),
+        score: 0.94,
+        payload: {
+          record_id: 'obs-grp-1',
+          record_type: 'observation',
+          chunk_idx: tailChunk.idx,
+          chunk_start: tailChunk.start,
+          chunk_end: tailChunk.end,
+          text: tailChunk.text,
         },
-      ],
-    }));
-    const searchSpyMock = jest.fn(async () => []);
+      },
+      {
+        id: toQdrantPointId('obs-grp-2'),
+        score: 0.77,
+        payload: {
+          record_id: 'obs-grp-2',
+          record_type: 'observation',
+          chunk_idx: 0,
+          chunk_start: 0,
+          chunk_end: 35,
+          text: 'second distinct observation content',
+        },
+      },
+    ]);
     jest.spyOn(embedWorker, 'getQdrantClient').mockReturnValue({
-      searchGroups: searchGroupsMock,
-      search: searchSpyMock,
+      searchGroups: searchGroupsSpy,
+      search: searchMock,
     } as any);
 
-    const groupedRes = await hybridSearch({
+    const flatRes = await hybridSearch({
       q: 'unrelated query without lexical match',
       project_id: 'nb-qdrant-groups',
       record_types: ['observation'],
@@ -784,61 +786,36 @@ describe('Clean Observation Embed Text & Passage-Level Multi-Vector Chunking', (
       max_record_chars: 220,
       limit: 10,
     });
-    expect(searchGroupsMock).toHaveBeenCalledTimes(1);
-    expect(searchGroupsMock.mock.calls[0][1]).toMatchObject({
-      group_by: 'record_id',
-      group_size: 1,
+    expect(searchGroupsSpy).not.toHaveBeenCalled();
+    expect(searchMock).toHaveBeenCalledTimes(1);
+    expect(searchMock.mock.calls[0][1]).toMatchObject({
       limit: 150,
       with_payload: true,
     });
-    expect(searchSpyMock).not.toHaveBeenCalled();
-    expect(groupedRes.results.map((r) => r.id)).toEqual(['obs-grp-1', 'obs-grp-2']);
-    expect(groupedRes.results[0].snippet).toContain(tailFact);
+    expect(flatRes.results.map((r) => r.id)).toEqual(['obs-grp-1', 'obs-grp-2']);
+    expect(flatRes.results[0].snippet).toContain(tailFact);
 
-    // 2. searchGroups throws -> falls back cleanly to qdrant.search with widened limit 300
-    const throwFallbackSearch = jest.fn(async (_col: string, _opts: any) => [
-      {
-        id: toQdrantPointId('obs-grp-2'),
-        score: 0.88,
-        payload: { record_id: 'obs-grp-2', record_type: 'observation' },
-      },
-    ]);
+    // 2. Limit scales as Math.max(limit * 4, 150) for larger limits (e.g. limit=50 -> 200)
+    await hybridSearch({
+      q: 'unrelated query without lexical match',
+      project_id: 'nb-qdrant-groups',
+      record_types: ['observation'],
+      limit: 50,
+    });
+    expect(searchMock).toHaveBeenCalledTimes(2);
+    expect(searchMock.mock.calls[1][1].limit).toBe(200);
+
+    // 3. qdrant.search throws -> falls back cleanly without throwing (BM25 still serves matches)
     jest.spyOn(embedWorker, 'getQdrantClient').mockReturnValue({
-      searchGroups: jest.fn().mockRejectedValue(new Error('searchGroups unsupported')),
-      search: throwFallbackSearch,
+      search: jest.fn().mockRejectedValue(new Error('qdrant unavailable')),
     } as any);
 
     const errFallbackRes = await hybridSearch({
-      q: 'unrelated query without lexical match',
+      q: 'second distinct observation content',
       project_id: 'nb-qdrant-groups',
       record_types: ['observation'],
       limit: 10,
     });
-    expect(throwFallbackSearch).toHaveBeenCalledTimes(1);
-    expect(throwFallbackSearch.mock.calls[0][1].limit).toBe(300);
-    expect(errFallbackRes.results.map((r) => r.id)).toEqual(['obs-grp-2']);
-
-    // 3. searchGroups returns empty groups -> falls back cleanly to qdrant.search with widened limit 300
-    const emptyFallbackSearch = jest.fn(async (_col: string, _opts: any) => [
-      {
-        id: toQdrantPointId('obs-grp-1'),
-        score: 0.91,
-        payload: { record_id: 'obs-grp-1', record_type: 'observation' },
-      },
-    ]);
-    jest.spyOn(embedWorker, 'getQdrantClient').mockReturnValue({
-      searchGroups: jest.fn().mockResolvedValue({ groups: [] }),
-      search: emptyFallbackSearch,
-    } as any);
-
-    const emptyFallbackRes = await hybridSearch({
-      q: 'unrelated query without lexical match',
-      project_id: 'nb-qdrant-groups',
-      record_types: ['observation'],
-      limit: 10,
-    });
-    expect(emptyFallbackSearch).toHaveBeenCalledTimes(1);
-    expect(emptyFallbackSearch.mock.calls[0][1].limit).toBe(300);
-    expect(emptyFallbackRes.results.map((r) => r.id)).toEqual(['obs-grp-1']);
+    expect(errFallbackRes.results.map((r) => r.id)).toContain('obs-grp-2');
   });
 });

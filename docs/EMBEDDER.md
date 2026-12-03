@@ -253,7 +253,7 @@ Long observations can dilute single-vector cosine similarity when a short releva
 3. **Indexed Cleanup & Search Aggregation**:
    - `createQdrantCollectionWithIndexes()` creates a `keyword` payload index on `record_id`.
    - `deleteQdrantPoints()` batches record IDs in slices of `500` and deletes by payload filter `{ filter: { must: [{ key: 'record_id', match: { any: batch } }] } }`, removing single-point and multi-chunk points uniformly.
-   - `hybridSearch()` deduplicates multi-chunk Qdrant hits per distinct `record_id` using `qdrant.searchGroups` (`group_by: 'record_id'`, `group_size: 1`, `limit: Math.max(limit * 4, 150)`) when available, falling back cleanly to `qdrant.search` (`limit: Math.max(limit * 8, 300)` when searching observations), aggregates by `max(score)`, and anchors `query_focused` snippet extraction (`formatObservationResult`) onto the highest-scoring chunk's passage via `preferredSpan`.
+   - `hybridSearch()` queries Qdrant with plain `qdrant.search` (`limit: Math.max(limit * 4, 150)`), deduplicates multi-chunk hits per `(record_type, record_id)` by `max(score)` in `hydrateQdrantDenseHits()`, and anchors `query_focused` snippet extraction (`formatObservationResult`) onto the highest-scoring chunk's passage via `preferredSpan`.
 
 ### Upgrading Existing Stores (Pre-0.2.0 Data)
 
