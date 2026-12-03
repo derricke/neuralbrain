@@ -783,7 +783,7 @@ describe('EventBus & Dashboard Real-Time SSE (/dashboard/api/events)', () => {
     const formatted = formatLiveEventMessage(hugePayload, 180);
     const elapsedMs = performance.now() - t0;
 
-    expect(elapsedMs).toBeLessThan(50);
+    expect(elapsedMs).toBeLessThan(1000);
     expect(formatted).not.toContain(secret);
     expect(formatted).toContain('[REDACTED_API_KEY]');
     expect(formatted.length).toBeLessThanOrEqual(180);

@@ -5,7 +5,7 @@ import { createApp } from '../../app';
 import { getDb, resetDb } from '../../lib/db';
 import { openDatabase } from '../../lib/sqlite';
 import { inspectSchemaAlignment } from '../../lib/storeDiagnostics';
-import { serializeEmbedding, resolveEmbedderRecipe } from '../../learning/embedding';
+import { resolveEmbedderRecipe } from '../../learning/embedding';
 import { detectQueryKindIntent, hybridSearch, parseSignalTags } from '../../learning/search';
 import { commitStoreMeta } from '../../learning/storeMeta';
 import { detectQuerySignalIntent } from '../../lib/signalTags';
@@ -203,7 +203,6 @@ describe('signal_tags storage, search boosting, filtering, resilience, and archi
         { id: 'obs-untagged-cache', score: 0.88, payload: { record_id: 'obs-untagged-cache', record_type: 'observation' } },
       ],
     } as any);
-    void serializeEmbedding;
 
     try {
       const hybRes = await hybridSearch({

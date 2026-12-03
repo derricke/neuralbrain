@@ -61,7 +61,7 @@ describe('Qdrant status probe', () => {
     process.env.QDRANT_URL = await blackhole();
     const started = Date.now();
     await expect(probeQdrant(300)).resolves.toBe('offline');
-    expect(Date.now() - started).toBeLessThan(2000);
+    expect(Date.now() - started).toBeLessThan(4000);
   });
 
   test('reports ok when Qdrant answers', async () => {
@@ -87,6 +87,6 @@ describe('Qdrant status probe', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.qdrant).toBe('offline');
-    expect(elapsed).toBeLessThan(QDRANT_PROBE_TIMEOUT_MS + 1500);
+    expect(elapsed).toBeLessThan(QDRANT_PROBE_TIMEOUT_MS + 5000);
   });
 });

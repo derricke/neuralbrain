@@ -1,7 +1,9 @@
 import { randomUUID } from 'crypto';
 import { getDb } from '../lib/db';
 import { emitBrainEvent } from '../lib/eventBus';
+import { toIsoTimestamp } from '../lib/recurrence';
 import { redactSecrets } from '../lib/redactSecrets';
+import { optionalString } from '../lib/validation';
 import {
   buildHierarchicalScopeSql,
   classifyMatchTier,
@@ -101,14 +103,6 @@ function makeSchemaError(message: string): Error {
   const err = new Error(message);
   (err as any).code = 'SCHEMA_INVALID';
   return err;
-}
-
-function optionalString(value: unknown, field: string): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== 'string') {
-    throw makeSchemaError(`${field} must be a string`);
-  }
-  return value.trim() || null;
 }
 
 /**
@@ -836,17 +830,6 @@ export function getSessionDetails(
   return { session, observations, notes, actions };
 }
 
-function toIsoTimestamp(ts: number | string): string {
-  if (typeof ts === 'number') {
-    return new Date(ts * 1000).toISOString();
-  }
-  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(ts)) {
-    return new Date(`${ts.replace(' ', 'T')}Z`).toISOString();
-  }
-  const parsed = new Date(ts);
-  return Number.isNaN(parsed.getTime()) ? ts : parsed.toISOString();
-}
-
 /**
  * Build a chronological replay timeline of observations, notes, and actions
  * associated with a session.
@@ -861,7 +844,7 @@ export function getSessionReplay(
   const timeline: SessionReplayItem[] = [
     ...details.observations.map((obs): SessionReplayItem => ({
       kind: 'observation',
-      timestamp: toIsoTimestamp(obs.created_at),
+      timestamp: toIsoTimestamp(obs.created_at, { fallback: 'raw' }),
       id: obs.id,
       title: obs.tool_name ? `${obs.kind}: ${obs.tool_name}` : obs.kind,
       detail: obs.output ?? obs.input ?? null,
@@ -875,7 +858,7 @@ export function getSessionReplay(
     })),
     ...details.notes.map((note): SessionReplayItem => ({
       kind: 'note',
-      timestamp: toIsoTimestamp(note.created_at),
+      timestamp: toIsoTimestamp(note.created_at, { fallback: 'raw' }),
       id: note.id,
       title: note.title,
       detail: note.content,
@@ -887,7 +870,7 @@ export function getSessionReplay(
     })),
     ...details.actions.map((action): SessionReplayItem => ({
       kind: 'action',
-      timestamp: toIsoTimestamp(action.created_at),
+      timestamp: toIsoTimestamp(action.created_at, { fallback: 'raw' }),
       id: action.id,
       title: action.title,
       detail: action.description,
@@ -929,8 +912,8 @@ function pickPreferredLatestSession(
   const handoffRow = handoffStmt.get(...params) as SessionRecord | undefined;
   if (!handoffRow || handoffRow.id === newestRow.id) return newestRow;
 
-  const newestMs = newestRow.ended_at ? Date.parse(toIsoTimestamp(newestRow.ended_at)) : Number.NaN;
-  const handoffMs = handoffRow.ended_at ? Date.parse(toIsoTimestamp(handoffRow.ended_at)) : Number.NaN;
+  const newestMs = newestRow.ended_at ? Date.parse(toIsoTimestamp(newestRow.ended_at, { fallback: 'raw' })) : Number.NaN;
+  const handoffMs = handoffRow.ended_at ? Date.parse(toIsoTimestamp(handoffRow.ended_at, { fallback: 'raw' })) : Number.NaN;
   if (
     Number.isFinite(newestMs) &&
     Number.isFinite(handoffMs) &&

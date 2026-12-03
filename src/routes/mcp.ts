@@ -3,6 +3,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { BrainMcpHandlers, createBrainMcpServer } from '../mcp/server';
 import { resolveCanonicalProjectId } from '../lib/projectSlug';
 import { logger } from '../lib/logger';
+import { clampLimit } from '../lib/validation';
 import { hybridSearch } from '../learning/search';
 import { createNote } from '../memory/noteStore';
 import { getFailurePatterns } from '../memory/failurePatternStore';
@@ -41,9 +42,8 @@ function errorResult(err: unknown) {
   );
 }
 
-function clampLimit(raw: number | undefined, defaultLimit: number, maxLimit = 200): number {
-  if (raw === undefined || !Number.isFinite(raw)) return defaultLimit;
-  return Math.max(1, Math.min(Math.trunc(raw), maxLimit));
+function clampMcpLimit(raw: number | undefined, defaultLimit: number, maxLimit = 200): number {
+  return clampLimit(raw, defaultLimit, maxLimit, { nonPositiveFallback: 'min' });
 }
 
 function validateScopeAndProject(
@@ -114,13 +114,13 @@ export function createDirectBrainMcpHandlers(
           ...(args.include_full_record !== undefined ? { include_full_record: args.include_full_record } : {}),
           ...(args.kind_weights !== undefined ? { kind_weights: args.kind_weights } : {}),
           ...(args.max_kind_share !== undefined ? { max_kind_share: args.max_kind_share } : {}),
-          ...(args.sources_limit !== undefined ? { sources_limit: clampLimit(args.sources_limit, 20, 100) } : {}),
+          ...(args.sources_limit !== undefined ? { sources_limit: clampMcpLimit(args.sources_limit, 20, 100) } : {}),
           ...(args.sources_offset !== undefined ? { sources_offset: Math.max(0, Math.trunc(args.sources_offset)) } : {}),
           ...(args.min_score !== undefined ? { min_score: args.min_score } : {}),
           ...(args.score_cliff_ratio !== undefined ? { score_cliff_ratio: args.score_cliff_ratio } : {}),
           ...(args.min_results !== undefined ? { min_results: args.min_results } : {}),
           ...(args.max_tokens !== undefined ? { max_tokens: args.max_tokens } : {}),
-          limit: clampLimit(args.limit, 10, 100),
+          limit: clampMcpLimit(args.limit, 10, 100),
           ...(targetProjectId ? { project_id: targetProjectId, scope: 'project' as const } : {}),
           ...(Object.keys(filters).length > 0 ? { filters } : {}),
         });
@@ -170,7 +170,7 @@ export function createDirectBrainMcpHandlers(
           includeChildren: Boolean(args?.include_children),
           includeGlobal: args?.include_global !== false,
           userId: args?.user_id,
-          limit: clampLimit(args?.limit, 5, 200),
+          limit: clampMcpLimit(args?.limit, 5, 200),
         });
         const result = patterns.map((p) => ({
           task_type: p.task_type,
@@ -191,7 +191,7 @@ export function createDirectBrainMcpHandlers(
         const targetProjectId = args?.project_id || defaultProjectId;
         const result = getConsolidationCandidates({
           projectId: targetProjectId,
-          limit: args?.limit !== undefined ? clampLimit(args.limit, 5, 200) : undefined,
+          limit: args?.limit !== undefined ? clampMcpLimit(args.limit, 5, 200) : undefined,
         });
         return jsonText(result);
       } catch (err) {
@@ -267,7 +267,7 @@ export function createDirectBrainMcpHandlers(
           before: args.before,
           userId: args.user_id,
           status: args.status,
-          limit: args.limit !== undefined ? clampLimit(args.limit, 50, 200) : undefined,
+          limit: args.limit !== undefined ? clampMcpLimit(args.limit, 50, 200) : undefined,
         });
         return jsonText({ actions });
       } catch (err) {
@@ -320,7 +320,7 @@ export function createDirectBrainMcpHandlers(
           includeGlobal: args.include_global !== false,
           before: args.before,
           userId: args.user_id,
-          limit: args.limit !== undefined ? clampLimit(args.limit, 50, 200) : undefined,
+          limit: args.limit !== undefined ? clampMcpLimit(args.limit, 50, 200) : undefined,
         });
         return jsonText({ actions });
       } catch (err) {
@@ -370,7 +370,7 @@ export function createDirectBrainMcpHandlers(
           userId: args.user_id,
           status: args.status,
           agentName: args.agent_name,
-          limit: args.limit !== undefined ? clampLimit(args.limit, 50, 200) : undefined,
+          limit: args.limit !== undefined ? clampMcpLimit(args.limit, 50, 200) : undefined,
         });
         return jsonText({ sessions });
       } catch (err) {
@@ -463,7 +463,7 @@ export function createDirectBrainMcpHandlers(
             ...(args.entity_type ? { entity_type: args.entity_type } : {}),
             ...(args.relation ? { relation: args.relation } : {}),
             ...(args.user_id ? { user_id: args.user_id } : {}),
-            ...(args.limit !== undefined ? { limit: clampLimit(args.limit, 50, 200) } : {}),
+            ...(args.limit !== undefined ? { limit: clampMcpLimit(args.limit, 50, 200) } : {}),
           })
         );
         return jsonText(graph);

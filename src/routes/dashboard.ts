@@ -10,7 +10,9 @@ import {
   subscribeBrainEvents,
 } from '../lib/eventBus';
 import { logger } from '../lib/logger';
+import { toIsoTimestamp } from '../lib/recurrence';
 import { getSpoolStats } from '../lib/spool';
+import { parseBoundedLimit } from '../lib/validation';
 import { getAppVersion } from '../lib/version';
 import { verifyOrCreateStoreMeta } from '../learning/storeMeta';
 import { getPendingEmbedCount } from '../memory/embedQueueStore';
@@ -551,13 +553,6 @@ function parseOptionalStringQuery(raw: unknown): string | undefined {
   return trimmed === '' ? undefined : trimmed;
 }
 
-function parseBoundedLimitQuery(raw: unknown, defaultLimit = 50, maxLimit = 200): number {
-  if (raw === undefined || raw === null || raw === '') return defaultLimit;
-  const parsed = parseInt(String(raw), 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) return defaultLimit;
-  return Math.min(parsed, maxLimit);
-}
-
 // GET /dashboard/api/graph: Knowledge graph nodes & edges
 dashboardRouter.get('/api/graph', (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -581,7 +576,7 @@ dashboardRouter.get('/api/graph/entities', (req: Request, res: Response, next: N
       entityType: parseOptionalStringQuery(q.entity_type ?? q.entityType),
       externalRef: parseOptionalStringQuery(q.external_ref ?? q.externalRef),
       userId: parseOptionalStringQuery(q.user_id ?? q.userId),
-      limit: parseBoundedLimitQuery(q.limit, 50, 200),
+      limit: parseBoundedLimit(q.limit, 50, 200),
     });
     res.json({ entities });
   } catch (err) {
@@ -601,7 +596,7 @@ dashboardRouter.get('/api/actions/due', (req: Request, res: Response, next: Next
       before: parseOptionalStringQuery(q.before),
       userId: parseOptionalStringQuery(q.user_id ?? q.userId),
       unremindedOnly: parseOptionalBoolQuery(q.unreminded_only ?? q.unremindedOnly),
-      limit: parseBoundedLimitQuery(q.limit, 50, 200),
+      limit: parseBoundedLimit(q.limit, 50, 200),
     });
     res.json({ actions });
   } catch (err) {
@@ -808,30 +803,6 @@ function isSseStreamAuthValid(
   } catch {
     return false;
   }
-}
-
-function toIsoTimestamp(raw: unknown): string {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    const ms = raw > 1e12 ? raw : raw * 1000;
-    const d = new Date(ms);
-    return Number.isNaN(d.getTime()) ? new Date(0).toISOString() : d.toISOString();
-  }
-  if (typeof raw === 'string' && raw.trim() !== '') {
-    const trimmed = raw.trim();
-    if (/^\d+(\.\d+)?$/.test(trimmed)) {
-      const n = Number(trimmed);
-      const ms = n > 1e12 ? n : n * 1000;
-      const d = new Date(ms);
-      return Number.isNaN(d.getTime()) ? new Date(0).toISOString() : d.toISOString();
-    }
-    const isoCandidate =
-      /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(trimmed) && !trimmed.includes('T')
-        ? `${trimmed.replace(' ', 'T')}Z`
-        : trimmed;
-    const d = new Date(isoCandidate);
-    if (!Number.isNaN(d.getTime())) return d.toISOString();
-  }
-  return new Date(0).toISOString();
 }
 
 function buildSnapshotFromSqlite(limit = 30): BrainLiveEvent[] {

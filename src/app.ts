@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { getDb, isDatabaseUnavailableError } from './lib/db';
 import { logger } from './lib/logger';
 import { parseDurationMs } from './lib/recurrence';
+import { parseBoundedLimit } from './lib/validation';
 import { getAppVersion } from './lib/version';
 import { getCorrelationId, requestTracing } from './middleware/tracing';
 import { createRateLimiter } from './middleware/rateLimiter';
@@ -78,13 +79,6 @@ import { mcpRouter } from './routes/mcp';
 
 const SUMMARY_PUBLIC_COLUMNS =
   'id, scope, project_id, kind, window_from, window_to, outcome, producer_tier, producer_model, prompt_version, verified, version, supersedes, is_latest, sources_expired, created_at';
-
-function parseBoundedLimit(raw: unknown, defaultLimit = 50, maxLimit = 200): number {
-  if (raw === undefined || raw === null || raw === '') return defaultLimit;
-  const parsed = parseInt(String(raw), 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) return defaultLimit;
-  return Math.min(parsed, maxLimit);
-}
 
 function parseBoundedOffset(raw: unknown, defaultOffset = 0): number {
   if (raw === undefined || raw === null || raw === '') return defaultOffset;

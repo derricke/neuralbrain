@@ -11,6 +11,7 @@ import {
   ScopeValue,
 } from '../lib/scope';
 import { Database, transaction } from '../lib/sqlite';
+import { clampLimit, optionalString } from '../lib/validation';
 import { enqueueForEmbedding } from './embedQueueStore';
 
 export const STANDARD_ENTITY_TYPES = [
@@ -206,15 +207,6 @@ function makeError(code: string, message: string): Error {
   return err;
 }
 
-function optionalString(value: unknown, field: string): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== 'string') {
-    throw makeError('SCHEMA_INVALID', `${field} must be a string`);
-  }
-  const trimmed = value.trim();
-  return trimmed === '' ? null : trimmed;
-}
-
 function serializeMetadata(input: {
   metadata?: Record<string, unknown> | string | null;
   metadata_json?: string | null;
@@ -247,13 +239,6 @@ function tryParseJson(raw: string | null | undefined): Record<string, unknown> |
   } catch {
     return { raw };
   }
-}
-
-function clampLimit(raw?: number, defaultLimit = 80, maxLimit = 200): number {
-  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
-    return defaultLimit;
-  }
-  return Math.min(Math.floor(raw), maxLimit);
 }
 
 function clampDepth(raw: unknown): number {

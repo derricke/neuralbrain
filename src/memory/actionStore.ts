@@ -11,6 +11,7 @@ import {
   ScopeValue,
 } from '../lib/scope';
 import { transaction } from '../lib/sqlite';
+import { optionalString } from '../lib/validation';
 import { enqueueForEmbedding } from './embedQueueStore';
 
 export type ActionStatus = 'ready' | 'blocked' | 'in_progress' | 'done' | 'dismissed';
@@ -129,14 +130,6 @@ function makeSchemaError(message: string): Error {
   const err = new Error(message);
   (err as any).code = 'SCHEMA_INVALID';
   return err;
-}
-
-function optionalString(value: unknown, field: string): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== 'string') {
-    throw makeSchemaError(`${field} must be a string`);
-  }
-  return value.trim() || null;
 }
 
 function pickField<T>(camel: T | undefined, snake: T | undefined): T | undefined {

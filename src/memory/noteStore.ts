@@ -11,6 +11,7 @@ import {
 import { redactSecrets } from '../lib/redactSecrets';
 import { enqueueForEmbedding } from './embedQueueStore';
 import { transaction } from '../lib/sqlite';
+import { optionalString } from '../lib/validation';
 
 export type NoteScope = 'project' | 'global' | 'unknown';
 export type NoteType = 'fact' | 'architecture' | 'pattern' | 'workflow' | 'bug' | 'preference' | 'lesson';
@@ -88,16 +89,6 @@ const VALID_TYPES = new Set<NoteType>([
   'preference',
   'lesson',
 ]);
-
-function optionalString(value: unknown, field: string): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== 'string') {
-    const err = new Error(`${field} must be a string`);
-    (err as any).code = 'SCHEMA_INVALID';
-    throw err;
-  }
-  return value.trim() || null;
-}
 
 export function createNote(input: CreateNoteInput): NoteWithRelations {
   if (!input.scope) {

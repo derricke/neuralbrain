@@ -21,8 +21,10 @@ const FIXED_ISO_DURATION_RE =
 
 const SHORT_DURATION_RE = /^(\d+)([smhdw])$/i;
 
-const SQLITE_UTC_DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+const SQLITE_UTC_DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
 const ISO_DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const NUMERIC_TIMESTAMP_RE = /^\d+(?:\.\d+)?$/;
+const EPOCH_ZERO_ISO = new Date(0).toISOString();
 
 export interface ParseTimestampOptions {
   /**
@@ -138,6 +140,44 @@ export function parseTimestampUtc(raw: unknown, options?: ParseTimestampOptions)
 export function formatUtcDatePrefix(raw: unknown, options?: ParseTimestampOptions): string | null {
   const d = parseTimestampUtc(raw, options);
   return d ? d.toISOString().slice(0, 10) : null;
+}
+
+export interface ToIsoTimestampOptions {
+  /**
+   * Value returned when `raw` cannot be parsed as a valid timestamp:
+   * - `'epoch'` (default): `'1970-01-01T00:00:00.000Z'`
+   * - `'raw'`: returns `raw` unchanged if it is a string, otherwise `'1970-01-01T00:00:00.000Z'`
+   */
+  fallback?: 'epoch' | 'raw';
+}
+
+/**
+ * Canonical non-throwing converter from Unix epoch (seconds or ms), SQLite UTC datetime,
+ * ISO-8601 string, or `Date` to a normalized UTC ISO-8601 string.
+ */
+export function toIsoTimestamp(raw: unknown, options?: ToIsoTimestampOptions): string {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const ms = raw > 1e12 ? raw : raw * 1000;
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  } else if (raw instanceof Date) {
+    if (!Number.isNaN(raw.getTime())) return raw.toISOString();
+  } else if (typeof raw === 'string' && raw.trim() !== '') {
+    const trimmed = raw.trim();
+    if (NUMERIC_TIMESTAMP_RE.test(trimmed)) {
+      const n = Number(trimmed);
+      const ms = n > 1e12 ? n : n * 1000;
+      const d = new Date(ms);
+      if (!Number.isNaN(d.getTime())) return d.toISOString();
+    } else {
+      const parsed = parseTimestampUtc(trimmed);
+      if (parsed) return parsed.toISOString();
+    }
+  }
+  if (options?.fallback === 'raw' && typeof raw === 'string') {
+    return raw;
+  }
+  return EPOCH_ZERO_ISO;
 }
 
 interface ParsedCron {
