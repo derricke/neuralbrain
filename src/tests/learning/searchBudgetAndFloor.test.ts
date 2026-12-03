@@ -657,10 +657,17 @@ describe('Relevance Score Floor & Token-Budgeted Retrieval', () => {
       const restParsed = JSON.parse(restHandlerRes.content[0].text);
       const directParsed = JSON.parse(directHandlerRes.content[0].text);
 
+      const omitTimings = ({ timings_ms: _timings, ...rest }: Record<string, any>) => rest;
+
+      expect(stdioParsed.timings_ms).toBeDefined();
+      expect(httpParsed.timings_ms).toBeDefined();
+      expect(restParsed.timings_ms).toBeDefined();
+      expect(directParsed.timings_ms).toBeDefined();
+
       expect(stdioParsed.results.map((r: any) => r.id)).toEqual([n1.id]);
-      expect(stdioParsed).toEqual(httpParsed);
-      expect(stdioParsed).toEqual(restParsed);
-      expect(stdioParsed).toEqual(directParsed);
+      expect(omitTimings(stdioParsed)).toEqual(omitTimings(httpParsed));
+      expect(omitTimings(stdioParsed)).toEqual(omitTimings(restParsed));
+      expect(omitTimings(stdioParsed)).toEqual(omitTimings(directParsed));
       expect(stdioParsed.results.map((r: any) => r.id)).not.toContain(n2.id);
       expect(stdioParsed.results.map((r: any) => r.id)).not.toContain(n3Weak.id);
       expect(stdioParsed.tokens_used).toBeLessThanOrEqual(40);
@@ -682,7 +689,9 @@ describe('Relevance Score Floor & Token-Budgeted Retrieval', () => {
         ((await httpClient.callTool({ name: 'brain_search', arguments: floorArgs })) as any).content[0].text
       );
       expect(floorStdio.results.map((r: any) => r.id)).toEqual([n1.id]);
-      expect(floorStdio).toEqual(floorHttp);
+      expect(floorStdio.timings_ms).toBeDefined();
+      expect(floorHttp.timings_ms).toBeDefined();
+      expect(omitTimings(floorStdio)).toEqual(omitTimings(floorHttp));
 
       // Zod validation rejects out-of-range inputs identically over stdio and HTTP /mcp
       for (const badArgs of [
@@ -729,9 +738,9 @@ describe('Relevance Score Floor & Token-Budgeted Retrieval', () => {
       const obsCompactDirect = JSON.parse((await directHandlers.brainSearch(obsCompactArgs)).content[0].text);
 
       expect(obsCompactStdio.results).toHaveLength(1);
-      expect(obsCompactStdio).toEqual(obsCompactHttp);
-      expect(obsCompactStdio).toEqual(obsCompactRest);
-      expect(obsCompactStdio).toEqual(obsCompactDirect);
+      expect(omitTimings(obsCompactStdio)).toEqual(omitTimings(obsCompactHttp));
+      expect(omitTimings(obsCompactStdio)).toEqual(omitTimings(obsCompactRest));
+      expect(omitTimings(obsCompactStdio)).toEqual(omitTimings(obsCompactDirect));
       expect(obsCompactStdio.results[0].snippet).toContain('sentinel_obs_token');
       expect('input' in obsCompactStdio.results[0].record).toBe(false);
       expect('output' in obsCompactStdio.results[0].record).toBe(false);
@@ -748,9 +757,9 @@ describe('Relevance Score Floor & Token-Budgeted Retrieval', () => {
       const obsFullRest = JSON.parse((await restHandlers.brainSearch(obsFullArgs)).content[0].text);
       const obsFullDirect = JSON.parse((await directHandlers.brainSearch(obsFullArgs)).content[0].text);
 
-      expect(obsFullStdio).toEqual(obsFullHttp);
-      expect(obsFullStdio).toEqual(obsFullRest);
-      expect(obsFullStdio).toEqual(obsFullDirect);
+      expect(omitTimings(obsFullStdio)).toEqual(omitTimings(obsFullHttp));
+      expect(omitTimings(obsFullStdio)).toEqual(omitTimings(obsFullRest));
+      expect(omitTimings(obsFullStdio)).toEqual(omitTimings(obsFullDirect));
       expect(obsFullStdio.results[0].record.input).toContain('sentinel_obs_token');
       expect(obsFullStdio.results[0].record.output).toContain('sentinel_obs_token');
       expect(obsFullStdio.results[0].record.condensed_text).toBe('summary sentinel obs');

@@ -132,6 +132,21 @@ export interface SearchResultItem {
   }>;
 }
 
+export interface SearchStageTimingsMs {
+  total: number;
+  parse: number;
+  fts: number;
+  temporal: number;
+  embed: number;
+  qdrant: number;
+  dense_hydrate: number;
+  dense_fallback: number;
+  entity_graph: number;
+  cosine_backfill: number;
+  fusion: number;
+  post_process: number;
+}
+
 export interface SearchResponse {
   results: SearchResultItem[];
   mode: 'hybrid' | 'bm25';
@@ -145,6 +160,8 @@ export interface SearchResponse {
   tokens_used?: number;
   /** True when at least one formatted result was skipped due to `max_tokens` (present whenever `max_tokens` is active). */
   truncated_by_budget?: boolean;
+  /** Per-stage latency breakdown in milliseconds. */
+  timings_ms?: SearchStageTimingsMs;
 }
 
 export type AgentProvider = string;

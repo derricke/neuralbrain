@@ -45,6 +45,7 @@ import type {
   SearchRequest,
   SearchResponse,
   SearchResultItem,
+  SearchStageTimingsMs,
   SearchSummarySource,
   SnippetMode,
 } from './types';
@@ -2198,6 +2199,41 @@ interface PostProcessedSearchResults {
   truncatedByBudget: boolean | undefined;
 }
 
+interface DenseEmbedStepResult {
+  mode: 'hybrid' | 'bm25';
+  degradedMessage: string | undefined;
+  queryVec: number[];
+  qdrantAlias: string;
+}
+
+interface QdrantSearchHit {
+  id: string | number;
+  score?: number;
+  payload?: Record<string, any> | null;
+}
+
+function roundMs(ms: number): number {
+  if (!Number.isFinite(ms) || ms < 0) return 0;
+  return Math.round(ms * 100) / 100;
+}
+
+function createEmptyTimings(): SearchStageTimingsMs {
+  return {
+    total: 0,
+    parse: 0,
+    fts: 0,
+    temporal: 0,
+    embed: 0,
+    qdrant: 0,
+    dense_hydrate: 0,
+    dense_fallback: 0,
+    entity_graph: 0,
+    cosine_backfill: 0,
+    fusion: 0,
+    post_process: 0,
+  };
+}
+
 /**
  * Stage 1: Parse request parameters, scope/temporal filters, query intent, and FTS expressions.
  */
@@ -2373,10 +2409,209 @@ function gatherTemporalCandidates(
   }
 }
 
-async function gatherDenseCandidates(
+async function embedDenseQuery(parsed: ParsedSearchQuery): Promise<DenseEmbedStepResult> {
+  const recipe = resolveEmbedderRecipe();
+  const verification = verifyOrCreateStoreMeta();
+  const isMismatch = !verification.match && recipe.embed_tier !== 'none';
+  const qdrantAlias = verification.meta?.qdrant_alias || 'brain';
+
+  if (recipe.embed_tier === 'none') {
+    return { mode: 'bm25', degradedMessage: undefined, queryVec: [], qdrantAlias };
+  }
+  if (isMismatch) {
+    return {
+      mode: 'bm25',
+      degradedMessage: verification.mismatchReason,
+      queryVec: [],
+      qdrantAlias,
+    };
+  }
+
+  try {
+    const queryVec = await embedQuery(parsed.q);
+    return {
+      mode: 'hybrid',
+      degradedMessage: undefined,
+      queryVec: queryVec ?? [],
+      qdrantAlias,
+    };
+  } catch (err) {
+    logger.warn(
+      { error: err instanceof Error ? err.message : String(err) },
+      'dense query embedding failed, falling back to BM25'
+    );
+    return { mode: 'bm25', degradedMessage: undefined, queryVec: [], qdrantAlias };
+  }
+}
+
+async function queryQdrantDenseHits(
+  db: ReturnType<typeof getDb>,
+  parsed: ParsedSearchQuery,
+  queryVec: number[],
+  alias: string
+): Promise<QdrantSearchHit[]> {
+  const qdrant = getQdrantClient();
+  if (!qdrant) return [];
+
+  let childProjectIds: string[] | undefined;
+  const rawChildProject = cleanOptionalString(parsed.params.project_id);
+  if (parsed.includeChildren && rawChildProject) {
+    const normRes = normalizeProjectId(rawChildProject);
+    const norm = normRes.ok ? normRes.projectId : rawChildProject;
+    childProjectIds = collectChildProjectIds(db, norm);
+  }
+  const filter = buildQdrantFilter(
+    parsed.params,
+    parsed.recordTypes,
+    parsed.includeGlobal,
+    childProjectIds
+  );
+  let searchRes: QdrantSearchHit[] = [];
+
+  if (
+    parsed.recordTypes.includes('observation') &&
+    typeof (qdrant as any).searchGroups === 'function'
+  ) {
+    try {
+      const groupsRes = await (qdrant as any).searchGroups(alias, {
+        vector: queryVec,
+        group_by: 'record_id',
+        group_size: 1,
+        limit: Math.max(
+          parsed.limit * QDRANT_DEFAULT_LIMIT_MULT,
+          QDRANT_DEFAULT_MIN_LIMIT
+        ),
+        with_payload: true,
+        ...(filter ? { filter } : {}),
+      });
+      if (Array.isArray(groupsRes?.groups)) {
+        searchRes = groupsRes.groups.flatMap((g: any) =>
+          Array.isArray(g?.hits) ? g.hits : []
+        );
+      }
+    } catch (groupErr) {
+      logger.warn(
+        { error: groupErr instanceof Error ? groupErr.message : String(groupErr) },
+        'qdrant searchGroups failed; falling back to qdrant.search'
+      );
+      searchRes = [];
+    }
+  }
+
+  if (searchRes.length === 0) {
+    searchRes = await qdrant.search(alias, {
+      vector: queryVec,
+      limit: parsed.recordTypes.includes('observation')
+        ? Math.max(
+            parsed.limit * QDRANT_OBS_FLAT_LIMIT_MULT,
+            QDRANT_OBS_FLAT_MIN_LIMIT
+          )
+        : Math.max(
+            parsed.limit * QDRANT_DEFAULT_LIMIT_MULT,
+            QDRANT_DEFAULT_MIN_LIMIT
+          ),
+      with_payload: true,
+      ...(filter ? { filter } : {}),
+    });
+  }
+
+  return searchRes;
+}
+
+function hydrateQdrantDenseHits(
+  db: ReturnType<typeof getDb>,
+  parsed: ParsedSearchQuery,
+  searchRes: QdrantSearchHit[],
+  denseScoresMap: Map<string, number>,
+  winningChunks: Map<string, WinningChunkMeta>,
+  candidateMap: Map<string, CandidateDoc>
+): void {
+  const missingByType = new Map<MemoryRecordType, Set<string>>();
+
+  for (const pt of searchRes) {
+    const ptId =
+      typeof pt.payload?.record_id === 'string' ? pt.payload.record_id : String(pt.id);
+    const ptType =
+      typeof pt.payload?.record_type === 'string'
+        ? pt.payload.record_type
+        : typeof pt.payload?.grain === 'string'
+          ? pt.payload.grain
+          : undefined;
+
+    const typesForPt: MemoryRecordType[] =
+      ptType && VALID_RECORD_TYPES.has(ptType as MemoryRecordType)
+        ? [ptType as MemoryRecordType]
+        : parsed.recordTypes;
+
+    const ptScore =
+      typeof pt.score === 'number' && Number.isFinite(pt.score) ? pt.score : undefined;
+
+    for (const rType of typesForPt) {
+      const key = docKey(rType, ptId);
+      if (ptScore !== undefined) {
+        const prevScore = denseScoresMap.get(key);
+        if (prevScore === undefined || ptScore > prevScore) {
+          denseScoresMap.set(key, ptScore);
+          const chunkStart =
+            typeof pt.payload?.chunk_start === 'number' &&
+            Number.isFinite(pt.payload.chunk_start)
+              ? Math.trunc(pt.payload.chunk_start)
+              : undefined;
+          const chunkEnd =
+            typeof pt.payload?.chunk_end === 'number' &&
+            Number.isFinite(pt.payload.chunk_end)
+              ? Math.trunc(pt.payload.chunk_end)
+              : undefined;
+          const chunkText =
+            typeof pt.payload?.text === 'string' ? pt.payload.text : undefined;
+          winningChunks.set(key, {
+            score: ptScore,
+            start: chunkStart,
+            end: chunkEnd,
+            text: chunkText,
+          });
+        }
+      }
+      if (parsed.recordTypes.includes(rType) && !candidateMap.has(key)) {
+        let idSet = missingByType.get(rType);
+        if (!idSet) {
+          idSet = new Set<string>();
+          missingByType.set(rType, idSet);
+        }
+        idSet.add(ptId);
+      }
+    }
+  }
+
+  for (const [rType, idSet] of missingByType.entries()) {
+    for (const doc of queryTypeByIds(db, rType, parsed.ctx, Array.from(idSet))) {
+      addCandidateDoc(candidateMap, doc);
+    }
+  }
+}
+
+function gatherDenseFallbackCandidates(
   db: ReturnType<typeof getDb>,
   parsed: ParsedSearchQuery,
   candidateMap: Map<string, CandidateDoc>
+): void {
+  for (const recordType of parsed.recordTypes) {
+    for (const doc of queryTypeEmbeddedScan(
+      db,
+      recordType,
+      parsed.ctx,
+      EMBEDDED_SCAN_LIMIT
+    )) {
+      addCandidateDoc(candidateMap, doc);
+    }
+  }
+}
+
+async function gatherDenseCandidates(
+  db: ReturnType<typeof getDb>,
+  parsed: ParsedSearchQuery,
+  candidateMap: Map<string, CandidateDoc>,
+  timings: SearchStageTimingsMs
 ): Promise<{
   mode: 'hybrid' | 'bm25';
   degradedMessage: string | undefined;
@@ -2384,191 +2619,48 @@ async function gatherDenseCandidates(
   denseScoresMap: Map<string, number>;
   winningChunks: Map<string, WinningChunkMeta>;
 }> {
-  const recipe = resolveEmbedderRecipe();
-  const verification = verifyOrCreateStoreMeta();
-  const isMismatch = !verification.match && recipe.embed_tier !== 'none';
-
-  let mode: 'hybrid' | 'bm25' = 'hybrid';
-  let degradedMessage: string | undefined;
-
-  if (recipe.embed_tier === 'none') {
-    mode = 'bm25';
-  } else if (isMismatch) {
-    mode = 'bm25';
-    degradedMessage = verification.mismatchReason;
-  }
-
   const denseScoresMap = new Map<string, number>();
   const winningChunks = new Map<string, WinningChunkMeta>();
-  let queryVec: number[] = [];
 
-  if (mode === 'hybrid') {
+  const tEmbed = performance.now();
+  const { mode, degradedMessage, queryVec, qdrantAlias } = await embedDenseQuery(parsed);
+  timings.embed = roundMs(performance.now() - tEmbed);
+
+  if (mode === 'hybrid' && queryVec.length > 0) {
+    let qdrantReturnedHits = false;
+    let searchRes: QdrantSearchHit[] = [];
+
+    const tQdrant = performance.now();
     try {
-      queryVec = await embedQuery(parsed.q);
-      let qdrantReturnedHits = false;
+      searchRes = await queryQdrantDenseHits(db, parsed, queryVec, qdrantAlias);
+    } catch {
+      // Fallback to bounded SQLite embedding scan below
+      searchRes = [];
+    }
+    timings.qdrant = roundMs(performance.now() - tQdrant);
 
-      if (queryVec && queryVec.length > 0) {
-        const qdrant = getQdrantClient();
-        if (qdrant) {
-          const alias = verification.meta?.qdrant_alias || 'brain';
-          try {
-            let childProjectIds: string[] | undefined;
-            const rawChildProject = cleanOptionalString(parsed.params.project_id);
-            if (parsed.includeChildren && rawChildProject) {
-              const normRes = normalizeProjectId(rawChildProject);
-              const norm = normRes.ok ? normRes.projectId : rawChildProject;
-              childProjectIds = collectChildProjectIds(db, norm);
-            }
-            const filter = buildQdrantFilter(
-              parsed.params,
-              parsed.recordTypes,
-              parsed.includeGlobal,
-              childProjectIds
-            );
-            let searchRes: Array<{
-              id: string | number;
-              score?: number;
-              payload?: Record<string, any> | null;
-            }> = [];
-
-            if (
-              parsed.recordTypes.includes('observation') &&
-              typeof (qdrant as any).searchGroups === 'function'
-            ) {
-              try {
-                const groupsRes = await (qdrant as any).searchGroups(alias, {
-                  vector: queryVec,
-                  group_by: 'record_id',
-                  group_size: 1,
-                  limit: Math.max(
-                    parsed.limit * QDRANT_DEFAULT_LIMIT_MULT,
-                    QDRANT_DEFAULT_MIN_LIMIT
-                  ),
-                  with_payload: true,
-                  ...(filter ? { filter } : {}),
-                });
-                if (Array.isArray(groupsRes?.groups)) {
-                  searchRes = groupsRes.groups.flatMap((g: any) =>
-                    Array.isArray(g?.hits) ? g.hits : []
-                  );
-                }
-              } catch (groupErr) {
-                logger.warn(
-                  { error: groupErr instanceof Error ? groupErr.message : String(groupErr) },
-                  'qdrant searchGroups failed; falling back to qdrant.search'
-                );
-                searchRes = [];
-              }
-            }
-
-            if (searchRes.length === 0) {
-              searchRes = await qdrant.search(alias, {
-                vector: queryVec,
-                limit: parsed.recordTypes.includes('observation')
-                  ? Math.max(
-                      parsed.limit * QDRANT_OBS_FLAT_LIMIT_MULT,
-                      QDRANT_OBS_FLAT_MIN_LIMIT
-                    )
-                  : Math.max(
-                      parsed.limit * QDRANT_DEFAULT_LIMIT_MULT,
-                      QDRANT_DEFAULT_MIN_LIMIT
-                    ),
-                with_payload: true,
-                ...(filter ? { filter } : {}),
-              });
-            }
-
-            if (searchRes.length > 0) {
-              qdrantReturnedHits = true;
-              const missingByType = new Map<MemoryRecordType, Set<string>>();
-
-              for (const pt of searchRes) {
-                const ptId =
-                  typeof pt.payload?.record_id === 'string' ? pt.payload.record_id : String(pt.id);
-                const ptType =
-                  typeof pt.payload?.record_type === 'string'
-                    ? pt.payload.record_type
-                    : typeof pt.payload?.grain === 'string'
-                      ? pt.payload.grain
-                      : undefined;
-
-                const typesForPt: MemoryRecordType[] =
-                  ptType && VALID_RECORD_TYPES.has(ptType as MemoryRecordType)
-                    ? [ptType as MemoryRecordType]
-                    : parsed.recordTypes;
-
-                const ptScore =
-                  typeof pt.score === 'number' && Number.isFinite(pt.score)
-                    ? pt.score
-                    : undefined;
-
-                for (const rType of typesForPt) {
-                  const key = docKey(rType, ptId);
-                  if (ptScore !== undefined) {
-                    const prevScore = denseScoresMap.get(key);
-                    if (prevScore === undefined || ptScore > prevScore) {
-                      denseScoresMap.set(key, ptScore);
-                      const chunkStart =
-                        typeof pt.payload?.chunk_start === 'number' &&
-                        Number.isFinite(pt.payload.chunk_start)
-                          ? Math.trunc(pt.payload.chunk_start)
-                          : undefined;
-                      const chunkEnd =
-                        typeof pt.payload?.chunk_end === 'number' &&
-                        Number.isFinite(pt.payload.chunk_end)
-                          ? Math.trunc(pt.payload.chunk_end)
-                          : undefined;
-                      const chunkText =
-                        typeof pt.payload?.text === 'string' ? pt.payload.text : undefined;
-                      winningChunks.set(key, {
-                        score: ptScore,
-                        start: chunkStart,
-                        end: chunkEnd,
-                        text: chunkText,
-                      });
-                    }
-                  }
-                  if (parsed.recordTypes.includes(rType) && !candidateMap.has(key)) {
-                    let idSet = missingByType.get(rType);
-                    if (!idSet) {
-                      idSet = new Set<string>();
-                      missingByType.set(rType, idSet);
-                    }
-                    idSet.add(ptId);
-                  }
-                }
-              }
-
-              for (const [rType, idSet] of missingByType.entries()) {
-                for (const doc of queryTypeByIds(db, rType, parsed.ctx, Array.from(idSet))) {
-                  addCandidateDoc(candidateMap, doc);
-                }
-              }
-            }
-          } catch {
-            // Fallback to bounded SQLite embedding scan below
-          }
-        }
-
-        if (!qdrantReturnedHits) {
-          for (const recordType of parsed.recordTypes) {
-            for (const doc of queryTypeEmbeddedScan(
-              db,
-              recordType,
-              parsed.ctx,
-              EMBEDDED_SCAN_LIMIT
-            )) {
-              addCandidateDoc(candidateMap, doc);
-            }
-          }
-        }
+    if (searchRes.length > 0) {
+      qdrantReturnedHits = true;
+      const tHydrate = performance.now();
+      try {
+        hydrateQdrantDenseHits(
+          db,
+          parsed,
+          searchRes,
+          denseScoresMap,
+          winningChunks,
+          candidateMap
+        );
+      } catch {
+        qdrantReturnedHits = false;
       }
-    } catch (err) {
-      logger.warn(
-        { error: err instanceof Error ? err.message : String(err) },
-        'dense query embedding failed, falling back to BM25'
-      );
-      mode = 'bm25';
+      timings.dense_hydrate = roundMs(performance.now() - tHydrate);
+    }
+
+    if (!qdrantReturnedHits) {
+      const tFallback = performance.now();
+      gatherDenseFallbackCandidates(db, parsed, candidateMap);
+      timings.dense_fallback = roundMs(performance.now() - tFallback);
     }
   }
 
@@ -2675,22 +2767,29 @@ function gatherEntityGraphCandidates(
  */
 async function gatherSearchCandidates(
   db: ReturnType<typeof getDb>,
-  parsed: ParsedSearchQuery
+  parsed: ParsedSearchQuery,
+  timings: SearchStageTimingsMs
 ): Promise<GatheredCandidates> {
   const candidateMap = new Map<string, CandidateDoc>();
 
   // Signal 1: Two-tier SQLite FTS5 BM25 retrieval across all requested record types
+  const tFts = performance.now();
   gatherFtsCandidates(db, parsed, candidateMap);
+  timings.fts = roundMs(performance.now() - tFts);
 
   // Signal 1b: Auxiliary Temporal Window Recall (when query expresses a temporal window)
+  const tTemporal = performance.now();
   gatherTemporalCandidates(db, parsed, candidateMap);
+  timings.temporal = roundMs(performance.now() - tTemporal);
 
   // Signal 2: Dense vector retrieval (Qdrant + bounded SQLite scan fallback)
   const { mode, degradedMessage, queryVec, denseScoresMap, winningChunks } =
-    await gatherDenseCandidates(db, parsed, candidateMap);
+    await gatherDenseCandidates(db, parsed, candidateMap, timings);
 
   // Signal 3: Entity-Graph 1-hop discovery & boosting
+  const tEntity = performance.now();
   gatherEntityGraphCandidates(db, parsed, mode, queryVec, denseScoresMap, candidateMap);
+  timings.entity_graph = roundMs(performance.now() - tEntity);
 
   return {
     candidates: Array.from(candidateMap.values()),
@@ -2703,13 +2802,31 @@ async function gatherSearchCandidates(
 }
 
 /**
- * Stage 3: Backfill local cosine scores, rank signals independently, and fuse via RRF + multipliers.
+ * Stage 3a: Compute SQLite cosine similarity for any candidate not scored by Qdrant.
+ */
+function backfillLocalCosineScores(gathered: GatheredCandidates): void {
+  const { candidates, mode, queryVec, denseScoresMap } = gathered;
+  if (mode !== 'hybrid' || queryVec.length === 0) return;
+
+  for (const c of candidates) {
+    const key = docKey(c.record_type, c.id);
+    if (!denseScoresMap.has(key) && c.embedding) {
+      const vec = deserializeEmbedding(c.embedding);
+      if (vec.length === queryVec.length) {
+        denseScoresMap.set(key, cosineSimilarity(queryVec, vec));
+      }
+    }
+  }
+}
+
+/**
+ * Stage 3b: Rank signals independently and fuse via RRF + multipliers.
  */
 function fuseAndScoreCandidates(
   parsed: ParsedSearchQuery,
   gathered: GatheredCandidates
 ): CandidateDoc[] {
-  const { candidates, mode, queryVec, denseScoresMap } = gathered;
+  const { candidates, mode, denseScoresMap } = gathered;
   const {
     params,
     parsedWindow,
@@ -2720,19 +2837,6 @@ function fuseAndScoreCandidates(
     querySignals,
     signalIntent,
   } = parsed;
-
-  // Compute SQLite cosine similarity for any candidate not scored by Qdrant
-  if (mode === 'hybrid' && queryVec.length > 0) {
-    for (const c of candidates) {
-      const key = docKey(c.record_type, c.id);
-      if (!denseScoresMap.has(key) && c.embedding) {
-        const vec = deserializeEmbedding(c.embedding);
-        if (vec.length === queryVec.length) {
-          denseScoresMap.set(key, cosineSimilarity(queryVec, vec));
-        }
-      }
-    }
-  }
 
   // Score auxiliary temporal recall for candidates inside [windowStart, windowEnd]
   let residualTopicalTokens: string[] = [];
@@ -3064,31 +3168,52 @@ function postProcessSearchResults(
 }
 
 export async function hybridSearch(params: SearchRequest): Promise<SearchResponse> {
+  const tTotal = performance.now();
+  const timings = createEmptyTimings();
+
+  const tParse = performance.now();
   const parsed = parseSearchQuery(params);
+  timings.parse = roundMs(performance.now() - tParse);
+
   const db = getDb();
 
   if (parsed.recordTypes.length === 0) {
+    timings.total = roundMs(performance.now() - tTotal);
     return {
       results: [],
       mode: 'bm25',
       ...(parsed.temporalWindowMeta ? { temporal_window: parsed.temporalWindowMeta } : {}),
       ...(parsed.maxTokens !== undefined ? { tokens_used: 0, truncated_by_budget: false } : {}),
+      timings_ms: timings,
     };
   }
 
-  const gathered = await gatherSearchCandidates(db, parsed);
+  const gathered = await gatherSearchCandidates(db, parsed, timings);
   if (gathered.candidates.length === 0) {
+    timings.total = roundMs(performance.now() - tTotal);
     return {
       results: [],
       mode: gathered.mode,
       degraded: gathered.degradedMessage,
       ...(parsed.temporalWindowMeta ? { temporal_window: parsed.temporalWindowMeta } : {}),
       ...(parsed.maxTokens !== undefined ? { tokens_used: 0, truncated_by_budget: false } : {}),
+      timings_ms: timings,
     };
   }
 
+  const tCosine = performance.now();
+  backfillLocalCosineScores(gathered);
+  timings.cosine_backfill = roundMs(performance.now() - tCosine);
+
+  const tFusion = performance.now();
   const ranked = fuseAndScoreCandidates(parsed, gathered);
+  timings.fusion = roundMs(performance.now() - tFusion);
+
+  const tPost = performance.now();
   const postProcessed = postProcessSearchResults(db, parsed, gathered, ranked);
+  timings.post_process = roundMs(performance.now() - tPost);
+
+  timings.total = roundMs(performance.now() - tTotal);
 
   return {
     results: postProcessed.results,
@@ -3101,6 +3226,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
           truncated_by_budget: postProcessed.truncatedByBudget,
         }
       : {}),
+    timings_ms: timings,
   };
 }
 
