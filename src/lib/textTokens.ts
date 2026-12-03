@@ -298,6 +298,73 @@ export const FTS_STOPWORDS: ReadonlySet<string> = new Set([
   ...FTS_EXTRA_STOPWORDS,
 ]);
 
+/**
+ * Shared conversational/meta query verbs stripped when building strict FTS5
+ * AND/NEAR queries and when checking topical overlap on temporal queries.
+ */
+export const BASE_QUERY_META_VERBS: ReadonlySet<string> = new Set([
+  'mention',
+  'mentioned',
+  'mentions',
+  'say',
+  'said',
+  'tell',
+  'told',
+  'talk',
+  'talked',
+  'discuss',
+  'discussed',
+  'remember',
+  'recall',
+  'happen',
+  'happened',
+]);
+
+/**
+ * Additional recommendation/suggestion meta verbs stripped by strict FTS5
+ * AND/NEAR query construction (`STRICT_QUERY_META_VERBS`), kept out of
+ * `TEMPORAL_RECALL_META_VERBS` so temporal recommendation queries retain them.
+ */
+export const STRICT_QUERY_EXTRA_META_VERBS: ReadonlySet<string> = new Set([
+  'recommend',
+  'recommended',
+  'recommends',
+  'suggest',
+  'suggested',
+  'suggestions',
+]);
+
+/**
+ * Additional event/logging meta verbs stripped when measuring residual topical
+ * overlap on temporal queries (`TEMPORAL_RECALL_META_VERBS`).
+ */
+export const TEMPORAL_RECALL_EXTRA_META_VERBS: ReadonlySet<string> = new Set([
+  'happening',
+  'log',
+  'logged',
+  'record',
+  'recorded',
+  'occur',
+  'occurred',
+]);
+
+/**
+ * Meta verbs stripped by strict FTS5 AND/NEAR query construction (21 words).
+ */
+export const STRICT_QUERY_META_VERBS: ReadonlySet<string> = new Set([
+  ...BASE_QUERY_META_VERBS,
+  ...STRICT_QUERY_EXTRA_META_VERBS,
+]);
+
+/**
+ * Meta verbs stripped when measuring residual topical overlap on temporal
+ * queries (22 words).
+ */
+export const TEMPORAL_RECALL_META_VERBS: ReadonlySet<string> = new Set([
+  ...BASE_QUERY_META_VERBS,
+  ...TEMPORAL_RECALL_EXTRA_META_VERBS,
+]);
+
 // =============================================================================
 // Shared Tokenization Primitives
 // =============================================================================

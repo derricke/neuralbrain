@@ -1,9 +1,9 @@
 import { randomUUID } from 'crypto';
-import { safeUtf16Slice } from '../lib/condenser';
 import { redactSecrets } from '../lib/redactSecrets';
 import { resolveScope } from '../lib/scope';
 import { Database, transaction } from '../lib/sqlite';
 import { MONTH_NAMES } from '../lib/temporal';
+import { safeUtf16Slice } from '../lib/textTokens';
 
 export const MAX_EXTRACT_INPUT_CHARS = 8_000;
 export const MAX_ENTITIES_PER_OBS = 12;

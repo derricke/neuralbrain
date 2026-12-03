@@ -7,7 +7,8 @@
  * and detects preference / current-state query intent at retrieval time.
  */
 
-import { safeUtf16Slice, splitIntoPassages } from './condenser';
+import { splitIntoPassages } from './condenser';
+import { safeUtf16Slice } from './textTokens';
 
 export type SignalTag =
   | 'preference'

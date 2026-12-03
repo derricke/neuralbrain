@@ -11,7 +11,7 @@ import {
 import { redactSecrets } from '../lib/redactSecrets';
 import { enqueueForEmbedding } from './embedQueueStore';
 import { transaction } from '../lib/sqlite';
-import { optionalString } from '../lib/validation';
+import { clampLimit, optionalString } from '../lib/validation';
 
 export type NoteScope = 'project' | 'global' | 'unknown';
 export type NoteType = 'fact' | 'architecture' | 'pattern' | 'workflow' | 'bug' | 'preference' | 'lesson';
@@ -357,7 +357,7 @@ export function getNotesByFile(
 ): NoteWithRelations[] {
   const db = getDb();
   const cleanPath = filePath.trim();
-  const boundedLimit = Math.min(Math.max(1, Number.isFinite(limit) ? Math.floor(limit) : 50), 200);
+  const boundedLimit = clampLimit(limit, 50, 200, { nonPositiveFallback: 'min' });
   const cleanProjectId = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined;
 
   let query = `

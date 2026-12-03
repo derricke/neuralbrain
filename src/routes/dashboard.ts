@@ -12,7 +12,7 @@ import {
 import { logger } from '../lib/logger';
 import { toIsoTimestamp } from '../lib/recurrence';
 import { getSpoolStats } from '../lib/spool';
-import { parseBoundedLimit } from '../lib/validation';
+import { clampLimit, parseBoundedLimit } from '../lib/validation';
 import { getAppVersion } from '../lib/version';
 import { verifyOrCreateStoreMeta } from '../learning/storeMeta';
 import { getPendingEmbedCount } from '../memory/embedQueueStore';
@@ -699,7 +699,7 @@ dashboardRouter.get('/api/dead-letters', (req: Request, res: Response, next: Nex
     const producer = parseOptionalStringQuery(req.query.producer);
     const rawLimit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : 100;
     const rawOffset = typeof req.query.offset === 'string' ? parseInt(req.query.offset, 10) : 0;
-    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 200) : 100;
+    const limit = clampLimit(rawLimit, 100, 200, { nonPositiveFallback: 'min' });
     const offset = Number.isFinite(rawOffset) ? Math.max(rawOffset, 0) : 0;
 
     const stats = getDeadLetterStats();

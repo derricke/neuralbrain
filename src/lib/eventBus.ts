@@ -1,5 +1,6 @@
 import { EventEmitter } from 'events';
 import { redactSecrets } from './redactSecrets';
+import { safeUtf16Slice } from './textTokens';
 
 export type BrainEventCategory =
   | 'SESSION'
@@ -84,17 +85,6 @@ emitter.setMaxListeners(64);
 let nextSeq = 0;
 let recentEvents: BrainLiveEvent[] = [];
 
-function safeSliceUtf16Prefix(str: string, maxEnd: number): string {
-  if (maxEnd <= 0) return '';
-  if (maxEnd >= str.length) return str;
-  let end = maxEnd;
-  const lastCode = str.charCodeAt(end - 1);
-  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-    end -= 1;
-  }
-  return str.slice(0, end);
-}
-
 /**
  * Redacts secrets, collapses whitespace runs to single spaces (linear O(n), no ReDoS),
  * and caps the message at `maxChars` without splitting UTF-16 surrogate pairs.
@@ -106,7 +96,7 @@ export function formatLiveEventMessage(
   if (raw === null || raw === undefined) return '';
   const limit = Number.isFinite(maxChars) ? Math.max(0, Math.trunc(maxChars)) : MAX_EVENT_MESSAGE_CHARS;
   if (limit === 0) return '';
-  const boundedInput = safeSliceUtf16Prefix(String(raw), Math.max(limit * 8, 2048));
+  const boundedInput = safeUtf16Slice(String(raw), 0, Math.max(limit * 8, 2048));
   const redacted = redactSecrets(boundedInput);
 
   const chars: string[] = [];
@@ -140,9 +130,9 @@ export function formatLiveEventMessage(
   }
   const collapsed = chars.join('');
   if (collapsed.length <= limit) return collapsed;
-  if (limit <= 3) return safeSliceUtf16Prefix(collapsed, limit);
+  if (limit <= 3) return safeUtf16Slice(collapsed, 0, limit);
 
-  let prefix = safeSliceUtf16Prefix(collapsed, limit - 3);
+  let prefix = safeUtf16Slice(collapsed, 0, limit - 3);
   while (prefix.length > 0 && prefix[prefix.length - 1] === ' ') {
     prefix = prefix.slice(0, -1);
   }

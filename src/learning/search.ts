@@ -5,16 +5,19 @@ import {
   condenseText,
   extractQueryFocusedSnippet,
   parseQuerySignals,
-  safeUtf16Slice,
   type ParsedQuerySignals,
 } from '../lib/condenser';
 import { logger } from '../lib/logger';
 import { normalizeUtcIso, parseTimestampMs } from '../lib/recurrence';
 import { detectQuerySignalIntent } from '../lib/signalTags';
 import {
+  DEFAULT_MAX_FTS_QUERY_CHARS,
   FTS_STOPWORDS,
   PURE_CJK_RE,
+  STRICT_QUERY_META_VERBS,
+  TEMPORAL_RECALL_META_VERBS,
   forEachFilteredWordToken,
+  safeUtf16Slice,
   scanBoundedFtsTokens,
   type ScannedFtsToken,
 } from '../lib/textTokens';
@@ -72,7 +75,6 @@ const BM25_ONLY_TEMPORAL_WEIGHT = 0.35; // Temporal-window rank boost when dense
 const TEMPORAL_WEAK_LEXICAL_BM25_SCALE = 0.2; // Dampen BM25 when a temporal query only matched calendar/meta words
 
 // -- Candidate gathering & query bounds ---------------------------------------
-const MAX_FTS_QUERY_CHARS = 4_000; // Linear-time scan cap for pasted stack traces
 const MAX_FTS_TOKENS = 48; // Well below SQLite SQLITE_MAX_EXPR_DEPTH
 const FTS_CANDIDATE_LIMIT_MULT = 10;
 const FTS_MIN_CANDIDATE_LIMIT = 200;
@@ -201,8 +203,8 @@ const TOOL_ERROR_OR_CLI_RE =
 export function detectQueryKindIntent(q: string, hasFileFilter = false): QueryKindIntent {
   const sample =
     typeof q === 'string'
-      ? q.length > MAX_FTS_QUERY_CHARS
-        ? safeUtf16Slice(q, 0, MAX_FTS_QUERY_CHARS)
+      ? q.length > DEFAULT_MAX_FTS_QUERY_CHARS
+        ? safeUtf16Slice(q, 0, DEFAULT_MAX_FTS_QUERY_CHARS)
         : q
       : '';
   if (sample && ASSISTANT_INTENT_RE.test(sample)) {
@@ -788,30 +790,6 @@ function cosineSimilarity(a: number[], b: number[]): number {
 const FTS_DOUBLE_QUOTED_RE = /"([^"\r\n]*)"/g;
 const FTS_SINGLE_QUOTED_RE = /(?:^|[^\p{L}\p{N}_])'([^'\r\n]*)'(?=$|[^\p{L}\p{N}_])/gu;
 
-const STRICT_QUERY_META_VERBS = new Set([
-  'mention',
-  'mentioned',
-  'mentions',
-  'say',
-  'said',
-  'tell',
-  'told',
-  'talk',
-  'talked',
-  'discuss',
-  'discussed',
-  'remember',
-  'recall',
-  'happen',
-  'happened',
-  'recommend',
-  'recommended',
-  'recommends',
-  'suggest',
-  'suggested',
-  'suggestions',
-]);
-
 function quoteFtsToken(tok: string): string {
   return `"${tok.replace(/"/g, '""')}"`;
 }
@@ -841,7 +819,7 @@ function scoreFtsTokenSpecificity(info: ScannedFtsToken): number {
  */
 export function buildSafeFtsQuery(q: string): string | null {
   if (typeof q !== 'string') return null;
-  const { allTokens, contentTokens } = scanBoundedFtsTokens(q, MAX_FTS_QUERY_CHARS);
+  const { allTokens, contentTokens } = scanBoundedFtsTokens(q, DEFAULT_MAX_FTS_QUERY_CHARS);
   if (allTokens.length === 0) return null;
 
   const active = contentTokens.length > 0 ? contentTokens : allTokens;
@@ -917,7 +895,7 @@ function extractQuotedPhraseClauses(
  */
 export function buildStrictFtsQuery(q: string): string | null {
   if (typeof q !== 'string') return null;
-  const { sample, contentTokens } = scanBoundedFtsTokens(q, MAX_FTS_QUERY_CHARS);
+  const { sample, contentTokens } = scanBoundedFtsTokens(q, DEFAULT_MAX_FTS_QUERY_CHARS);
   if (contentTokens.length < 2) return null;
 
   const { clauses: nearClauses, coveredTokens } = extractQuotedPhraseClauses(sample);
@@ -2114,31 +2092,6 @@ function queryTemporalWindowCandidates(
 
   return out;
 }
-
-const TEMPORAL_RECALL_META_VERBS = new Set([
-  'mention',
-  'mentioned',
-  'mentions',
-  'say',
-  'said',
-  'tell',
-  'told',
-  'happen',
-  'happened',
-  'happening',
-  'talk',
-  'talked',
-  'discuss',
-  'discussed',
-  'remember',
-  'recall',
-  'log',
-  'logged',
-  'record',
-  'recorded',
-  'occur',
-  'occurred',
-]);
 
 const EXPLICIT_CALENDAR_TOKEN_RE = new RegExp(
   `^(?:\\d{4}|\\d{1,2}|${MONTH_NAME_PATTERN}|q[1-4])$`,

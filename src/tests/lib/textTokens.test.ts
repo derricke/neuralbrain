@@ -1,10 +1,15 @@
 import {
+  BASE_QUERY_META_VERBS,
   BASE_STOPWORDS,
   CONDENSER_EXTRA_STOPWORDS,
   CONVERSATIONAL_FILLER_STOPWORDS,
   FTS_EXTRA_STOPWORDS,
   FTS_STOPWORDS,
   STOPWORDS,
+  STRICT_QUERY_EXTRA_META_VERBS,
+  STRICT_QUERY_META_VERBS,
+  TEMPORAL_RECALL_EXTRA_META_VERBS,
+  TEMPORAL_RECALL_META_VERBS,
   extractNormalizedTokens,
   forEachFilteredWordToken,
   safeUtf16Slice,
@@ -135,5 +140,42 @@ describe('textTokens: canonical stopwords and unified tokenizers', () => {
       if (seen.length === 2) return false;
     });
     expect(seen).toEqual(['one', 'two']);
+  });
+
+  it('preserves exact set parity and disjoint composition for STRICT_QUERY_META_VERBS and TEMPORAL_RECALL_META_VERBS', () => {
+    const PRIOR_STRICT_QUERY_META_VERBS = new Set([
+      'mention', 'mentioned', 'mentions', 'say', 'said', 'tell', 'told', 'talk', 'talked',
+      'discuss', 'discussed', 'remember', 'recall', 'happen', 'happened', 'recommend',
+      'recommended', 'recommends', 'suggest', 'suggested', 'suggestions',
+    ]);
+    const PRIOR_TEMPORAL_RECALL_META_VERBS = new Set([
+      'mention', 'mentioned', 'mentions', 'say', 'said', 'tell', 'told', 'happen', 'happened',
+      'happening', 'talk', 'talked', 'discuss', 'discussed', 'remember', 'recall', 'log',
+      'logged', 'record', 'recorded', 'occur', 'occurred',
+    ]);
+
+    expect(STRICT_QUERY_META_VERBS.size).toBe(21);
+    expect(TEMPORAL_RECALL_META_VERBS.size).toBe(22);
+    expect(Array.from(STRICT_QUERY_META_VERBS).sort()).toEqual(
+      Array.from(PRIOR_STRICT_QUERY_META_VERBS).sort()
+    );
+    expect(Array.from(TEMPORAL_RECALL_META_VERBS).sort()).toEqual(
+      Array.from(PRIOR_TEMPORAL_RECALL_META_VERBS).sort()
+    );
+
+    const groups = [
+      BASE_QUERY_META_VERBS,
+      STRICT_QUERY_EXTRA_META_VERBS,
+      TEMPORAL_RECALL_EXTRA_META_VERBS,
+    ];
+    for (let i = 0; i < groups.length; i++) {
+      for (let j = i + 1; j < groups.length; j++) {
+        const overlap = Array.from(groups[i]).filter((w) => groups[j].has(w));
+        expect(overlap).toEqual([]);
+      }
+    }
+    expect(BASE_QUERY_META_VERBS.size).toBe(15);
+    expect(STRICT_QUERY_EXTRA_META_VERBS.size).toBe(6);
+    expect(TEMPORAL_RECALL_EXTRA_META_VERBS.size).toBe(7);
   });
 });

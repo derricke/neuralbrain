@@ -3,7 +3,7 @@ import { getDb } from '../lib/db';
 import { emitBrainEvent } from '../lib/eventBus';
 import { toIsoTimestamp } from '../lib/recurrence';
 import { redactSecrets } from '../lib/redactSecrets';
-import { optionalString } from '../lib/validation';
+import { clampLimit, optionalString } from '../lib/validation';
 import {
   buildHierarchicalScopeSql,
   classifyMatchTier,
@@ -779,13 +779,6 @@ export function listSessions(filters?: {
   }));
 }
 
-function clampDetailLimit(raw?: number): number {
-  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
-    return DEFAULT_DETAIL_LIMIT;
-  }
-  return Math.min(Math.floor(raw), MAX_DETAIL_LIMIT);
-}
-
 function clampOffset(raw?: number): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
     return 0;
@@ -805,7 +798,7 @@ export function getSessionDetails(
   const session = getSession(id);
   if (!session) return undefined;
 
-  const limit = clampDetailLimit(options.limit);
+  const limit = clampLimit(options.limit, DEFAULT_DETAIL_LIMIT, MAX_DETAIL_LIMIT);
   const offset = clampOffset(options.offset);
 
   const db = getDb();

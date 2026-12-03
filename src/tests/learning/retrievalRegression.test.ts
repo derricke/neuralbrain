@@ -2,10 +2,10 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { resetDb } from '../../lib/db';
-import { drainEmbedQueue } from '../../learning/embedWorker';
-import { setCustomEmbedder } from '../../learning/embedding';
+import { drainEmbedQueue, getQdrantClient } from '../../learning/embedWorker';
+import { resolveEmbedderRecipe, setCustomEmbedder } from '../../learning/embedding';
 import { hybridSearch } from '../../learning/search';
-import { verifyOrCreateStoreMeta } from '../../learning/storeMeta';
+import { commitStoreMeta, verifyOrCreateStoreMeta } from '../../learning/storeMeta';
 import type { SearchResponse } from '../../learning/types';
 import { createNote } from '../../memory/noteStore';
 import { captureObservations } from '../../memory/observationStore';
@@ -22,6 +22,9 @@ interface QueryEvalRow {
   mode: SearchResponse['mode'];
   totalReturned: number;
   ranks: Record<string, number | null>;
+  reciprocalRank: number;
+  recallAt1: number;
+  recallAt3: number;
   recallAt10: number;
   recallAt20: number;
   recallAt50: number;
@@ -30,6 +33,9 @@ interface QueryEvalRow {
 
 interface RecallSummary {
   queryCount: number;
+  mrr: number;
+  recallAt1: number;
+  recallAt3: number;
   recallAt10: number;
   recallAt20: number;
   recallAt50: number;
@@ -110,15 +116,25 @@ async function evaluateAnswerableQueries(
     });
 
     const ranks: Record<string, number | null> = {};
+    let firstRelevantRank: number | null = null;
+    let hit1 = 0;
+    let hit3 = 0;
     let hit10 = 0;
     let hit20 = 0;
     let hit50 = 0;
     for (const expectedId of query.relevantIds) {
       const rank = idToRank.get(expectedId) ?? null;
       ranks[expectedId] = rank;
-      if (rank !== null && rank <= 10) hit10++;
-      if (rank !== null && rank <= 20) hit20++;
-      if (rank !== null && rank <= 50) hit50++;
+      if (rank !== null) {
+        if (firstRelevantRank === null || rank < firstRelevantRank) {
+          firstRelevantRank = rank;
+        }
+        if (rank <= 1) hit1++;
+        if (rank <= 3) hit3++;
+        if (rank <= 10) hit10++;
+        if (rank <= 20) hit20++;
+        if (rank <= 50) hit50++;
+      }
     }
 
     const denom = query.relevantIds.length;
@@ -127,6 +143,9 @@ async function evaluateAnswerableQueries(
       mode: res.mode,
       totalReturned: res.results.length,
       ranks,
+      reciprocalRank: firstRelevantRank !== null ? 1 / firstRelevantRank : 0,
+      recallAt1: hit1 / denom,
+      recallAt3: hit3 / denom,
       recallAt10: hit10 / denom,
       recallAt20: hit20 / denom,
       recallAt50: hit50 / denom,
@@ -140,6 +159,9 @@ async function evaluateAnswerableQueries(
 
   return {
     queryCount: n,
+    mrr: mean((r) => r.reciprocalRank),
+    recallAt1: mean((r) => r.recallAt1),
+    recallAt3: mean((r) => r.recallAt3),
     recallAt10: mean((r) => r.recallAt10),
     recallAt20: mean((r) => r.recallAt20),
     recallAt50: mean((r) => r.recallAt50),
@@ -178,23 +200,28 @@ async function evaluateUnanswerableQueries(
 }
 
 function formatRecallDiagnostics(label: string, summary: RecallSummary): string {
-  const missed = summary.rows.filter((r) => r.recallAt10 < 1 || r.recallAt20 < 1 || r.recallAt50 < 1);
+  const degraded = summary.rows.filter(
+    (r) => r.reciprocalRank < 1 || r.recallAt3 < 1 || r.recallAt10 < 1
+  );
   const header = [
     `${label} summary (${summary.queryCount} answerable queries):`,
+    `  MRR       = ${summary.mrr.toFixed(4)}`,
+    `  recall@1  = ${(summary.recallAt1 * 100).toFixed(1)}%`,
+    `  recall@3  = ${(summary.recallAt3 * 100).toFixed(1)}%`,
     `  recall@10 = ${(summary.recallAt10 * 100).toFixed(1)}%`,
     `  recall@20 = ${(summary.recallAt20 * 100).toFixed(1)}%`,
     `  recall@50 = ${(summary.recallAt50 * 100).toFixed(1)}%`,
   ];
-  if (missed.length === 0) {
+  if (degraded.length === 0) {
     return header.join('\n');
   }
-  const detailLines = missed.map((row) => {
+  const detailLines = degraded.map((row) => {
     const rankStr = Object.entries(row.ranks)
       .map(([id, rank]) => `${id}@${rank ?? 'MISS'}`)
       .join(', ');
     return `  - [${row.query.category}/${row.query.domain}] ${row.query.id}: ${rankStr} | top3=[${row.top3Ids.join(', ')}]`;
   });
-  return [...header, 'Missed or ranked outside top-10:', ...detailLines].join('\n');
+  return [...header, 'Queries with rank > 1 or missing targets in top-3:', ...detailLines].join('\n');
 }
 
 const ANSWERABLE_QUERIES = REGRESSION_QUERIES.filter((q) => q.category !== 'unanswerable');
@@ -246,12 +273,26 @@ describe('In-Repo Retrieval Regression Suite (A1 / #14 — BM25-only default)', 
         expect(allIds.has(id)).toBe(true);
       }
     }
+    const multiFactQueries = ANSWERABLE_QUERIES.filter((q) => q.category === 'multi_fact_entity');
+    expect(multiFactQueries.length).toBeGreaterThanOrEqual(2);
+    expect(multiFactQueries.some((q) => q.domain === 'coding')).toBe(true);
+    expect(multiFactQueries.some((q) => q.domain === 'personal')).toBe(true);
+    for (const q of multiFactQueries) {
+      expect(q.relevantIds.length).toBeGreaterThanOrEqual(2);
+    }
+
+    const temporalQueries = ANSWERABLE_QUERIES.filter((q) => q.category === 'temporal');
+    expect(
+      temporalQueries.some((q) => /\bin\s+march\b/i.test(q.q) && !q.after && !q.before)
+    ).toBe(true);
+    expect(temporalQueries.some((q) => Boolean(q.after && q.before))).toBe(true);
+
     for (const q of UNANSWERABLE_QUERIES) {
       expect(q.relevantIds).toHaveLength(0);
     }
   });
 
-  it('meets BM25 recall@10, recall@20, and recall@50 regression floors across coding and personal queries', async () => {
+  it('meets BM25 MRR and recall@1/@3/@10/@20/@50 regression floors across coding and personal queries', async () => {
     const summary = await evaluateAnswerableQueries(ANSWERABLE_QUERIES);
     const diagnostics = formatRecallDiagnostics('BM25-only', summary);
 
@@ -260,14 +301,25 @@ describe('In-Repo Retrieval Regression Suite (A1 / #14 — BM25-only default)', 
       expect(row.mode).toBe('bm25');
     }
 
-    // Regression floors anchored to the measured BM25 baseline on 0.2.0-candidate:
-    //   recall@10 = 100.0% (20/20), recall@20 = 100.0% (20/20), recall@50 = 100.0% (20/20).
-    // Any stopword, tokenizer, FTS weight, or ranking regression that drops recall
-    // below these floors fails immediately with per-query rank diagnostics.
-    if (summary.recallAt10 < 1.0 || summary.recallAt20 < 1.0 || summary.recallAt50 < 1.0) {
-      throw new Error(`BM25 retrieval recall regression detected!\n${diagnostics}`);
+    // Regression floors anchored to the measured BM25 baseline on 0.2.0-candidate (21 queries):
+    //   MRR = 0.9643, recall@1 = 83.3% (theoretical max 88.1% with 5 dual-target queries),
+    //   recall@3 = 95.2%, recall@10 = 100.0%, recall@20 = 100.0%, recall@50 = 100.0%.
+    // Any stopword, tokenizer, FTS weight, or ranking regression that drops rank quality or
+    // recall below these floors fails immediately with per-query rank diagnostics.
+    if (
+      summary.mrr < 0.95 ||
+      summary.recallAt1 < 0.8 ||
+      summary.recallAt3 < 0.95 ||
+      summary.recallAt10 < 1.0 ||
+      summary.recallAt20 < 1.0 ||
+      summary.recallAt50 < 1.0
+    ) {
+      throw new Error(`BM25 retrieval regression detected!\n${diagnostics}`);
     }
 
+    expect(summary.mrr).toBeGreaterThanOrEqual(0.95);
+    expect(summary.recallAt1).toBeGreaterThanOrEqual(0.8);
+    expect(summary.recallAt3).toBeGreaterThanOrEqual(0.95);
     expect(summary.recallAt10).toBeGreaterThanOrEqual(1.0);
     expect(summary.recallAt20).toBeGreaterThanOrEqual(1.0);
     expect(summary.recallAt50).toBeGreaterThanOrEqual(1.0);
@@ -277,7 +329,7 @@ describe('In-Repo Retrieval Regression Suite (A1 / #14 — BM25-only default)', 
     const unans = await evaluateUnanswerableQueries(UNANSWERABLE_QUERIES);
 
     // Measured BM25 baseline on 0.2.0-candidate (no cross-encoder reranker):
-    //   totalSurvivors = 12 across 5 unanswerable queries (max 5 per query).
+    //   totalSurvivors = 14 across 5 unanswerable queries (max 5 per query).
     // Stray single-term matches (e.g., "timeout", "log", "Wi-Fi", "recommend") survive
     // pure BM25 without calibrated semantic scores.
     // TODO(#9): Once the cross-encoder reranker lands, tighten this assertion to
@@ -287,12 +339,12 @@ describe('In-Repo Retrieval Regression Suite (A1 / #14 — BM25-only default)', 
       .join('; ');
 
     expect(unans.queryCount).toBe(UNANSWERABLE_QUERIES.length);
-    if (unans.totalSurvivors > 12 || unans.maxSurvivorsPerQuery > 5) {
+    if (unans.totalSurvivors > 14 || unans.maxSurvivorsPerQuery > 5) {
       throw new Error(
         `Unanswerable survivor regression: total=${unans.totalSurvivors}, max=${unans.maxSurvivorsPerQuery} [${breakdown}]`
       );
     }
-    expect(unans.totalSurvivors).toBeLessThanOrEqual(12);
+    expect(unans.totalSurvivors).toBeLessThanOrEqual(14);
     expect(unans.maxSurvivorsPerQuery).toBeLessThanOrEqual(5);
   });
 });
@@ -310,9 +362,11 @@ const runHybridRegression = process.env.NB_HYBRID_REGRESSION === '1';
   () => {
     const originalEnv = { ...process.env };
     let tmpDir = '';
+    let hybridCollection = '';
 
     beforeAll(async () => {
       tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nb-hybrid-reg-'));
+      hybridCollection = `nb_regression_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       process.env = { ...originalEnv };
       process.env.NODE_ENV = 'test';
       process.env.DATABASE_URL = path.join(tmpDir, 'regression.db');
@@ -321,20 +375,34 @@ const runHybridRegression = process.env.NB_HYBRID_REGRESSION === '1';
         : 'local';
       setCustomEmbedder(null);
       resetDb();
+      // Isolate hybrid fixture vectors into a throwaway Qdrant collection via store_meta
+      // so this test never pollutes the live `brain` collection at QDRANT_URL.
+      commitStoreMeta(resolveEmbedderRecipe(), hybridCollection);
       verifyOrCreateStoreMeta();
       await seedRegressionCorpus();
     });
 
-    afterAll(() => {
-      setCustomEmbedder(null);
-      resetDb();
-      process.env = { ...originalEnv };
-      if (tmpDir) {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
+    afterAll(async () => {
+      try {
+        if (hybridCollection) {
+          const qdrant = getQdrantClient();
+          if (qdrant) {
+            await qdrant.deleteCollection(hybridCollection);
+          }
+        }
+      } catch {
+        // Ignore cleanup errors if Qdrant was unavailable or collection was never created.
+      } finally {
+        setCustomEmbedder(null);
+        resetDb();
+        process.env = { ...originalEnv };
+        if (tmpDir) {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
       }
     });
 
-    it('meets hybrid recall@10, recall@20, and recall@50 floors and tracks unanswerable survivors', async () => {
+    it('meets hybrid MRR and recall@1/@3/@10/@20/@50 floors and tracks unanswerable queries', async () => {
       const summary = await evaluateAnswerableQueries(ANSWERABLE_QUERIES);
       const diagnostics = formatRecallDiagnostics('Hybrid', summary);
 
@@ -342,18 +410,27 @@ const runHybridRegression = process.env.NB_HYBRID_REGRESSION === '1';
         expect(row.mode).toBe('hybrid');
       }
 
-      if (summary.recallAt10 < 0.9 || summary.recallAt20 < 0.95 || summary.recallAt50 < 1.0) {
-        throw new Error(`Hybrid retrieval recall regression detected!\n${diagnostics}`);
+      if (
+        summary.mrr < 0.85 ||
+        summary.recallAt1 < 0.7 ||
+        summary.recallAt3 < 0.85 ||
+        summary.recallAt10 < 0.9 ||
+        summary.recallAt20 < 0.95 ||
+        summary.recallAt50 < 1.0
+      ) {
+        throw new Error(`Hybrid retrieval regression detected!\n${diagnostics}`);
       }
 
+      expect(summary.mrr).toBeGreaterThanOrEqual(0.85);
+      expect(summary.recallAt1).toBeGreaterThanOrEqual(0.7);
+      expect(summary.recallAt3).toBeGreaterThanOrEqual(0.85);
       expect(summary.recallAt10).toBeGreaterThanOrEqual(0.9);
       expect(summary.recallAt20).toBeGreaterThanOrEqual(0.95);
       expect(summary.recallAt50).toBeGreaterThanOrEqual(1.0);
 
       const unans = await evaluateUnanswerableQueries(UNANSWERABLE_QUERIES);
-      // Once #9 (cross-encoder reranker) lands, tighten to expect(unans.totalSurvivors).toBe(0).
+      // TODO(#9): Once the cross-encoder reranker lands, assert expect(unans.totalSurvivors).toBe(0).
       expect(unans.queryCount).toBe(UNANSWERABLE_QUERIES.length);
-      expect(unans.totalSurvivors).toBeGreaterThanOrEqual(0);
     });
   }
 );

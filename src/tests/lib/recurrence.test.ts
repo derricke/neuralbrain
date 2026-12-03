@@ -209,6 +209,9 @@ describe('recurrence utilities', () => {
       expect(parseTimestampMs('2026-11-22T06:30:00-02:00')).toBe(expectedMs);
       expect(parseTimestampMs('2026-11-22 08:30:00')).toBe(expectedMs);
       expect(parseTimestampMs('  2026-11-22 08:30:00  ')).toBe(expectedMs);
+      expect(parseTimestampMs('2026-11-22 08:30:00.123')).toBe(Date.UTC(2026, 10, 22, 8, 30, 0, 123));
+      expect(parseTimestampMs('2026-11-22 08:30:00.5')).toBe(Date.UTC(2026, 10, 22, 8, 30, 0, 500));
+      expect(parseTimestampMs('2026-11-22 08:30:00.123456')).toBe(Date.UTC(2026, 10, 22, 8, 30, 0, 123));
       expect(parseTimestampMs(new Date(expectedMs))).toBe(expectedMs);
 
       const d = parseTimestampUtc('2026-11-22 08:30:00');

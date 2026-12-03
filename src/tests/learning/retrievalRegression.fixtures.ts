@@ -51,13 +51,13 @@ export interface RegressionQueryFixture {
 }
 
 /**
- * Hand-written, balanced retrieval regression corpus (44 coding + 44 personal = 88 records).
+ * Hand-written, balanced retrieval regression corpus (47 coding + 47 personal = 94 records).
  * Never copy benchmark questions from LongMemEval or LoCoMo, and never tune production
  * search code specifically to these fixtures.
  */
 export const REGRESSION_OBSERVATIONS: RegressionObservationFixture[] = [
   // ============================================================================
-  // CODING TARGETS (12 observations)
+  // CODING TARGETS (13 observations)
   // ============================================================================
   {
     id: 'obs-code-pool-busy',
@@ -92,6 +92,15 @@ export const REGRESSION_OBSERVATIONS: RegressionObservationFixture[] = [
     event_at: '2025-03-20T09:30:00Z',
     input:
       'Elena Novak reviewed src/auth/tokenRotation.ts this morning and flagged a refresh-token race condition when two browser tabs fire concurrent /auth/refresh requests.',
+  },
+  {
+    id: 'obs-code-elena-followup',
+    domain: 'coding',
+    kind: 'prompt',
+    session_id: 'sess-code-auth',
+    event_at: '2025-03-20T10:15:00Z',
+    input:
+      'Elena Novak also asked us to add per-IP rate limiting of 10 requests per minute on /auth/refresh inside src/auth/tokenRotation.ts.',
   },
   {
     id: 'obs-code-dataview-err',
@@ -181,7 +190,7 @@ export const REGRESSION_OBSERVATIONS: RegressionObservationFixture[] = [
   },
 
   // ============================================================================
-  // CODING DISTRACTORS (20 observations — verbose responses, routine tools, generic prompts)
+  // CODING DISTRACTORS (22 observations — verbose responses, routine tools, generic prompts)
   // ============================================================================
   {
     id: 'obs-code-dist-01',
@@ -372,9 +381,28 @@ export const REGRESSION_OBSERVATIONS: RegressionObservationFixture[] = [
     event_at: '2025-04-25T17:30:00Z',
     input: 'Remember to archive old staging S3 logs older than 30 days using a lifecycle rule.',
   },
+  {
+    id: 'obs-code-dist-21',
+    domain: 'coding',
+    kind: 'prompt',
+    session_id: 'sess-code-dist-11',
+    event_at: '2025-04-22T09:40:00Z',
+    input: 'Can we add a Makefile target that runs typecheck and unit tests in parallel?',
+  },
+  {
+    id: 'obs-code-dist-22',
+    domain: 'coding',
+    kind: 'tool_call',
+    session_id: 'sess-code-dist-11',
+    event_at: '2025-04-27T14:25:00Z',
+    tool_name: 'read_file',
+    file_path: 'src/lib/formatBytes.ts',
+    input: 'Read src/lib/formatBytes.ts',
+    output: 'export function formatBytes(bytes: number) { return `${bytes} B`; }',
+  },
 
   // ============================================================================
-  // PERSONAL TARGETS (12 observations)
+  // PERSONAL TARGETS (15 observations)
   // ============================================================================
   {
     id: 'obs-pers-coffee-pref',
@@ -465,6 +493,15 @@ export const REGRESSION_OBSERVATIONS: RegressionObservationFixture[] = [
       'Marcus Chen recommended Osteria Verde in Portland for their handmade wild-mushroom tagliatelle and Nebbiolo wine list.',
   },
   {
+    id: 'obs-pers-marcus-roaster',
+    domain: 'personal',
+    kind: 'prompt',
+    session_id: 'sess-pers-food-2',
+    event_at: '2025-02-24T11:15:00Z',
+    input:
+      'Marcus Chen also recommended Coava Coffee Roasters in Portland for a single-origin pour-over espresso flight.',
+  },
+  {
     id: 'obs-pers-priya-camera',
     domain: 'personal',
     kind: 'prompt',
@@ -472,6 +509,24 @@ export const REGRESSION_OBSERVATIONS: RegressionObservationFixture[] = [
     event_at: '2025-03-22T15:10:00Z',
     input:
       'Priya Nair lent me her Fujifilm X-T5 mirrorless camera with the 23mm f/2 prime lens for my autumn trip to Kyoto.',
+  },
+  {
+    id: 'obs-pers-priya-ryokan',
+    domain: 'personal',
+    kind: 'prompt',
+    session_id: 'sess-pers-photo-2',
+    event_at: '2025-03-26T16:40:00Z',
+    input:
+      'Priya Nair shared her Kyoto Higashiyama wooden ryokan booking recommendation and autumn travel packing checklist.',
+  },
+  {
+    id: 'obs-pers-clara-crust',
+    domain: 'personal',
+    kind: 'prompt',
+    session_id: 'sess-pers-baking-2',
+    event_at: '2025-02-04T18:30:00Z',
+    input:
+      'Aunt Clara chills her all-butter pecan pie crust dough for two hours with a splash of apple cider vinegar so it bakes flaky.',
   },
   {
     id: 'obs-pers-swim-update',
@@ -902,7 +957,7 @@ export const REGRESSION_NOTES: RegressionNoteFixture[] = [
 ];
 
 /**
- * 25 hand-written queries: 20 answerable (10 coding + 10 personal across all 5 answerable
+ * 26 hand-written queries: 21 answerable (11 coding + 10 personal across all 5 answerable
  * categories) + 5 unanswerable (2 coding + 3 personal).
  */
 export const REGRESSION_QUERIES: RegressionQueryFixture[] = [
@@ -966,7 +1021,7 @@ export const REGRESSION_QUERIES: RegressionQueryFixture[] = [
     relevantIds: ['obs-pers-pottery-update'],
   },
 
-  // 3. Temporal / date-anchored queries (1 coding + 3 personal)
+  // 3. Temporal / date-anchored queries (2 coding + 3 personal — relative, natural-language month, and explicit range)
   {
     id: 'q-temp-incident-2w',
     domain: 'coding',
@@ -996,9 +1051,17 @@ export const REGRESSION_QUERIES: RegressionQueryFixture[] = [
     domain: 'personal',
     category: 'temporal',
     q: 'what dental appointment did I have in March',
+    reference_date: '2025-04-20T12:00:00Z',
+    relevantIds: ['obs-pers-dentist-march'],
+  },
+  {
+    id: 'q-temp-csp-range',
+    domain: 'coding',
+    category: 'temporal',
+    q: 'what security headers CSP nonce change did we roll out',
     after: '2025-03-01T00:00:00Z',
     before: '2025-03-31T23:59:59Z',
-    relevantIds: ['obs-pers-dentist-march'],
+    relevantIds: ['obs-code-csp-nonce'],
   },
 
   // 4. Preference and state-update queries (2 coding + 2 personal)
@@ -1031,34 +1094,34 @@ export const REGRESSION_QUERIES: RegressionQueryFixture[] = [
     relevantIds: ['obs-pers-isp-update'],
   },
 
-  // 5. Multi-fact / entity-linked queries (1 coding + 3 personal)
+  // 5. Multi-fact / entity-linked queries (1 coding + 3 personal — every query requires 2+ records)
   {
     id: 'q-ent-elena-token',
     domain: 'coding',
     category: 'multi_fact_entity',
-    q: 'what did Elena Novak flag when reviewing tokenRotation.ts',
-    relevantIds: ['obs-code-elena-review'],
+    q: 'what race condition and rate limiting did Elena Novak raise when reviewing tokenRotation.ts',
+    relevantIds: ['obs-code-elena-review', 'obs-code-elena-followup'],
   },
   {
     id: 'q-ent-marcus-portland',
     domain: 'personal',
     category: 'multi_fact_entity',
-    q: 'what restaurant in Portland did Marcus Chen recommend',
-    relevantIds: ['obs-pers-marcus-osteria'],
+    q: 'what restaurant and coffee roaster in Portland did Marcus Chen recommend',
+    relevantIds: ['obs-pers-marcus-osteria', 'obs-pers-marcus-roaster'],
   },
   {
     id: 'q-ent-priya-kyoto',
     domain: 'personal',
     category: 'multi_fact_entity',
-    q: 'what camera and lens did Priya Nair lend me for Kyoto',
-    relevantIds: ['obs-pers-priya-camera'],
+    q: 'what camera gear and Kyoto ryokan recommendation did Priya Nair share with me',
+    relevantIds: ['obs-pers-priya-camera', 'obs-pers-priya-ryokan'],
   },
   {
     id: 'q-ent-clara-pecan',
     domain: 'personal',
     category: 'multi_fact_entity',
-    q: 'what sugar and vanilla does Aunt Clara use in her pecan pie',
-    relevantIds: ['note-pers-pecan-pie'],
+    q: 'what filling ingredients and crust technique does Aunt Clara use in her pecan pie',
+    relevantIds: ['note-pers-pecan-pie', 'obs-pers-clara-crust'],
   },
 
   // 6. Unanswerable queries (2 coding + 3 personal — zero relevant records in corpus)
