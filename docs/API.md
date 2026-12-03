@@ -114,7 +114,7 @@ and temporal bias/validity adjustments.
   "snippet_mode": "query_focused",
   "max_record_chars": 600,
   "include_full_record": false,
-  "kind_weights": { "prompt": 1.15, "tool_call": 1.05, "response": 0.9 },
+  "kind_weights": { "prompt": 1.05, "tool_call": 1.05, "response": 0.95 },
   "max_kind_share": { "response": 0.6 },
   "filters": {
     "type": ["bug", "pattern"],

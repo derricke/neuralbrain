@@ -66,7 +66,9 @@ const INTENT_DEFAULT_KIND_WEIGHTS: Record<
 > = {
   assistant: { response: 1.20, prompt: 1.0, tool_call: 0.95 },
   tool: { tool_call: 1.18, prompt: 1.08, response: 0.95 },
-  general: { prompt: 1.15, tool_call: 1.05, response: 0.90 },
+  // Kept mild: 1.15/0.90 cost about 2 points of recall@10 on two-person dialogue (LoCoMo) while
+  // gaining about 1 on user/assistant chat (LongMemEval).
+  general: { prompt: 1.05, tool_call: 1.05, response: 0.95 },
 };
 
 export function detectQueryKindIntent(q: string, hasFileFilter = false): QueryKindIntent {
