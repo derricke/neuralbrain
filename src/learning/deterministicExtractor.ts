@@ -294,6 +294,30 @@ const PROPER_NOISE_FIRST_WORDS = new Set([
   'create',
   'delete',
 ]);
+// Words that open a sentence capitalized without being part of a name ("Wow Dave", "Does Max",
+// "When I'm"). They are stripped from the front of a capitalized run, never dropped mid-name.
+const SENTENCE_OPENER_WORDS = new Set([
+  // interjections, greetings and affirmations
+  'absolutely', 'actually', 'ah', 'alright', 'aww', 'awesome', 'bet', 'bye', 'congrats',
+  'congratulations', 'damn', 'definitely', 'glad', 'gosh', 'haha', 'hmm', 'hooray',
+  'lol', 'nah', 'no', 'oh', 'ok', 'okay', 'omg', 'ooh', 'oops', 'ugh',
+  'whoa', 'woah', 'woohoo', 'wow', 'yay', 'yeah', 'yep', 'yes', 'yo', 'yup',
+  // conjunctions, prepositions and adverbs
+  'about', 'after', 'again', 'also', 'although', 'always', 'and', 'anytime', 'as', 'at', 'because',
+  'before', 'besides', 'but', 'by', 'during', 'even', 'finally', 'for', 'from', 'hopefully',
+  'however', 'if', 'in', 'just', 'lately', 'like', 'maybe', 'now', 'on', 'once', 'or', 'perhaps',
+  'recently', 'since', 'so', 'sometimes', 'still', 'than', 'then', 'though', 'to', 'today', 'tomorrow',
+  'tonight', 'unless', 'until', 'well', 'when', 'whenever', 'while', 'with', 'yesterday', 'yet',
+  // pronouns, determiners, question words and auxiliaries
+  'am', 'any', 'are', 'can', 'could', 'did', 'do', 'does', 'had', 'has', 'have', 'he', 'her', 'his',
+  'how', 'i', 'is', 'it', 'its', 'might', 'must', 'my', 'our', 'she', 'should', 'some', 'that',
+  'their', 'these', 'they', 'this', 'those', 'was', 'we', 'were', 'what', 'where', 'which', 'who',
+  'whose', 'why', 'would', 'you', 'your',
+  // sentence-initial verbs
+  'adding', 'believe', 'guess', 'knowing', 'speaking', 'think', 'thought',
+]);
+const PRONOUN_CONTRACTION_RE =
+  /^(?:(?:i|you|he|she|it|we|they|that|this|there|here|what|who|where|how|when)'(?:m|ll|ve|d|re|s)|let's|[a-z]+n't)$/i;
 const PROPER_NOISE_PHRASES = new Set([
   'good morning',
   'good afternoon',
@@ -390,6 +414,7 @@ function isCamelOrPascalSymbol(tok: string): boolean {
 
 function isProperContentWord(word: string): { valid: boolean; hasLower: boolean } {
   if (word.length < 2 || word.length > 32) return { valid: false, hasLower: false };
+  if (PRONOUN_CONTRACTION_RE.test(word)) return { valid: false, hasLower: false };
   const first = word.charCodeAt(0);
   if (first < 65 || first > 90) return { valid: false, hasLower: false };
 
@@ -432,13 +457,21 @@ function extractProperNounsFromText(text: string): string[] {
       if (tokens.length < 2) continue;
 
       let i = 0;
+      let atClauseStart = true;
       while (i < tokens.length) {
         const firstInfo = isProperContentWord(tokens[i].word);
-        if (!firstInfo.valid || PROPER_NOISE_FIRST_WORDS.has(tokens[i].word.toLowerCase())) {
+        const openerLower = tokens[i].word.toLowerCase();
+        if (
+          !firstInfo.valid ||
+          PROPER_NOISE_FIRST_WORDS.has(openerLower) ||
+          (atClauseStart && SENTENCE_OPENER_WORDS.has(openerLower))
+        ) {
+          if (!firstInfo.valid || !SENTENCE_OPENER_WORDS.has(openerLower)) atClauseStart = false;
           i++;
           continue;
         }
 
+        atClauseStart = false;
         const seq: string[] = [tokens[i].word];
         const contentWords: string[] = [tokens[i].word];
         let hasAnyTitleLower = firstInfo.hasLower;

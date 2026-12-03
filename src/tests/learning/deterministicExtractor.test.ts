@@ -95,6 +95,33 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
     expect(Array.from(byLower.keys()).some((k) => k.startsWith('assistant:'))).toBe(false);
   });
 
+  it('drops sentence openers and pronoun contractions without losing real names', () => {
+    const names = (input: string) =>
+      extractDeterministicEntities({ input }).map((e) => e.name.toLowerCase());
+
+    for (const junk of [
+      'Wow Dave, that sounds great!',
+      'Yeah John, same here.',
+      "But I'm in Boston now.",
+      "When I'm stressed I paint.",
+      'Does Max like the park?',
+      "It's Seattle for me.",
+      'Congrats Caroline!',
+    ]) {
+      expect(names(junk)).toEqual([]);
+    }
+
+    // The opener is stripped, the name after it is kept
+    expect(names('Definitely Star Wars for me.')).toEqual(['star wars']);
+    expect(names('And Bon Appetit has a recipe.')).toEqual(['bon appetit']);
+
+    // Names are untouched, including opener-like words inside a sentence
+    expect(names('Will Smith visited.')).toEqual(['will smith']);
+    expect(names('The Great Gatsby was good.')).toEqual(['the great gatsby']);
+    expect(names('we edited it in After Effects')).toEqual(['after effects']);
+    expect(names('Alice Smith met Golden Gate Bridge staff')).toEqual(['alice smith', 'golden gate bridge']);
+  });
+
   it('redacts secrets, deduplicates case-insensitively, enforces 2..120 length, and caps at MAX_ENTITIES_PER_OBS', () => {
     const manyTools = Array.from({ length: 20 }, (_, i) => `customServiceTool${i}Handler`).join(' ');
     const capped = extractDeterministicEntities({
