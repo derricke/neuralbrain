@@ -38,16 +38,146 @@ import type {
   SnippetMode,
 } from './types';
 
-const DEFAULT_RAW_SAFETY_CAP_CHARS = 32_000;
+export type QueryKindIntent = 'assistant' | 'tool' | 'general';
+
+// =============================================================================
+// Search Tuning Constants & Multipliers
+// =============================================================================
+// Every hand-tuned limit, weight, and ranking multiplier in search.ts lives in
+// this block so changes are auditable and measurable against the recall gate.
+
+// -- Request limits, token budget & snippet/source caps -----------------------
+const DEFAULT_SEARCH_LIMIT = 10;
+const MAX_SEARCH_LIMIT = 100;
+const DEFAULT_SOURCES_LIMIT = 20;
+const MAX_SOURCES_LIMIT = 100;
+const DEFAULT_RAW_SAFETY_CAP_CHARS = 32_000; // Safety cap for snippet_mode='raw'
 const MAX_SOURCE_PREVIEW_CHARS = 160;
-const MAX_ENTITY_SEEDS = 15;
-const MIN_ENTITY_DENSE_SIM = 0.55;
-const RRF_K = 60;
+const CHARS_PER_TOKEN_ESTIMATE = 4; // Heuristic ~4 chars/token for max_tokens packing
 export const MAX_TOKEN_BUDGET = 1_000_000;
-export const STOP_ENTITY_MAX_RATIO = 0.30;
+
+// -- Reciprocal Rank Fusion (RRF) & BM25-only fusion weights ------------------
+const RRF_K = 60; // Standard Cormack et al. RRF smoothing constant
+const RRF_TEMPORAL_WEIGHT = 0.75; // Auxiliary temporal-window rank weight in hybrid RRF
+const BM25_ONLY_ENTITY_WEIGHT = 0.25; // Entity-graph rank boost when dense vectors are unavailable
+const BM25_ONLY_TEMPORAL_WEIGHT = 0.35; // Temporal-window rank boost when dense vectors are unavailable
+const TEMPORAL_WEAK_LEXICAL_BM25_SCALE = 0.2; // Dampen BM25 when a temporal query only matched calendar/meta words
+
+// -- Candidate gathering & query bounds ---------------------------------------
+const MAX_FTS_QUERY_CHARS = 4_000; // Linear-time scan cap for pasted stack traces
+const MAX_FTS_TOKENS = 48; // Well below SQLite SQLITE_MAX_EXPR_DEPTH
+const FTS_CANDIDATE_LIMIT_MULT = 10;
+const FTS_MIN_CANDIDATE_LIMIT = 200;
+const FTS_STRICT_QUERY_LIMIT = 100; // Tier-1 AND/NEAR strict FTS5 candidate cap
+const FTS_STRICT_BM25_MULT = 1.6; // Strict AND/NEAR BM25 promotion over relaxed OR
+const FTS_RELAXED_BM25_OVERLAP_MULT = 1.35; // Floor boost when a doc matches both strict & relaxed FTS5
+const EMBEDDED_SCAN_LIMIT = 500; // Bounded SQLite cosine fallback scan when Qdrant returns no hits
+const QDRANT_DEFAULT_LIMIT_MULT = 4;
+const QDRANT_DEFAULT_MIN_LIMIT = 150;
+const QDRANT_OBS_FLAT_LIMIT_MULT = 8; // Wider flat Qdrant fetch when chunked observations bypass searchGroups
+const QDRANT_OBS_FLAT_MIN_LIMIT = 300;
+const TEMPORAL_WINDOW_ROW_LIMIT = 150;
+const TEMPORAL_RESOLVED_OVERLAP_LIMIT = 100;
+
+// -- FTS5 column BM25 weights (negative SQLite bm25() flipped positive) -------
+const FTS_BM25_WEIGHTS = {
+  observationAssistant: '0.0, 1.2, 1.2, 1.0, 1.4, 1.6',
+  observationTool: '0.0, 2.0, 2.2, 1.4, 1.0, 1.5',
+  observationGeneral: '0.0, 1.5, 1.6, 1.6, 0.75, 1.8',
+  note: '0.0, 2.2, 1.0, 1.6',
+  trajectory: '0.0, 1.6, 1.0, 1.4',
+  summary: '0.0, 1.0',
+  entity: '0.0, 2.5, 1.4, 1.0, 1.8',
+  action: '0.0, 2.0, 1.0, 1.2',
+} as const;
+
+// -- FTS token specificity scoring (selects top terms when truncating queries) -
+const FTS_SPEC_DIGIT_OR_UNDERSCORE = 5.0; // Identifiers, error codes, snake_case
+const FTS_SPEC_INTERNAL_UPPER = 4.0; // camelCase / PascalCase / acronyms
+const FTS_SPEC_MID_SENTENCE_CAP = 3.5; // Proper nouns mid-sentence
+const FTS_SPEC_INITIAL_CAP = 1.5; // Sentence-initial capitalized word
+const FTS_SPEC_LEN_PER_CHAR = 0.35;
+const FTS_SPEC_LEN_CAP = 16;
+const FTS_SPEC_SHORT_3_BONUS = 0.3;
+const FTS_SPEC_TINY_PENALTY = 1.0;
+
+// -- Signal 3: Entity-Graph discovery & stop-entity suppression ---------------
+const MAX_ENTITY_SEEDS = 15;
+const ENTITY_SEED_FTS_LIMIT = 30;
+const MIN_ENTITY_DENSE_SIM = 0.55; // Minimum cosine similarity for entity seed match
+const ENTITY_EXTRA_MATCH_WEIGHT = 0.65; // Diminishing weight for 2nd+ matched entity on a doc
+export const STOP_ENTITY_MAX_RATIO = 0.30; // Suppress hub entities linked to >30% of corpus
 export const STOP_ENTITY_MIN_CORPUS = 20;
 
-export type QueryKindIntent = 'assistant' | 'tool' | 'general';
+// -- Hierarchical scope tier multipliers (exact > ancestor > global > child) --
+const TIER_MULT_EXACT = 1.15;
+const TIER_MULT_ANCESTOR_DECAY = 0.1; // 1.0 + 0.1 / max(1, ancestorDistance)
+const TIER_MULT_GLOBAL = 1.02;
+const TIER_MULT_CHILD = 0.98;
+
+// -- Observation kind weights & diversity cap (measured on LoCoMo & LongMemEval)
+const INTENT_DEFAULT_KIND_WEIGHTS: Record<
+  QueryKindIntent,
+  Record<ObservationSearchKind, number>
+> = {
+  assistant: { response: 1.20, prompt: 1.0, tool_call: 0.95 },
+  tool: { tool_call: 1.18, prompt: 1.08, response: 0.95 },
+  // Kept mild: 1.15/0.90 cost about 2 points of recall@10 on two-person dialogue (LoCoMo) while
+  // gaining about 1 on user/assistant chat (LongMemEval).
+  general: { prompt: 1.05, tool_call: 1.05, response: 0.95 },
+};
+const KIND_WEIGHT_MIN = 0.1;
+const KIND_WEIGHT_MAX = 5.0;
+const DEFAULT_RESPONSE_MAX_KIND_SHARE = 0.6; // Cap response share to 60% when limit >= 5 and intent != assistant
+const DEFAULT_KIND_SHARE_MIN_LIMIT = 5;
+
+// -- Observation information-density damping (penalizes verbose boilerplate) --
+const DENSITY_MIN_BODY_CHARS = 800; // Short observations are never damped
+const DENSITY_HIGH_COVERAGE_BYPASS = 0.5; // Bypass damping when >=50% of query terms match
+const DENSITY_LOW_UNIQUE_THRESHOLD = 0.45;
+const DENSITY_HIGH_BOILERPLATE_THRESHOLD = 0.55;
+const DENSITY_LOW_INFO_THRESHOLD = 0.38;
+const DENSITY_BLOAT_WEIGHT_UNIQUE = 0.45;
+const DENSITY_BLOAT_WEIGHT_BOILERPLATE = 0.35;
+const DENSITY_BLOAT_WEIGHT_INFO = 0.20;
+const DENSITY_BLOAT_MIN_SIGNAL = 0.05;
+const DENSITY_LEN_SCALE_BASE = 0.5;
+const DENSITY_LEN_SCALE_SPAN_CHARS = 3200;
+const DENSITY_SEVERITY_SCALE = 1.25;
+const DENSITY_MULT_MIN = 0.82;
+const DENSITY_MULT_MAX = 0.95;
+const DENSITY_MULT_RANGE = 0.13; // DENSITY_MULT_MAX - DENSITY_MULT_MIN
+
+// -- Linguistic signal tag multipliers (preference & state_update cues) -------
+const SIGNAL_PREFERENCE_MULT = 1.22;
+const SIGNAL_STATE_UPDATE_MULT = 1.18;
+const SIGNAL_STATE_UPDATE_RECENCY_BONUS = 0.06; // Mild recency tie-breaker for newer state updates
+const SIGNAL_STATE_UPDATE_RECENCY_HALF_LIFE_DAYS = 60;
+
+// -- Temporal multipliers & auxiliary temporal recall scoring -----------------
+const TEMPORAL_SPAN_HALF_WIDTH_FRAC = 0.25; // In-span distance cap relative to query window half-width
+const TEMPORAL_SPAN_WIDTH_FRAC = 0.1; // In-span distance cap relative to annotation span width
+const TEMPORAL_EXPIRED_NOTE_MULT = 0.75; // Soft demotion for notes past valid_until
+const TEMPORAL_WINDOW_EDGE_MULT = 1.22; // Multiplier at temporal window edge (center = edge + center bonus = 1.40)
+const TEMPORAL_WINDOW_CENTER_BONUS = 0.18;
+const TEMPORAL_WINDOW_GRACE_BONUS = 0.22; // Smooth cosine taper from 1.22x to 1.0x across 1x..2x half-width
+const TEMPORAL_BIAS_RECENT_BONUS = 0.08;
+const TEMPORAL_BIAS_RECENT_HALF_LIFE_DAYS = 30;
+const TEMPORAL_BIAS_UPCOMING_ACTION_MULT = 1.12;
+const TEMPORAL_BIAS_UPCOMING_EVENT_MULT = 1.08;
+const TEMPORAL_RECALL_PROXIMITY_BASE = 0.35; // Cosine proximity floor inside temporal window
+const TEMPORAL_RECALL_PROXIMITY_COS = 0.65; // Cosine proximity amplitude (base + cos = 1.0 at center)
+const TEMPORAL_RECALL_RESIDUAL_WEIGHT = 1.5; // Topical overlap weight for temporal window recall
+
+// -- Observation snippet & field budget allocation ----------------------------
+const FIELD_BUDGET_MIN_CHARS = 32;
+const FIELD_BUDGET_SPLIT_MIN_CHARS = 36;
+const FIELD_BUDGET_SMALL_SHARE = 0.25;
+const FIELD_BUDGET_UNMATCHED_SHARE = 0.22;
+const FIELD_BUDGET_BALANCED_INPUT_SHARE = 0.45;
+const PROMPT_SNIPPET_DEFAULT_MAX_CHARS = 1000;
+const OTHER_SNIPPET_DEFAULT_MAX_CHARS = 600;
+const PROMPT_VERBATIM_CONDENSED_MAX_CHARS = 500;
 
 const OBSERVATION_KINDS: readonly ObservationSearchKind[] = ['prompt', 'response', 'tool_call'];
 
@@ -60,19 +190,13 @@ const TOOL_FILE_OR_SYMBOL_RE =
 const TOOL_ERROR_OR_CLI_RE =
   /\b(?:error|errors|failed|failure|exception|traceback|stack\s*trace|stderr|stdout|exit\s*code|command|enoent|econnrefused|eaddrinuse|eacces|etimedout|typeerror|referenceerror|syntaxerror|sqliteerror|npm|npx|jest|tsc|git|docker|kubectl|curl|grep|bash)\b/i;
 
-const INTENT_DEFAULT_KIND_WEIGHTS: Record<
-  QueryKindIntent,
-  Record<ObservationSearchKind, number>
-> = {
-  assistant: { response: 1.20, prompt: 1.0, tool_call: 0.95 },
-  tool: { tool_call: 1.18, prompt: 1.08, response: 0.95 },
-  // Kept mild: 1.15/0.90 cost about 2 points of recall@10 on two-person dialogue (LoCoMo) while
-  // gaining about 1 on user/assistant chat (LongMemEval).
-  general: { prompt: 1.05, tool_call: 1.05, response: 0.95 },
-};
-
 export function detectQueryKindIntent(q: string, hasFileFilter = false): QueryKindIntent {
-  const sample = typeof q === 'string' ? (q.length > 4_000 ? safeUtf16Slice(q, 0, 4_000) : q) : '';
+  const sample =
+    typeof q === 'string'
+      ? q.length > MAX_FTS_QUERY_CHARS
+        ? safeUtf16Slice(q, 0, MAX_FTS_QUERY_CHARS)
+        : q
+      : '';
   if (sample && ASSISTANT_INTENT_RE.test(sample)) {
     return 'assistant';
   }
@@ -97,7 +221,7 @@ function resolveKindWeights(
       if (Object.prototype.hasOwnProperty.call(callerWeights, k)) {
         const raw = callerWeights[k];
         if (typeof raw === 'number' && Number.isFinite(raw)) {
-          weights[k] = Math.min(5.0, Math.max(0.1, raw));
+          weights[k] = Math.min(KIND_WEIGHT_MAX, Math.max(KIND_WEIGHT_MIN, raw));
         }
       }
     }
@@ -202,7 +326,7 @@ export function estimateSearchItemTokens(item: SearchResultItem): number {
     }
   }
 
-  return Math.max(1, Math.ceil(chars / 4));
+  return Math.max(1, Math.ceil(chars / CHARS_PER_TOKEN_ESTIMATE));
 }
 
 function resolveMaxKindShare(
@@ -238,9 +362,9 @@ function resolveMaxKindShare(
     recordTypes.includes('observation') &&
     !cleanOptionalString(params.filters?.kind) &&
     intent !== 'assistant' &&
-    limit >= 5
+    limit >= DEFAULT_KIND_SHARE_MIN_LIMIT
   ) {
-    return { response: 0.6 };
+    return { response: DEFAULT_RESPONSE_MAX_KIND_SHARE };
   }
   return null;
 }
@@ -250,7 +374,7 @@ function computeObservationDensityMultiplier(
   querySignals: ParsedQuerySignals
 ): number {
   const rawBody = [record.input, record.output].filter(Boolean).join('\n');
-  if (rawBody.length <= 800) {
+  if (rawBody.length <= DENSITY_MIN_BODY_CHARS) {
     return 1.0;
   }
 
@@ -266,24 +390,41 @@ function computeObservationDensityMultiplier(
       ? matchedTerms / querySignals.contentTokens.length
       : 0;
 
-  if (coverage >= 0.5) {
+  if (coverage >= DENSITY_HIGH_COVERAGE_BYPASS) {
     return 1.0;
   }
 
   const info = computeInformationDensity(rawBody);
-  const lowUnique = Math.max(0, (0.45 - info.uniqueContentRatio) / 0.45);
-  const highBoilerplate = Math.min(1, info.boilerplateListRatio / 0.55);
-  const lowDensity = Math.max(0, (0.38 - info.density) / 0.38);
-  const bloatSignal = Math.min(1, 0.45 * lowUnique + 0.35 * highBoilerplate + 0.20 * lowDensity);
+  const lowUnique = Math.max(
+    0,
+    (DENSITY_LOW_UNIQUE_THRESHOLD - info.uniqueContentRatio) / DENSITY_LOW_UNIQUE_THRESHOLD
+  );
+  const highBoilerplate = Math.min(1, info.boilerplateListRatio / DENSITY_HIGH_BOILERPLATE_THRESHOLD);
+  const lowDensity = Math.max(
+    0,
+    (DENSITY_LOW_INFO_THRESHOLD - info.density) / DENSITY_LOW_INFO_THRESHOLD
+  );
+  const bloatSignal = Math.min(
+    1,
+    DENSITY_BLOAT_WEIGHT_UNIQUE * lowUnique +
+      DENSITY_BLOAT_WEIGHT_BOILERPLATE * highBoilerplate +
+      DENSITY_BLOAT_WEIGHT_INFO * lowDensity
+  );
 
-  if (bloatSignal <= 0.05) {
+  if (bloatSignal <= DENSITY_BLOAT_MIN_SIGNAL) {
     return 1.0;
   }
 
-  const lenScale = 0.5 + 0.5 * Math.min(1, (rawBody.length - 800) / 3200);
+  const lenScale =
+    DENSITY_LEN_SCALE_BASE +
+    DENSITY_LEN_SCALE_BASE *
+      Math.min(1, (rawBody.length - DENSITY_MIN_BODY_CHARS) / DENSITY_LEN_SCALE_SPAN_CHARS);
   const covScale = 1 - coverage;
-  const severity = Math.min(1, bloatSignal * lenScale * covScale * 1.25);
-  return Math.max(0.82, Math.min(0.95, 0.95 - 0.13 * severity));
+  const severity = Math.min(1, bloatSignal * lenScale * covScale * DENSITY_SEVERITY_SCALE);
+  return Math.max(
+    DENSITY_MULT_MIN,
+    Math.min(DENSITY_MULT_MAX, DENSITY_MULT_MAX - DENSITY_MULT_RANGE * severity)
+  );
 }
 
 function hasAnyQueryTerm(text: string | null | undefined, signals: ParsedQuerySignals): boolean {
@@ -309,25 +450,34 @@ function allocateFieldBudgets(
   if (outLen === 0) return [totalCap, 0];
   if (inLen + outLen <= totalCap) return [inLen, outLen];
 
-  const quarter = Math.max(32, Math.floor(totalCap * 0.25));
+  const quarter = Math.max(FIELD_BUDGET_MIN_CHARS, Math.floor(totalCap * FIELD_BUDGET_SMALL_SHARE));
   if (inLen <= quarter) {
-    return [inLen, Math.max(32, totalCap - inLen)];
+    return [inLen, Math.max(FIELD_BUDGET_MIN_CHARS, totalCap - inLen)];
   }
   if (outLen <= quarter) {
-    return [Math.max(32, totalCap - outLen), outLen];
+    return [Math.max(FIELD_BUDGET_MIN_CHARS, totalCap - outLen), outLen];
   }
 
   if (outMatches && !inMatches) {
-    const inShare = Math.max(36, Math.floor(totalCap * 0.22));
-    return [inShare, Math.max(36, totalCap - inShare)];
+    const inShare = Math.max(
+      FIELD_BUDGET_SPLIT_MIN_CHARS,
+      Math.floor(totalCap * FIELD_BUDGET_UNMATCHED_SHARE)
+    );
+    return [inShare, Math.max(FIELD_BUDGET_SPLIT_MIN_CHARS, totalCap - inShare)];
   }
   if (inMatches && !outMatches) {
-    const outShare = Math.max(36, Math.floor(totalCap * 0.22));
-    return [Math.max(36, totalCap - outShare), outShare];
+    const outShare = Math.max(
+      FIELD_BUDGET_SPLIT_MIN_CHARS,
+      Math.floor(totalCap * FIELD_BUDGET_UNMATCHED_SHARE)
+    );
+    return [Math.max(FIELD_BUDGET_SPLIT_MIN_CHARS, totalCap - outShare), outShare];
   }
 
-  const inShare = Math.max(36, Math.floor(totalCap * 0.45));
-  return [inShare, Math.max(36, totalCap - inShare)];
+  const inShare = Math.max(
+    FIELD_BUDGET_SPLIT_MIN_CHARS,
+    Math.floor(totalCap * FIELD_BUDGET_BALANCED_INPUT_SHARE)
+  );
+  return [inShare, Math.max(FIELD_BUDGET_SPLIT_MIN_CHARS, totalCap - inShare)];
 }
 
 function capRawField(value: string | null | undefined, cap: number): string | null {
@@ -456,7 +606,9 @@ function formatObservationResult(
     ? `${q} ${new Date(parsedWindow.centerMs).toISOString().slice(0, 10)}`
     : q;
 
-  const previewCap = explicitMaxChars ?? (obsKind === 'prompt' ? 1000 : 600);
+  const previewCap =
+    explicitMaxChars ??
+    (obsKind === 'prompt' ? PROMPT_SNIPPET_DEFAULT_MAX_CHARS : OTHER_SNIPPET_DEFAULT_MAX_CHARS);
 
   const combinedPreferred = resolvePreferredSpanForTarget(combinedAnnotated, winningChunk, true);
 
@@ -479,7 +631,7 @@ function formatObservationResult(
   }
 
   if (snippetMode === 'condensed') {
-    const maxChars = explicitMaxChars ?? 600;
+    const maxChars = explicitMaxChars ?? OTHER_SNIPPET_DEFAULT_MAX_CHARS;
     const storedOrComputed =
       (typeof rawRecord.condensed_text === 'string' && rawRecord.condensed_text.trim() !== ''
         ? rawRecord.condensed_text
@@ -515,13 +667,17 @@ function formatObservationResult(
     const formattedInput =
       annotatedInput === null
         ? null
-        : annotatedInput.length <= inBudget && obsKind === 'prompt' && annotatedInput.length <= 500
+        : annotatedInput.length <= inBudget &&
+            obsKind === 'prompt' &&
+            annotatedInput.length <= PROMPT_VERBATIM_CONDENSED_MAX_CHARS
           ? annotatedInput
           : condenseText(annotatedInput, { kind: obsKind, maxChars: Math.max(40, inBudget) });
     const formattedOutput =
       annotatedOutput === null
         ? null
-        : annotatedOutput.length <= outBudget && obsKind === 'prompt' && annotatedOutput.length <= 500
+        : annotatedOutput.length <= outBudget &&
+            obsKind === 'prompt' &&
+            annotatedOutput.length <= PROMPT_VERBATIM_CONDENSED_MAX_CHARS
           ? annotatedOutput
           : condenseText(annotatedOutput, { kind: obsKind, maxChars: Math.max(40, outBudget) });
 
@@ -571,14 +727,14 @@ function formatObservationResult(
     annotatedInput === null
       ? null
       : extractQueryFocusedSnippet(annotatedInput, snippetQuery, {
-          maxChars: Math.max(32, inBudget),
+          maxChars: Math.max(FIELD_BUDGET_MIN_CHARS, inBudget),
           preferredSpan: inputPreferred,
         });
   const formattedOutput =
     annotatedOutput === null
       ? null
       : extractQueryFocusedSnippet(annotatedOutput, snippetQuery, {
-          maxChars: Math.max(32, outBudget),
+          maxChars: Math.max(FIELD_BUDGET_MIN_CHARS, outBudget),
           preferredSpan: outputPreferred,
         });
 
@@ -637,8 +793,6 @@ function parseTimestampMs(raw: unknown): number | null {
   return null;
 }
 
-const MAX_FTS_QUERY_CHARS = 4_000;
-const MAX_FTS_TOKENS = 48;
 const FTS_TOKEN_RE = /[\p{L}\p{N}_]+/gu;
 const FTS_HAS_ALNUM_RE = /[\p{L}\p{N}]/u;
 const FTS_DIGIT_OR_UNDERSCORE_RE = /[0-9_]/;
@@ -789,17 +943,17 @@ function quoteFtsToken(tok: string): string {
 
 function scoreFtsTokenSpecificity(info: ScannedFtsToken): number {
   let score = 0;
-  if (info.hasDigitOrUnderscore) score += 5.0;
-  if (info.hasInternalUpper) score += 4.0;
-  else if (info.isMidSentenceCap) score += 3.5;
-  else if (info.isInitialCap) score += 1.5;
+  if (info.hasDigitOrUnderscore) score += FTS_SPEC_DIGIT_OR_UNDERSCORE;
+  if (info.hasInternalUpper) score += FTS_SPEC_INTERNAL_UPPER;
+  else if (info.isMidSentenceCap) score += FTS_SPEC_MID_SENTENCE_CAP;
+  else if (info.isInitialCap) score += FTS_SPEC_INITIAL_CAP;
 
   if (info.tok.length >= 4) {
-    score += Math.min(info.tok.length, 16) * 0.35;
+    score += Math.min(info.tok.length, FTS_SPEC_LEN_CAP) * FTS_SPEC_LEN_PER_CHAR;
   } else if (info.tok.length === 3) {
-    score += 0.3;
+    score += FTS_SPEC_SHORT_3_BONUS;
   } else {
-    score -= 1.0;
+    score -= FTS_SPEC_TINY_PENALTY;
   }
   return score;
 }
@@ -1583,22 +1737,22 @@ function getBm25Expr(recordType: MemoryRecordType, queryIntent: QueryKindIntent)
   switch (recordType) {
     case 'observation':
       if (queryIntent === 'assistant') {
-        return '-bm25(fts_observations, 0.0, 1.2, 1.2, 1.0, 1.4, 1.6)';
+        return `-bm25(fts_observations, ${FTS_BM25_WEIGHTS.observationAssistant})`;
       }
       if (queryIntent === 'tool') {
-        return '-bm25(fts_observations, 0.0, 2.0, 2.2, 1.4, 1.0, 1.5)';
+        return `-bm25(fts_observations, ${FTS_BM25_WEIGHTS.observationTool})`;
       }
-      return '-bm25(fts_observations, 0.0, 1.5, 1.6, 1.6, 0.75, 1.8)';
+      return `-bm25(fts_observations, ${FTS_BM25_WEIGHTS.observationGeneral})`;
     case 'note':
-      return '-bm25(fts_notes, 0.0, 2.2, 1.0, 1.6)';
+      return `-bm25(fts_notes, ${FTS_BM25_WEIGHTS.note})`;
     case 'trajectory':
-      return '-bm25(fts_trajectories, 0.0, 1.6, 1.0, 1.4)';
+      return `-bm25(fts_trajectories, ${FTS_BM25_WEIGHTS.trajectory})`;
     case 'summary':
-      return '-bm25(fts_summaries, 0.0, 1.0)';
+      return `-bm25(fts_summaries, ${FTS_BM25_WEIGHTS.summary})`;
     case 'entity':
-      return '-bm25(fts_entities, 0.0, 2.5, 1.4, 1.0, 1.8)';
+      return `-bm25(fts_entities, ${FTS_BM25_WEIGHTS.entity})`;
     case 'action':
-      return '-bm25(fts_actions, 0.0, 2.0, 1.0, 1.2)';
+      return `-bm25(fts_actions, ${FTS_BM25_WEIGHTS.action})`;
   }
 }
 
@@ -1631,7 +1785,7 @@ function queryTypeFts(
     return spec.hydrate(db, relaxedRows);
   }
 
-  const strictLimit = Math.min(ftsLimit, 100);
+  const strictLimit = Math.min(ftsLimit, FTS_STRICT_QUERY_LIMIT);
   const strictRows = stmt.all(strictFtsQuery, ...built.queryParams, strictLimit) as any[];
   if (strictRows.length === 0) {
     return spec.hydrate(db, relaxedRows);
@@ -1647,11 +1801,14 @@ function queryTypeFts(
     const existing = mergedById.get(sRow.id);
     if (existing) {
       const relaxedBm25 = Math.max(Number(existing.fts_bm25) || 0, 1e-6);
-      existing.fts_bm25 = Math.max(strictBm25 * 1.6, relaxedBm25 * 1.35);
+      existing.fts_bm25 = Math.max(
+        strictBm25 * FTS_STRICT_BM25_MULT,
+        relaxedBm25 * FTS_RELAXED_BM25_OVERLAP_MULT
+      );
     } else {
       mergedById.set(sRow.id, {
         ...sRow,
-        fts_bm25: strictBm25 * 1.6,
+        fts_bm25: strictBm25 * FTS_STRICT_BM25_MULT,
       });
     }
   }
@@ -1667,7 +1824,7 @@ function queryTypeEmbeddedScan(
   db: ReturnType<typeof getDb>,
   recordType: MemoryRecordType,
   ctx: FilterContext,
-  scanLimit = 500
+  scanLimit = EMBEDDED_SCAN_LIMIT
 ): CandidateDoc[] {
   const spec = RECORD_SPECS[recordType];
   if (!spec || !spec.hasEmbedding) return [];
@@ -1763,12 +1920,12 @@ function findEntitySeeds(
   if (safeFtsQuery) {
     const entFtsStmt = db.prepare(
       `
-      SELECT e.id, e.name, -bm25(fts_entities, 0.0, 2.5, 1.4, 1.0, 1.8) AS fts_bm25
+      SELECT e.id, e.name, -bm25(fts_entities, ${FTS_BM25_WEIGHTS.entity}) AS fts_bm25
       FROM fts_entities
       JOIN entities e ON e.id = fts_entities.record_id
       WHERE fts_entities MATCH ? AND ${conditions.join(' AND ')}
       ORDER BY fts_bm25 DESC
-      LIMIT 30
+      LIMIT ${ENTITY_SEED_FTS_LIMIT}
       `
     );
     const ftsRows = entFtsStmt.all(safeFtsQuery, ...queryParams) as Array<{
@@ -1792,7 +1949,13 @@ function findEntitySeeds(
         nameById.set(r.id, r.name);
         const strictBm25 = Math.max(Number(r.fts_bm25) || 0, 1e-6);
         const relaxedBm25 = ftsScoreById.get(r.id) ?? 0;
-        ftsScoreById.set(r.id, Math.max(strictBm25 * 1.6, relaxedBm25 * 1.35));
+        ftsScoreById.set(
+          r.id,
+          Math.max(
+            strictBm25 * FTS_STRICT_BM25_MULT,
+            relaxedBm25 * FTS_RELAXED_BM25_OVERLAP_MULT
+          )
+        );
       }
     }
   }
@@ -1809,7 +1972,7 @@ function findEntitySeeds(
         FROM entities e
         WHERE e.embedding IS NOT NULL AND ${conditions.join(' AND ')}
         ORDER BY e.updated_at DESC
-        LIMIT 500
+        LIMIT ${EMBEDDED_SCAN_LIMIT}
         `
       )
       .all(...queryParams) as Array<{ id: string; name: string; embedding: Buffer }>;
@@ -1945,13 +2108,13 @@ function computeTierMultiplier(
   if (!hasQueryProject) return 1.0;
   switch (matchTier) {
     case 'exact':
-      return 1.15;
+      return TIER_MULT_EXACT;
     case 'ancestor':
-      return 1.0 + 0.1 / Math.max(1, ancestorDistance ?? 1);
+      return 1.0 + TIER_MULT_ANCESTOR_DECAY / Math.max(1, ancestorDistance ?? 1);
     case 'global':
-      return 1.02;
+      return TIER_MULT_GLOBAL;
     case 'child':
-      return 0.98;
+      return TIER_MULT_CHILD;
     default:
       return 1.0;
   }
@@ -2026,7 +2189,10 @@ function getBestTemporalWindowDistanceMs(
         const eMs = parseYmdUtcMs(ann.window_end, 23, 59, 59, 999);
         if (sMs !== null && eMs !== null) {
           if (parsedWindow.centerMs >= sMs && parsedWindow.centerMs <= eMs) {
-            dist = Math.min(parsedWindow.halfWidthMs * 0.25, (eMs - sMs) * 0.1);
+            dist = Math.min(
+              parsedWindow.halfWidthMs * TEMPORAL_SPAN_HALF_WIDTH_FRAC,
+              (eMs - sMs) * TEMPORAL_SPAN_WIDTH_FRAC
+            );
           } else {
             dist =
               parsedWindow.centerMs < sMs
@@ -2076,7 +2242,7 @@ function queryTemporalWindowCandidates(
         AND ${tExpr} >= ?
         AND ${tExpr} <= ?
       ORDER BY ABS(julianday(${tExpr}) - julianday(?)) ASC, ${spec.scanOrderCol} DESC
-      LIMIT 150
+      LIMIT ${TEMPORAL_WINDOW_ROW_LIMIT}
     `;
     const windowRows = db
       .prepare(windowSql)
@@ -2116,7 +2282,7 @@ function queryTemporalWindowCandidates(
                   ) >= ?
           )
         ORDER BY o.created_at DESC
-        LIMIT 100
+        LIMIT ${TEMPORAL_RESOLVED_OVERLAP_LIMIT}
       `;
       const resolvedRows = db
         .prepare(resolvedOverlapSql)
@@ -2167,7 +2333,7 @@ function computeTemporalMultiplier(
   if (!params.as_of && !params.include_history && c.record_type === 'note' && c.record.valid_until) {
     const validUntilMs = parseTimestampMs(c.record.valid_until);
     if (validUntilMs !== null && validUntilMs < nowMs) {
-      mult *= 0.75;
+      mult *= TEMPORAL_EXPIRED_NOTE_MULT;
     }
   }
 
@@ -2177,11 +2343,13 @@ function computeTemporalMultiplier(
       const hw = Math.max(parsedWindow.halfWidthMs, 1);
       if (distMs <= hw) {
         // Inside [windowStart, windowEnd]: 1.40x at window center down to 1.22x at window edge
-        mult *= 1.22 + 0.18 * Math.cos((Math.PI / 2) * (distMs / hw));
+        mult *=
+          TEMPORAL_WINDOW_EDGE_MULT +
+          TEMPORAL_WINDOW_CENTER_BONUS * Math.cos((Math.PI / 2) * (distMs / hw));
       } else if (distMs <= 2 * hw) {
         // 1x halfWidthMs grace zone: smooth cosine taper from 1.22x down to 1.0x
         const t = (distMs - hw) / hw;
-        mult *= 1.0 + 0.22 * Math.cos((Math.PI / 2) * t);
+        mult *= 1.0 + TEMPORAL_WINDOW_GRACE_BONUS * Math.cos((Math.PI / 2) * t);
       }
     }
   }
@@ -2190,18 +2358,19 @@ function computeTemporalMultiplier(
     const createdMs = getCandidateCreatedMs(c);
     if (createdMs !== null) {
       const ageDays = Math.max(0, (nowMs - createdMs) / 86_400_000);
-      mult *= 1.0 + 0.08 / (1 + ageDays / 30);
+      mult *=
+        1.0 + TEMPORAL_BIAS_RECENT_BONUS / (1 + ageDays / TEMPORAL_BIAS_RECENT_HALF_LIFE_DAYS);
     }
   } else if (params.temporal_bias === 'upcoming') {
     if (c.record_type === 'action' && c.record.due_at) {
       const dueMs = parseTimestampMs(c.record.due_at);
       if (dueMs !== null && dueMs >= nowMs) {
-        mult *= 1.12;
+        mult *= TEMPORAL_BIAS_UPCOMING_ACTION_MULT;
       }
     } else if ((c.record_type === 'note' || c.record_type === 'observation') && c.record.event_at) {
       const eventMs = parseTimestampMs(c.record.event_at);
       if (eventMs !== null && eventMs >= nowMs) {
-        mult *= 1.08;
+        mult *= TEMPORAL_BIAS_UPCOMING_EVENT_MULT;
       }
     }
   }
@@ -2209,7 +2378,54 @@ function computeTemporalMultiplier(
   return mult;
 }
 
-export async function hybridSearch(params: SearchRequest): Promise<SearchResponse> {
+interface ParsedSearchQuery {
+  params: SearchRequest;
+  q: string;
+  recordTypes: MemoryRecordType[];
+  limit: number;
+  minScore: number | undefined;
+  cliffRatio: number | undefined;
+  minResults: number;
+  maxTokens: number | undefined;
+  includeGlobal: boolean;
+  includeAncestors: boolean;
+  includeChildren: boolean;
+  userId: string | null;
+  nowMs: number;
+  parsedWindow: ParsedTemporalWindow | null;
+  temporalWindowMeta: { start: string; end: string; expressions: string[] } | undefined;
+  intent: QueryKindIntent;
+  ctx: FilterContext;
+  safeFtsQuery: string | null;
+  strictFtsQuery: string | null;
+  queryProjectNorm: string | null;
+  kindWeights: Record<ObservationSearchKind, number>;
+  querySignals: ParsedQuerySignals;
+  signalIntent: ReturnType<typeof detectQuerySignalIntent>;
+  snippetMode: SnippetMode;
+  explicitMaxChars: number | undefined;
+  includeFullRecord: boolean;
+}
+
+interface GatheredCandidates {
+  candidates: CandidateDoc[];
+  mode: 'hybrid' | 'bm25';
+  degradedMessage: string | undefined;
+  queryVec: number[];
+  denseScoresMap: Map<string, number>;
+  winningChunks: Map<string, WinningChunkMeta>;
+}
+
+interface PostProcessedSearchResults {
+  results: SearchResultItem[];
+  tokensUsed: number | undefined;
+  truncatedByBudget: boolean | undefined;
+}
+
+/**
+ * Stage 1: Parse request parameters, scope/temporal filters, query intent, and FTS expressions.
+ */
+function parseSearchQuery(params: SearchRequest): ParsedSearchQuery {
   const q = typeof params.q === 'string' ? params.q.trim() : '';
   const requestedTypesRaw =
     Array.isArray(params.record_types) && params.record_types.length > 0
@@ -2231,8 +2447,8 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
         ? Number(params.limit)
         : Number.NaN;
   const limit = Number.isFinite(parsedLimit)
-    ? Math.min(Math.max(Math.trunc(parsedLimit), 1), 100)
-    : 10;
+    ? Math.min(Math.max(Math.trunc(parsedLimit), 1), MAX_SEARCH_LIMIT)
+    : DEFAULT_SEARCH_LIMIT;
   const minScore = parseMinScore(params.min_score);
   const cliffRatio = parseScoreCliffRatio(params.score_cliff_ratio);
   const minResults = parseMinResults(params.min_results, limit);
@@ -2256,17 +2472,6 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
       }
     : undefined;
 
-  const db = getDb();
-
-  if (recordTypes.length === 0) {
-    return {
-      results: [],
-      mode: 'bm25',
-      ...(temporalWindowMeta ? { temporal_window: temporalWindowMeta } : {}),
-      ...(maxTokens !== undefined ? { tokens_used: 0, truncated_by_budget: false } : {}),
-    };
-  }
-
   const hasFileFilter = cleanOptionalString(params.filters?.file_path) !== null;
   const intent = detectQueryKindIntent(q, hasFileFilter);
 
@@ -2282,45 +2487,127 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
     asOfIso,
   };
 
-  const candidateMap = new Map<string, CandidateDoc>();
-  const addCandidate = (doc: CandidateDoc) => {
-    const key = docKey(doc.record_type, doc.id);
-    const existing = candidateMap.get(key);
-    if (!existing) {
-      candidateMap.set(key, doc);
-    } else {
-      if (doc.bm25Score !== undefined && (existing.bm25Score ?? 0) < doc.bm25Score) {
-        existing.bm25Score = doc.bm25Score;
-      }
-      if (
-        doc.temporalRecallScore !== undefined &&
-        (existing.temporalRecallScore ?? 0) < doc.temporalRecallScore
-      ) {
-        existing.temporalRecallScore = doc.temporalRecallScore;
-      }
-    }
-  };
+  const queryProjectRaw = cleanOptionalString(params.project_id);
+  let queryProjectNorm: string | null = null;
+  if (queryProjectRaw && params.scope !== 'global' && params.scope !== 'unknown') {
+    const res = normalizeProjectId(queryProjectRaw);
+    queryProjectNorm = res.ok ? res.projectId : queryProjectRaw;
+  }
 
-  // 1. Signal 1: Two-tier SQLite FTS5 BM25 retrieval across all requested record types
+  const kindWeights = resolveKindWeights(intent, params.kind_weights);
+  const querySignals = parseQuerySignals(q);
+  const signalIntent = detectQuerySignalIntent(q);
+  const snippetMode: SnippetMode =
+    params.snippet_mode === 'condensed' || params.snippet_mode === 'raw'
+      ? params.snippet_mode
+      : 'query_focused';
+  const explicitMaxChars =
+    typeof params.max_record_chars === 'number' &&
+    Number.isFinite(params.max_record_chars) &&
+    params.max_record_chars > 0
+      ? Math.max(FIELD_BUDGET_MIN_CHARS, Math.trunc(params.max_record_chars))
+      : undefined;
+  const includeFullRecord = params.include_full_record === true;
+
   const safeFtsQuery = buildSafeFtsQuery(q);
   const strictFtsQuery = buildStrictFtsQuery(q);
-  const ftsLimit = Math.max(limit * 10, 200);
-  if (safeFtsQuery) {
-    for (const recordType of recordTypes) {
-      for (const doc of queryTypeFts(db, recordType, ctx, safeFtsQuery, strictFtsQuery, ftsLimit)) {
-        addCandidate(doc);
-      }
+
+  return {
+    params,
+    q,
+    recordTypes,
+    limit,
+    minScore,
+    cliffRatio,
+    minResults,
+    maxTokens,
+    includeGlobal,
+    includeAncestors,
+    includeChildren,
+    userId,
+    nowMs,
+    parsedWindow,
+    temporalWindowMeta,
+    intent,
+    ctx,
+    safeFtsQuery,
+    strictFtsQuery,
+    queryProjectNorm,
+    kindWeights,
+    querySignals,
+    signalIntent,
+    snippetMode,
+    explicitMaxChars,
+    includeFullRecord,
+  };
+}
+
+function addCandidateDoc(candidateMap: Map<string, CandidateDoc>, doc: CandidateDoc): void {
+  const key = docKey(doc.record_type, doc.id);
+  const existing = candidateMap.get(key);
+  if (!existing) {
+    candidateMap.set(key, doc);
+  } else {
+    if (doc.bm25Score !== undefined && (existing.bm25Score ?? 0) < doc.bm25Score) {
+      existing.bm25Score = doc.bm25Score;
+    }
+    if (
+      doc.temporalRecallScore !== undefined &&
+      (existing.temporalRecallScore ?? 0) < doc.temporalRecallScore
+    ) {
+      existing.temporalRecallScore = doc.temporalRecallScore;
     }
   }
+}
 
-  // 1b. Auxiliary Temporal Window Recall (when query expresses a temporal window)
-  if (parsedWindow) {
-    for (const doc of queryTemporalWindowCandidates(db, recordTypes, ctx, parsedWindow)) {
-      addCandidate(doc);
+function gatherFtsCandidates(
+  db: ReturnType<typeof getDb>,
+  parsed: ParsedSearchQuery,
+  candidateMap: Map<string, CandidateDoc>
+): void {
+  if (!parsed.safeFtsQuery) return;
+  const ftsLimit = Math.max(parsed.limit * FTS_CANDIDATE_LIMIT_MULT, FTS_MIN_CANDIDATE_LIMIT);
+  for (const recordType of parsed.recordTypes) {
+    for (const doc of queryTypeFts(
+      db,
+      recordType,
+      parsed.ctx,
+      parsed.safeFtsQuery,
+      parsed.strictFtsQuery,
+      ftsLimit
+    )) {
+      addCandidateDoc(candidateMap, doc);
     }
   }
+}
 
-  // 2. Signal 2: Dense vector retrieval (Qdrant + bounded SQLite scan fallback)
+function gatherTemporalCandidates(
+  db: ReturnType<typeof getDb>,
+  parsed: ParsedSearchQuery,
+  candidateMap: Map<string, CandidateDoc>
+): void {
+  if (!parsed.parsedWindow) return;
+  for (const doc of queryTemporalWindowCandidates(
+    db,
+    parsed.recordTypes,
+    parsed.ctx,
+    parsed.parsedWindow
+  )) {
+    addCandidateDoc(candidateMap, doc);
+  }
+}
+
+async function gatherDenseCandidates(
+  db: ReturnType<typeof getDb>,
+  parsed: ParsedSearchQuery,
+  candidateMap: Map<string, CandidateDoc>
+): Promise<{
+  mode: 'hybrid' | 'bm25';
+  degradedMessage: string | undefined;
+  queryVec: number[];
+  denseScoresMap: Map<string, number>;
+  winningChunks: Map<string, WinningChunkMeta>;
+}> {
   const recipe = resolveEmbedderRecipe();
   const verification = verifyOrCreateStoreMeta();
   const isMismatch = !verification.match && recipe.embed_tier !== 'none';
@@ -2341,7 +2628,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
 
   if (mode === 'hybrid') {
     try {
-      queryVec = await embedQuery(q);
+      queryVec = await embedQuery(parsed.q);
       let qdrantReturnedHits = false;
 
       if (queryVec && queryVec.length > 0) {
@@ -2350,13 +2637,18 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
           const alias = verification.meta?.qdrant_alias || 'brain';
           try {
             let childProjectIds: string[] | undefined;
-            const rawChildProject = cleanOptionalString(params.project_id);
-            if (includeChildren && rawChildProject) {
+            const rawChildProject = cleanOptionalString(parsed.params.project_id);
+            if (parsed.includeChildren && rawChildProject) {
               const normRes = normalizeProjectId(rawChildProject);
               const norm = normRes.ok ? normRes.projectId : rawChildProject;
               childProjectIds = collectChildProjectIds(db, norm);
             }
-            const filter = buildQdrantFilter(params, recordTypes, includeGlobal, childProjectIds);
+            const filter = buildQdrantFilter(
+              parsed.params,
+              parsed.recordTypes,
+              parsed.includeGlobal,
+              childProjectIds
+            );
             let searchRes: Array<{
               id: string | number;
               score?: number;
@@ -2364,7 +2656,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
             }> = [];
 
             if (
-              recordTypes.includes('observation') &&
+              parsed.recordTypes.includes('observation') &&
               typeof (qdrant as any).searchGroups === 'function'
             ) {
               try {
@@ -2372,7 +2664,10 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
                   vector: queryVec,
                   group_by: 'record_id',
                   group_size: 1,
-                  limit: Math.max(limit * 4, 150),
+                  limit: Math.max(
+                    parsed.limit * QDRANT_DEFAULT_LIMIT_MULT,
+                    QDRANT_DEFAULT_MIN_LIMIT
+                  ),
                   with_payload: true,
                   ...(filter ? { filter } : {}),
                 });
@@ -2393,9 +2688,15 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
             if (searchRes.length === 0) {
               searchRes = await qdrant.search(alias, {
                 vector: queryVec,
-                limit: recordTypes.includes('observation')
-                  ? Math.max(limit * 8, 300)
-                  : Math.max(limit * 4, 150),
+                limit: parsed.recordTypes.includes('observation')
+                  ? Math.max(
+                      parsed.limit * QDRANT_OBS_FLAT_LIMIT_MULT,
+                      QDRANT_OBS_FLAT_MIN_LIMIT
+                    )
+                  : Math.max(
+                      parsed.limit * QDRANT_DEFAULT_LIMIT_MULT,
+                      QDRANT_DEFAULT_MIN_LIMIT
+                    ),
                 with_payload: true,
                 ...(filter ? { filter } : {}),
               });
@@ -2418,7 +2719,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
                 const typesForPt: MemoryRecordType[] =
                   ptType && VALID_RECORD_TYPES.has(ptType as MemoryRecordType)
                     ? [ptType as MemoryRecordType]
-                    : recordTypes;
+                    : parsed.recordTypes;
 
                 const ptScore =
                   typeof pt.score === 'number' && Number.isFinite(pt.score)
@@ -2451,7 +2752,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
                       });
                     }
                   }
-                  if (recordTypes.includes(rType) && !candidateMap.has(key)) {
+                  if (parsed.recordTypes.includes(rType) && !candidateMap.has(key)) {
                     let idSet = missingByType.get(rType);
                     if (!idSet) {
                       idSet = new Set<string>();
@@ -2463,8 +2764,8 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
               }
 
               for (const [rType, idSet] of missingByType.entries()) {
-                for (const doc of queryTypeByIds(db, rType, ctx, Array.from(idSet))) {
-                  addCandidate(doc);
+                for (const doc of queryTypeByIds(db, rType, parsed.ctx, Array.from(idSet))) {
+                  addCandidateDoc(candidateMap, doc);
                 }
               }
             }
@@ -2474,9 +2775,14 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
         }
 
         if (!qdrantReturnedHits) {
-          for (const recordType of recordTypes) {
-            for (const doc of queryTypeEmbeddedScan(db, recordType, ctx, 500)) {
-              addCandidate(doc);
+          for (const recordType of parsed.recordTypes) {
+            for (const doc of queryTypeEmbeddedScan(
+              db,
+              recordType,
+              parsed.ctx,
+              EMBEDDED_SCAN_LIMIT
+            )) {
+              addCandidateDoc(candidateMap, doc);
             }
           }
         }
@@ -2490,103 +2796,154 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
     }
   }
 
-  // 3. Signal 3: Entity-Graph 1-hop discovery & boosting
+  return { mode, degradedMessage, queryVec, denseScoresMap, winningChunks };
+}
+
+function gatherEntityGraphCandidates(
+  db: ReturnType<typeof getDb>,
+  parsed: ParsedSearchQuery,
+  mode: 'hybrid' | 'bm25',
+  queryVec: number[],
+  denseScoresMap: Map<string, number>,
+  candidateMap: Map<string, CandidateDoc>
+): void {
   const entitySeeds = findEntitySeeds(
     db,
-    ctx,
-    safeFtsQuery,
-    strictFtsQuery,
+    parsed.ctx,
+    parsed.safeFtsQuery,
+    parsed.strictFtsQuery,
     mode,
     queryVec,
     denseScoresMap
   );
-  pruneStopEntitySeeds(db, ctx, entitySeeds);
-  if (entitySeeds.size > 0) {
-    const seedIds = Array.from(entitySeeds.keys());
-    const seedPlaceholders = seedIds.map(() => '?').join(',');
-    const edges = db
-      .prepare(
-        `
-        SELECT source_type, source_id, target_type, target_id
-        FROM entity_edges
-        WHERE source_id IN (${seedPlaceholders}) OR target_id IN (${seedPlaceholders})
-        `
-      )
-      .all(...seedIds, ...seedIds) as Array<{
-      source_type: string;
-      source_id: string;
-      target_type: string;
-      target_id: string;
-    }>;
+  pruneStopEntitySeeds(db, parsed.ctx, entitySeeds);
+  if (entitySeeds.size === 0) return;
 
-    const recordTypeSet = new Set<MemoryRecordType>(recordTypes);
-    const linksByDocKey = new Map<string, Map<string, EntitySeed>>();
-    const missingByType = new Map<MemoryRecordType, Set<string>>();
+  const seedIds = Array.from(entitySeeds.keys());
+  const seedPlaceholders = seedIds.map(() => '?').join(',');
+  const edges = db
+    .prepare(
+      `
+      SELECT source_type, source_id, target_type, target_id
+      FROM entity_edges
+      WHERE source_id IN (${seedPlaceholders}) OR target_id IN (${seedPlaceholders})
+      `
+    )
+    .all(...seedIds, ...seedIds) as Array<{
+    source_type: string;
+    source_id: string;
+    target_type: string;
+    target_id: string;
+  }>;
 
-    const recordLink = (targetTypeRaw: string, targetId: string, seedId: string, seed: EntitySeed) => {
-      if (targetId === seedId) return;
-      const targetType = normalizeEdgeRecordType(targetTypeRaw);
-      if (!targetType || !recordTypeSet.has(targetType)) return;
-      const key = docKey(targetType, targetId);
-      let linkedSeeds = linksByDocKey.get(key);
-      if (!linkedSeeds) {
-        linkedSeeds = new Map();
-        linksByDocKey.set(key, linkedSeeds);
-      }
-      linkedSeeds.set(seedId, seed);
+  const recordTypeSet = new Set<MemoryRecordType>(parsed.recordTypes);
+  const linksByDocKey = new Map<string, Map<string, EntitySeed>>();
+  const missingByType = new Map<MemoryRecordType, Set<string>>();
 
-      if (!candidateMap.has(key)) {
-        let missing = missingByType.get(targetType);
-        if (!missing) {
-          missing = new Set();
-          missingByType.set(targetType, missing);
-        }
-        missing.add(targetId);
-      }
-    };
-
-    for (const edge of edges) {
-      const srcSeed = entitySeeds.get(edge.source_id);
-      if (srcSeed) {
-        recordLink(edge.target_type, edge.target_id, edge.source_id, srcSeed);
-      }
-      const tgtSeed = entitySeeds.get(edge.target_id);
-      if (tgtSeed) {
-        recordLink(edge.source_type, edge.source_id, edge.target_id, tgtSeed);
-      }
+  const recordLink = (targetTypeRaw: string, targetId: string, seedId: string, seed: EntitySeed) => {
+    if (targetId === seedId) return;
+    const targetType = normalizeEdgeRecordType(targetTypeRaw);
+    if (!targetType || !recordTypeSet.has(targetType)) return;
+    const key = docKey(targetType, targetId);
+    let linkedSeeds = linksByDocKey.get(key);
+    if (!linkedSeeds) {
+      linkedSeeds = new Map();
+      linksByDocKey.set(key, linkedSeeds);
     }
+    linkedSeeds.set(seedId, seed);
 
-    for (const [rType, idSet] of missingByType.entries()) {
-      for (const doc of queryTypeByIds(db, rType, ctx, Array.from(idSet))) {
-        addCandidate(doc);
+    if (!candidateMap.has(key)) {
+      let missing = missingByType.get(targetType);
+      if (!missing) {
+        missing = new Set();
+        missingByType.set(targetType, missing);
       }
+      missing.add(targetId);
     }
+  };
 
-    for (const [key, linkedSeeds] of linksByDocKey.entries()) {
-      const cand = candidateMap.get(key);
-      if (!cand) continue;
-      const ordered = Array.from(linkedSeeds.values()).sort(
-        (a, b) => b.entityScore - a.entityScore
-      );
-      cand.entityLinkScore =
-        ordered.length > 0
-          ? ordered[0].entityScore +
-            0.65 * ordered.slice(1).reduce((s, x) => s + x.entityScore, 0)
-          : undefined;
-      cand.matchedEntities = Array.from(new Set(ordered.map((s) => s.entityName)));
+  for (const edge of edges) {
+    const srcSeed = entitySeeds.get(edge.source_id);
+    if (srcSeed) {
+      recordLink(edge.target_type, edge.target_id, edge.source_id, srcSeed);
+    }
+    const tgtSeed = entitySeeds.get(edge.target_id);
+    if (tgtSeed) {
+      recordLink(edge.source_type, edge.source_id, edge.target_id, tgtSeed);
     }
   }
 
-  const candidates = Array.from(candidateMap.values());
-  if (candidates.length === 0) {
-    return {
-      results: [],
-      mode,
-      degraded: degradedMessage,
-      ...(temporalWindowMeta ? { temporal_window: temporalWindowMeta } : {}),
-      ...(maxTokens !== undefined ? { tokens_used: 0, truncated_by_budget: false } : {}),
-    };
+  for (const [rType, idSet] of missingByType.entries()) {
+    for (const doc of queryTypeByIds(db, rType, parsed.ctx, Array.from(idSet))) {
+      addCandidateDoc(candidateMap, doc);
+    }
   }
+
+  for (const [key, linkedSeeds] of linksByDocKey.entries()) {
+    const cand = candidateMap.get(key);
+    if (!cand) continue;
+    const ordered = Array.from(linkedSeeds.values()).sort(
+      (a, b) => b.entityScore - a.entityScore
+    );
+    cand.entityLinkScore =
+      ordered.length > 0
+        ? ordered[0].entityScore +
+          ENTITY_EXTRA_MATCH_WEIGHT * ordered.slice(1).reduce((s, x) => s + x.entityScore, 0)
+        : undefined;
+    cand.matchedEntities = Array.from(new Set(ordered.map((s) => s.entityName)));
+  }
+}
+
+/**
+ * Stage 2: Gather candidates from FTS5 BM25, temporal window, dense vector (Qdrant/SQLite), and entity graph.
+ */
+async function gatherSearchCandidates(
+  db: ReturnType<typeof getDb>,
+  parsed: ParsedSearchQuery
+): Promise<GatheredCandidates> {
+  const candidateMap = new Map<string, CandidateDoc>();
+
+  // Signal 1: Two-tier SQLite FTS5 BM25 retrieval across all requested record types
+  gatherFtsCandidates(db, parsed, candidateMap);
+
+  // Signal 1b: Auxiliary Temporal Window Recall (when query expresses a temporal window)
+  gatherTemporalCandidates(db, parsed, candidateMap);
+
+  // Signal 2: Dense vector retrieval (Qdrant + bounded SQLite scan fallback)
+  const { mode, degradedMessage, queryVec, denseScoresMap, winningChunks } =
+    await gatherDenseCandidates(db, parsed, candidateMap);
+
+  // Signal 3: Entity-Graph 1-hop discovery & boosting
+  gatherEntityGraphCandidates(db, parsed, mode, queryVec, denseScoresMap, candidateMap);
+
+  return {
+    candidates: Array.from(candidateMap.values()),
+    mode,
+    degradedMessage,
+    queryVec,
+    denseScoresMap,
+    winningChunks,
+  };
+}
+
+/**
+ * Stage 3: Backfill local cosine scores, rank signals independently, and fuse via RRF + multipliers.
+ */
+function fuseAndScoreCandidates(
+  parsed: ParsedSearchQuery,
+  gathered: GatheredCandidates
+): CandidateDoc[] {
+  const { candidates, mode, queryVec, denseScoresMap } = gathered;
+  const {
+    params,
+    parsedWindow,
+    nowMs,
+    intent,
+    queryProjectNorm,
+    kindWeights,
+    querySignals,
+    signalIntent,
+  } = parsed;
 
   // Compute SQLite cosine similarity for any candidate not scored by Qdrant
   if (mode === 'hybrid' && queryVec.length > 0) {
@@ -2620,7 +2977,9 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
     for (const c of candidates) {
       const distMs = getBestTemporalWindowDistanceMs(c, parsedWindow);
       if (distMs !== null && distMs <= hw) {
-        const proximity = 0.35 + 0.65 * Math.cos((Math.PI / 2) * (distMs / hw));
+        const proximity =
+          TEMPORAL_RECALL_PROXIMITY_BASE +
+          TEMPORAL_RECALL_PROXIMITY_COS * Math.cos((Math.PI / 2) * (distMs / hw));
         let residualOverlap = 0;
         if (residualTopicalTokens.length > 0) {
           const lower = c.text.toLowerCase();
@@ -2630,7 +2989,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
           }
           residualOverlap = matched / residualTopicalTokens.length;
         }
-        c.temporalRecallScore = proximity + 1.5 * residualOverlap;
+        c.temporalRecallScore = proximity + TEMPORAL_RECALL_RESIDUAL_WEIGHT * residualOverlap;
       }
     }
   }
@@ -2654,7 +3013,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
     return false;
   };
 
-  // 4. Rank each signal independently (competition ranking prevents arbitrary tie skew)
+  // Rank each signal independently (competition ranking prevents arbitrary tie skew)
   const bm25Matched = candidates.filter((c) => (c.bm25Score ?? 0) > 0);
   const bm25RankMap = assignCompetitionRanks(
     bm25Matched,
@@ -2687,28 +3046,6 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
 
   const maxBm25 = bm25Matched.reduce((m, c) => Math.max(m, c.bm25Score ?? 0), 0);
 
-  const queryProjectRaw = cleanOptionalString(params.project_id);
-  let queryProjectNorm: string | null = null;
-  if (queryProjectRaw && params.scope !== 'global' && params.scope !== 'unknown') {
-    const res = normalizeProjectId(queryProjectRaw);
-    queryProjectNorm = res.ok ? res.projectId : queryProjectRaw;
-  }
-
-  const kindWeights = resolveKindWeights(intent, params.kind_weights);
-  const querySignals = parseQuerySignals(q);
-  const signalIntent = detectQuerySignalIntent(q);
-  const snippetMode: SnippetMode =
-    params.snippet_mode === 'condensed' || params.snippet_mode === 'raw'
-      ? params.snippet_mode
-      : 'query_focused';
-  const explicitMaxChars =
-    typeof params.max_record_chars === 'number' &&
-    Number.isFinite(params.max_record_chars) &&
-    params.max_record_chars > 0
-      ? Math.max(32, Math.trunc(params.max_record_chars))
-      : undefined;
-  const includeFullRecord = params.include_full_record === true;
-
   for (const c of candidates) {
     const key = docKey(c.record_type, c.id);
     const rankDense = denseRankMap.get(key);
@@ -2717,7 +3054,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
     const rankTemporal = temporalRankMap.get(key);
     const bm25LexicalScale =
       rankBm25 !== undefined && parsedWindow && !hasSubstantiveTemporalQueryLexicalMatch(c)
-        ? 0.2
+        ? TEMPORAL_WEAK_LEXICAL_BM25_SCALE
         : 1.0;
 
     let baseScore = 0;
@@ -2725,14 +3062,18 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
       if (rankDense !== undefined) baseScore += 1 / (RRF_K + rankDense);
       if (rankBm25 !== undefined) baseScore += bm25LexicalScale / (RRF_K + rankBm25);
       if (rankEntity !== undefined) baseScore += 1 / (RRF_K + rankEntity);
-      if (rankTemporal !== undefined) baseScore += 0.75 / (RRF_K + rankTemporal);
+      if (rankTemporal !== undefined) baseScore += RRF_TEMPORAL_WEIGHT / (RRF_K + rankTemporal);
     } else {
       const bm25Norm =
         maxBm25 > 0 && (c.bm25Score ?? 0) > 0 ? (c.bm25Score! / maxBm25) * bm25LexicalScale : 0;
       const entityBoost =
-        rankEntity !== undefined ? 0.25 * ((RRF_K + 1) / (RRF_K + rankEntity)) : 0;
+        rankEntity !== undefined
+          ? BM25_ONLY_ENTITY_WEIGHT * ((RRF_K + 1) / (RRF_K + rankEntity))
+          : 0;
       const temporalBoost =
-        rankTemporal !== undefined ? 0.35 * ((RRF_K + 1) / (RRF_K + rankTemporal)) : 0;
+        rankTemporal !== undefined
+          ? BM25_ONLY_TEMPORAL_WEIGHT * ((RRF_K + 1) / (RRF_K + rankTemporal))
+          : 0;
       baseScore = bm25Norm + entityBoost + temporalBoost;
     }
 
@@ -2763,14 +3104,17 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
               signalIntent.wantsPreference &&
               tags.includes('preference')
             ) {
-              signalMult *= 1.22;
+              signalMult *= SIGNAL_PREFERENCE_MULT;
             }
             if (signalIntent.wantsStateUpdate && tags.includes('state_update')) {
-              signalMult *= 1.18;
+              signalMult *= SIGNAL_STATE_UPDATE_MULT;
               const createdMs = getCandidateCreatedMs(c);
               if (createdMs !== null) {
                 const ageDays = Math.max(0, (nowMs - createdMs) / 86_400_000);
-                signalMult *= 1.0 + 0.06 / (1 + ageDays / 60);
+                signalMult *=
+                  1.0 +
+                  SIGNAL_STATE_UPDATE_RECENCY_BONUS /
+                    (1 + ageDays / SIGNAL_STATE_UPDATE_RECENCY_HALF_LIFE_DAYS);
               }
             }
           }
@@ -2785,6 +3129,35 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
 
   const matchedAll = candidates.filter((c) => (c.rrfScore ?? 0) > 0);
   matchedAll.sort((a, b) => (b.rrfScore ?? 0) - (a.rrfScore ?? 0));
+  return matchedAll;
+}
+
+/**
+ * Stage 4: Apply score floor/cliff, max_kind_share diversity cap, observation snippets, summary sources, and max_tokens budget.
+ */
+function postProcessSearchResults(
+  db: ReturnType<typeof getDb>,
+  parsed: ParsedSearchQuery,
+  gathered: GatheredCandidates,
+  matchedAll: CandidateDoc[]
+): PostProcessedSearchResults {
+  const {
+    params,
+    q,
+    recordTypes,
+    limit,
+    minScore,
+    cliffRatio,
+    minResults,
+    maxTokens,
+    intent,
+    parsedWindow,
+    querySignals,
+    snippetMode,
+    explicitMaxChars,
+    includeFullRecord,
+  } = parsed;
+  const { winningChunks } = gathered;
 
   let matched = matchedAll;
   if ((minScore !== undefined || cliffRatio !== undefined) && matchedAll.length > 0) {
@@ -2879,8 +3252,8 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
     const rawLimit = params.sources_limit;
     const sourcesLimit =
       typeof rawLimit === 'number' && Number.isFinite(rawLimit)
-        ? Math.max(1, Math.min(Math.trunc(rawLimit), 100))
-        : 20;
+        ? Math.max(1, Math.min(Math.trunc(rawLimit), MAX_SOURCES_LIMIT))
+        : DEFAULT_SOURCES_LIMIT;
     const rawOffset = params.sources_offset;
     const sourcesOffset =
       typeof rawOffset === 'number' && Number.isFinite(rawOffset)
@@ -2911,13 +3284,46 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
     truncatedByBudget = truncated;
   }
 
+  return { results: finalResults, tokensUsed, truncatedByBudget };
+}
+
+export async function hybridSearch(params: SearchRequest): Promise<SearchResponse> {
+  const parsed = parseSearchQuery(params);
+  const db = getDb();
+
+  if (parsed.recordTypes.length === 0) {
+    return {
+      results: [],
+      mode: 'bm25',
+      ...(parsed.temporalWindowMeta ? { temporal_window: parsed.temporalWindowMeta } : {}),
+      ...(parsed.maxTokens !== undefined ? { tokens_used: 0, truncated_by_budget: false } : {}),
+    };
+  }
+
+  const gathered = await gatherSearchCandidates(db, parsed);
+  if (gathered.candidates.length === 0) {
+    return {
+      results: [],
+      mode: gathered.mode,
+      degraded: gathered.degradedMessage,
+      ...(parsed.temporalWindowMeta ? { temporal_window: parsed.temporalWindowMeta } : {}),
+      ...(parsed.maxTokens !== undefined ? { tokens_used: 0, truncated_by_budget: false } : {}),
+    };
+  }
+
+  const ranked = fuseAndScoreCandidates(parsed, gathered);
+  const postProcessed = postProcessSearchResults(db, parsed, gathered, ranked);
+
   return {
-    results: finalResults,
-    mode,
-    degraded: degradedMessage,
-    ...(temporalWindowMeta ? { temporal_window: temporalWindowMeta } : {}),
-    ...(tokensUsed !== undefined
-      ? { tokens_used: tokensUsed, truncated_by_budget: truncatedByBudget }
+    results: postProcessed.results,
+    mode: gathered.mode,
+    degraded: gathered.degradedMessage,
+    ...(parsed.temporalWindowMeta ? { temporal_window: parsed.temporalWindowMeta } : {}),
+    ...(postProcessed.tokensUsed !== undefined
+      ? {
+          tokens_used: postProcessed.tokensUsed,
+          truncated_by_budget: postProcessed.truncatedByBudget,
+        }
       : {}),
   };
 }
