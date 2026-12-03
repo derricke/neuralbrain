@@ -9,7 +9,7 @@ import {
   type ParsedQuerySignals,
 } from '../lib/condenser';
 import { logger } from '../lib/logger';
-import { normalizeUtcIso } from '../lib/recurrence';
+import { normalizeUtcIso, parseTimestampMs } from '../lib/recurrence';
 import { detectQuerySignalIntent } from '../lib/signalTags';
 import {
   FTS_STOPWORDS,
@@ -19,6 +19,7 @@ import {
   type ScannedFtsToken,
 } from '../lib/textTokens';
 import {
+  MONTH_NAME_PATTERN,
   parseTemporalQueryWindow,
   resolveRelativeDates,
   type ParsedTemporalWindow,
@@ -782,22 +783,6 @@ function cosineSimilarity(a: number[], b: number[]): number {
   }
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
   return denom === 0 ? 0 : dot / denom;
-}
-
-function parseTimestampMs(raw: unknown): number | null {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return raw * 1000;
-  }
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
-      ? `${trimmed.replace(' ', 'T')}Z`
-      : trimmed;
-    const ms = Date.parse(iso);
-    return Number.isFinite(ms) ? ms : null;
-  }
-  return null;
 }
 
 const FTS_DOUBLE_QUOTED_RE = /"([^"\r\n]*)"/g;
@@ -2155,8 +2140,10 @@ const TEMPORAL_RECALL_META_VERBS = new Set([
   'occurred',
 ]);
 
-const EXPLICIT_CALENDAR_TOKEN_RE =
-  /^(?:\d{4}|\d{1,2}|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|q[1-4])$/i;
+const EXPLICIT_CALENDAR_TOKEN_RE = new RegExp(
+  `^(?:\\d{4}|\\d{1,2}|${MONTH_NAME_PATTERN}|q[1-4])$`,
+  'i'
+);
 
 function computeTemporalMultiplier(
   c: CandidateDoc,

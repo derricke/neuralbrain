@@ -1,5 +1,8 @@
 import {
   normalizeUtcIso,
+  parseTimestampMs,
+  parseTimestampUtc,
+  formatUtcDatePrefix,
   validateRecurrence,
   computeNextOccurrence,
   parseDurationMs,
@@ -196,6 +199,81 @@ describe('recurrence utilities', () => {
       expect(parseDurationMs('0s')).toBeNull();
       expect(parseDurationMs('PT0S')).toBeNull();
       expect(parseDurationMs('invalid')).toBeNull();
+    });
+  });
+
+  describe('parseTimestampMs / parseTimestampUtc / formatUtcDatePrefix', () => {
+    it('parses ISO-8601 strings, timezone offsets, SQLite UTC strings, and Date instances', () => {
+      const expectedMs = Date.UTC(2026, 10, 22, 8, 30, 0);
+      expect(parseTimestampMs('2026-11-22T08:30:00Z')).toBe(expectedMs);
+      expect(parseTimestampMs('2026-11-22T06:30:00-02:00')).toBe(expectedMs);
+      expect(parseTimestampMs('2026-11-22 08:30:00')).toBe(expectedMs);
+      expect(parseTimestampMs('  2026-11-22 08:30:00  ')).toBe(expectedMs);
+      expect(parseTimestampMs(new Date(expectedMs))).toBe(expectedMs);
+
+      const d = parseTimestampUtc('2026-11-22 08:30:00');
+      expect(d).toBeInstanceOf(Date);
+      expect(d?.toISOString()).toBe('2026-11-22T08:30:00.000Z');
+      // Always returns a fresh Date copy when given a Date
+      const inputDate = new Date(expectedMs);
+      const copy = parseTimestampUtc(inputDate);
+      expect(copy).not.toBe(inputDate);
+      expect(copy?.getTime()).toBe(expectedMs);
+    });
+
+    it('supports numericUnit "seconds" (default) and "auto" epoch thresholds', () => {
+      const sec = 1_700_000_000;
+      const ms = sec * 1000;
+      // Default: finite numbers are Unix epoch seconds (SQLite convention)
+      expect(parseTimestampMs(sec)).toBe(ms);
+      expect(parseTimestampMs(0)).toBe(0);
+      expect(parseTimestampMs(1_000)).toBe(1_000_000);
+
+      // Auto: [1e8, 1e11) are seconds, >= 1e11 and < 1e8 are milliseconds
+      expect(parseTimestampMs(sec, { numericUnit: 'auto' })).toBe(ms);
+      expect(parseTimestampMs(ms, { numericUnit: 'auto' })).toBe(ms);
+      expect(parseTimestampMs(1_000, { numericUnit: 'auto' })).toBe(1_000);
+      expect(parseTimestampMs(1e8, { numericUnit: 'auto' })).toBe(1e11);
+      expect(parseTimestampMs(1e11, { numericUnit: 'auto' })).toBe(1e11);
+      expect(parseTimestampMs(1e20, { numericUnit: 'auto' })).toBeNull();
+    });
+
+    it('supports dateOnlyNoonUtc option for date-only YYYY-MM-DD strings', () => {
+      expect(parseTimestampMs('2023-05-24')).toBe(Date.UTC(2023, 4, 24, 0, 0, 0));
+      expect(parseTimestampMs('2023-05-24', { dateOnlyNoonUtc: true })).toBe(
+        Date.UTC(2023, 4, 24, 12, 0, 0)
+      );
+      // Full timestamps ignore dateOnlyNoonUtc
+      expect(parseTimestampMs('2023-05-24T08:15:00Z', { dateOnlyNoonUtc: true })).toBe(
+        Date.UTC(2023, 4, 24, 8, 15, 0)
+      );
+    });
+
+    it('returns null for empty, invalid, or non-finite values', () => {
+      for (const bad of [
+        null,
+        undefined,
+        '',
+        '   ',
+        'not-a-date',
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        new Date('invalid'),
+        {},
+        true,
+      ]) {
+        expect(parseTimestampMs(bad)).toBeNull();
+        expect(parseTimestampUtc(bad)).toBeNull();
+        expect(formatUtcDatePrefix(bad)).toBeNull();
+      }
+    });
+
+    it('formats UTC YYYY-MM-DD date prefixes including timezone rollover', () => {
+      expect(formatUtcDatePrefix('2026-11-22T08:30:00Z')).toBe('2026-11-22');
+      expect(formatUtcDatePrefix('2026-11-22 08:30:00')).toBe('2026-11-22');
+      expect(formatUtcDatePrefix('2026-11-22T23:30:00-02:00')).toBe('2026-11-23');
+      expect(formatUtcDatePrefix('2026-11-22')).toBe('2026-11-22');
     });
   });
 });

@@ -8,6 +8,7 @@ import {
 } from '../lib/condenser';
 import { getDb } from '../lib/db';
 import { logger } from '../lib/logger';
+import { formatUtcDatePrefix, parseTimestampMs } from '../lib/recurrence';
 import { getProjectAncestors } from '../lib/scope';
 import {
   claimEmbedQueue,
@@ -168,18 +169,6 @@ export interface ObservationChunk {
 
 const LEADING_DATE_PREFIX_RE = /^\[\d{4}-\d{2}-\d{2}\]/;
 
-function formatEventDatePrefix(eventAt: unknown): string | null {
-  if (typeof eventAt !== 'string') return null;
-  const trimmed = eventAt.trim();
-  if (!trimmed) return null;
-  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
-    ? `${trimmed.replace(' ', 'T')}Z`
-    : trimmed;
-  const ms = Date.parse(normalized);
-  if (!Number.isFinite(ms)) return null;
-  return new Date(ms).toISOString().slice(0, 10);
-}
-
 /**
  * Builds clean observation text for dense embedding without synthetic kind/field wrappers.
  */
@@ -201,7 +190,7 @@ export function buildObservationEmbedText(obs: {
   const header = headerParts.length > 0 ? `[${headerParts.join(' ')}]` : '';
   const core = [header, body].filter(Boolean).join('\n');
 
-  const datePrefix = formatEventDatePrefix(obs.event_at);
+  const datePrefix = typeof obs.event_at === 'string' ? formatUtcDatePrefix(obs.event_at) : null;
   if (datePrefix && !LEADING_DATE_PREFIX_RE.test(core)) {
     return core ? `[${datePrefix}] ${core}` : `[${datePrefix}]`;
   }
@@ -370,22 +359,8 @@ const EMBEDDING_TABLE_BY_TYPE: Partial<Record<EmbedRecordType, string>> = {
 };
 
 function toUnixSeconds(raw: unknown): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return Math.floor(raw);
-  }
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    if (trimmed) {
-      const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
-        ? `${trimmed.replace(' ', 'T')}Z`
-        : trimmed;
-      const ms = Date.parse(iso);
-      if (Number.isFinite(ms)) {
-        return Math.floor(ms / 1000);
-      }
-    }
-  }
-  return Math.floor(Date.now() / 1000);
+  const ms = parseTimestampMs(raw);
+  return ms !== null ? Math.floor(ms / 1000) : Math.floor(Date.now() / 1000);
 }
 
 let isDrainRunning = false;

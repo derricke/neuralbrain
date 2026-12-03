@@ -3,6 +3,7 @@ import { safeUtf16Slice } from '../lib/condenser';
 import { redactSecrets } from '../lib/redactSecrets';
 import { resolveScope } from '../lib/scope';
 import { Database, transaction } from '../lib/sqlite';
+import { MONTH_NAMES } from '../lib/temporal';
 
 export const MAX_EXTRACT_INPUT_CHARS = 8_000;
 export const MAX_ENTITIES_PER_OBS = 12;
@@ -190,18 +191,7 @@ const DAY_MONTH_WORDS = new Set([
   'friday',
   'saturday',
   'sunday',
-  'january',
-  'february',
-  'march',
-  'april',
-  'may',
-  'june',
-  'july',
-  'august',
-  'september',
-  'october',
-  'november',
-  'december',
+  ...MONTH_NAMES,
 ]);
 const RELATIVE_TIME_MODIFIERS = new Set([
   'last',

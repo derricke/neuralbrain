@@ -7,6 +7,7 @@
  * passage extraction across arbitrarily long observations.
  */
 
+import { MONTH_ABBREVS, MONTH_NAME_PATTERN } from './temporal';
 import {
   STOPWORDS,
   alignUtf16End,
@@ -100,18 +101,7 @@ const NON_BREAKING_ABBREVIATIONS = new Set([
   'col',
   'capt',
   'sgt',
-  'jan',
-  'feb',
-  'mar',
-  'apr',
-  'jun',
-  'jul',
-  'aug',
-  'sep',
-  'sept',
-  'oct',
-  'nov',
-  'dec',
+  ...MONTH_ABBREVS,
   'u.s',
   'u.k',
   'e.u',
@@ -900,14 +890,12 @@ export function parseQuerySignals(query: string): ParsedQuerySignals {
   };
 }
 
-const MONTH_NAME_SRC =
-  '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
 const LIST_NOUN_SRC =
   '(?:items?|steps?|options?|points?|parameters?|entry|entries|rules?|tips?|ideas?|suggestions?|recommendations?|reasons?|questions?|examples?|bullets?)';
 const NUMERIC_ORDINAL_RE = /\b(\d{1,3})(?:st|nd|rd|th)\b/g;
-const DATE_BEFORE_ORDINAL_RE = new RegExp(`\\b${MONTH_NAME_SRC}\\.?\\s{1,3}(?:the\\s{1,3})?$`);
+const DATE_BEFORE_ORDINAL_RE = new RegExp(`\\b(?:${MONTH_NAME_PATTERN})\\.?\\s{1,3}(?:the\\s{1,3})?$`);
 const NON_LIST_AFTER_ORDINAL_RE = new RegExp(
-  `^\\s{1,3}(?:(?:of\\s{1,3})?${MONTH_NAME_SRC}\\b|century|birthday|anniversary|street|avenue|floor|grade)`
+  `^\\s{1,3}(?:(?:of\\s{1,3})?(?:${MONTH_NAME_PATTERN})\\b|century|birthday|anniversary|street|avenue|floor|grade)`
 );
 const WORD_ORDINALS: Record<string, number> = {
   first: 1, second: 2, third: 3, fourth: 4, fifth: 5,

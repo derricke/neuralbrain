@@ -21,6 +21,23 @@ const FIXED_ISO_DURATION_RE =
 
 const SHORT_DURATION_RE = /^(\d+)([smhdw])$/i;
 
+const SQLITE_UTC_DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+const ISO_DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export interface ParseTimestampOptions {
+  /**
+   * How to interpret finite numeric inputs:
+   * - `'seconds'` (default): Unix epoch seconds (multiplied by 1000), matching SQLite integer timestamps.
+   * - `'auto'`: values with `1e8 <= |n| < 1e11` are Unix epoch seconds (1973..5138); other finite values are milliseconds.
+   */
+  numericUnit?: 'seconds' | 'auto';
+  /**
+   * When true, date-only `YYYY-MM-DD` strings parse as `YYYY-MM-DDT12:00:00.000Z` (noon UTC)
+   * instead of midnight UTC.
+   */
+  dateOnlyNoonUtc?: boolean;
+}
+
 function makeSchemaError(message: string): Error {
   const err = new Error(message);
   (err as any).code = 'SCHEMA_INVALID';
@@ -54,6 +71,73 @@ export function normalizeUtcIso(raw: unknown, field: string): string | null {
   }
 
   return parsed.toISOString();
+}
+
+/**
+ * Canonical non-throwing UTC timestamp parser returning Unix epoch milliseconds (or `null`).
+ * Handles ISO-8601 strings, SQLite `YYYY-MM-DD HH:MM:SS` UTC strings, `Date` instances,
+ * and finite numeric timestamps.
+ */
+export function parseTimestampMs(raw: unknown, options?: ParseTimestampOptions): number | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+
+  if (raw instanceof Date) {
+    const ms = raw.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) {
+      return null;
+    }
+    const ms =
+      options?.numericUnit === 'auto'
+        ? Math.abs(raw) >= 1e8 && Math.abs(raw) < 1e11
+          ? raw * 1000
+          : raw
+        : raw * 1000;
+    return Number.isFinite(ms) && !Number.isNaN(new Date(ms).getTime()) ? ms : null;
+  }
+
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return null;
+    }
+    if (options?.dateOnlyNoonUtc && ISO_DATE_ONLY_RE.test(trimmed)) {
+      const ms = Date.parse(`${trimmed}T12:00:00.000Z`);
+      return Number.isFinite(ms) ? ms : null;
+    }
+    const normalized = SQLITE_UTC_DATETIME_RE.test(trimmed)
+      ? `${trimmed.replace(' ', 'T')}Z`
+      : trimmed;
+    const ms = Date.parse(normalized);
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  return null;
+}
+
+/**
+ * Canonical non-throwing UTC timestamp parser returning a fresh `Date` instance (or `null`).
+ */
+export function parseTimestampUtc(raw: unknown, options?: ParseTimestampOptions): Date | null {
+  const ms = parseTimestampMs(raw, options);
+  if (ms === null) {
+    return null;
+  }
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/**
+ * Formats a timestamp string/Date/number as a UTC `YYYY-MM-DD` date prefix (or `null` if invalid).
+ */
+export function formatUtcDatePrefix(raw: unknown, options?: ParseTimestampOptions): string | null {
+  const d = parseTimestampUtc(raw, options);
+  return d ? d.toISOString().slice(0, 10) : null;
 }
 
 interface ParsedCron {

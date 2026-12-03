@@ -1,6 +1,10 @@
 import { performance } from 'perf_hooks';
 import {
   MAX_TEMPORAL_SCAN_CHARS,
+  MONTH_ABBREVS,
+  MONTH_INDEX,
+  MONTH_NAMES,
+  MONTH_NAME_PATTERN,
   parseTemporalQueryWindow,
   resolveRelativeDates,
 } from '../../lib/temporal';
@@ -421,6 +425,29 @@ describe('src/lib/temporal — deterministic relative-date resolver and temporal
       const boundaryRes = resolveRelativeDates(boundaryEmojiText, '2023-05-24T12:00:00Z');
       expect(boundaryRes.annotatedText).toBe(boundaryEmojiText);
       expect(LONE_SURROGATE_RE.test(boundaryRes.annotatedText)).toBe(false);
+    });
+  });
+
+  describe('canonical month-name constants', () => {
+    it('exports consistent MONTH_NAMES, MONTH_ABBREVS, MONTH_INDEX, and longest-first MONTH_NAME_PATTERN', () => {
+      expect(MONTH_NAMES).toHaveLength(12);
+      expect(MONTH_ABBREVS).toHaveLength(12);
+      expect(MONTH_ABBREVS).toContain('sept');
+      expect(MONTH_ABBREVS).not.toContain('may');
+
+      for (let i = 0; i < MONTH_NAMES.length; i++) {
+        expect(MONTH_INDEX[MONTH_NAMES[i]]).toBe(i);
+      }
+      for (const abbr of MONTH_ABBREVS) {
+        expect(typeof MONTH_INDEX[abbr]).toBe('number');
+      }
+
+      const re = new RegExp(`\\b(${MONTH_NAME_PATTERN})\\b`, 'i');
+      // Longest-first ordering ensures "September" and "Sept" match fully rather than truncating to "Sep"
+      expect(re.exec('in September 2026')?.[1]).toBe('September');
+      expect(re.exec('in Sept 2026')?.[1]).toBe('Sept');
+      expect(re.exec('in Sep 2026')?.[1]).toBe('Sep');
+      expect(re.exec('in Jan 2026')?.[1]).toBe('Jan');
     });
   });
 });
