@@ -206,6 +206,10 @@ export function setCustomEmbedder(fn: CustomEmbedderFn | null): void {
   customEmbedderFn = fn;
 }
 
+export function hasCustomEmbedder(): boolean {
+  return customEmbedderFn !== null;
+}
+
 /**
  * @huggingface/transformers (with onnxruntime-node) is an OPTIONAL dependency,
  * loaded only when the in-process `local` embedder is actually used. Docker
@@ -224,7 +228,7 @@ export const LOCAL_EMBEDDER_MISSING_MESSAGE =
 type TransformersModule = typeof import('@huggingface/transformers');
 let transformersPromise: Promise<TransformersModule> | null = null;
 
-async function loadTransformers(): Promise<TransformersModule> {
+export async function loadTransformers(): Promise<TransformersModule> {
   if (!transformersPromise) {
     transformersPromise = import('@huggingface/transformers').catch((err) => {
       transformersPromise = null;
@@ -235,17 +239,22 @@ async function loadTransformers(): Promise<TransformersModule> {
   return transformersPromise;
 }
 
+export function resolveModelCacheDir(): string {
+  return (
+    process.env.BRAIN_MODEL_CACHE_DIR ||
+    (fs.existsSync(path.join(process.cwd(), 'data', 'models'))
+      ? path.join(process.cwd(), 'data', 'models')
+      : getDefaultModelCacheDir())
+  );
+}
+
 // In-process pipeline singleton
 let localPipelinePromise: Promise<any> | null = null;
 
 async function getLocalPipeline(modelId: string) {
   if (!localPipelinePromise) {
     const { pipeline, env: hfEnv } = await loadTransformers();
-    const cacheDir =
-      process.env.BRAIN_MODEL_CACHE_DIR ||
-      (fs.existsSync(path.join(process.cwd(), 'data', 'models'))
-        ? path.join(process.cwd(), 'data', 'models')
-        : getDefaultModelCacheDir());
+    const cacheDir = resolveModelCacheDir();
 
     if (cacheDir) {
       hfEnv.cacheDir = cacheDir;
@@ -383,8 +392,12 @@ async function runRemoteEmbedding(text: string, recipe: ResolvedEmbedderRecipe):
   return vec ?? [];
 }
 
-async function runRemoteBatch(texts: string[], recipe: ResolvedEmbedderRecipe): Promise<number[][]> {
+export function resolveRemoteEndpointAndKey(endpointUrl?: string): {
+  endpoint: string;
+  apiKey: string;
+} {
   const endpoint = (
+    endpointUrl ||
     process.env.BRAIN_EMBED_ENDPOINT?.trim() ||
     process.env.BRAIN_ENDPOINT?.trim() ||
     'http://localhost:11434/v1'
@@ -393,6 +406,11 @@ async function runRemoteBatch(texts: string[], recipe: ResolvedEmbedderRecipe): 
     process.env.BRAIN_EMBED_API_KEY?.trim() ||
     process.env.BRAIN_ENDPOINT_API_KEY?.trim() ||
     'no-key';
+  return { endpoint, apiKey };
+}
+
+async function runRemoteBatch(texts: string[], recipe: ResolvedEmbedderRecipe): Promise<number[][]> {
+  const { endpoint, apiKey } = resolveRemoteEndpointAndKey();
 
   const client = getOpenAIClient(apiKey, endpoint);
   const bounded = texts.map(boundLocalEmbedText);
@@ -460,16 +478,7 @@ async function runVendorEmbedding(text: string, recipe: ResolvedEmbedderRecipe):
 }
 
 export async function queryRemoteModelId(endpointUrl?: string): Promise<string | null> {
-  const endpoint = (
-    endpointUrl ||
-    process.env.BRAIN_EMBED_ENDPOINT?.trim() ||
-    process.env.BRAIN_ENDPOINT?.trim() ||
-    'http://localhost:11434/v1'
-  ).replace(/\/$/, '');
-  const apiKey =
-    process.env.BRAIN_EMBED_API_KEY?.trim() ||
-    process.env.BRAIN_ENDPOINT_API_KEY?.trim() ||
-    'no-key';
+  const { endpoint, apiKey } = resolveRemoteEndpointAndKey(endpointUrl);
 
   try {
     const client = getOpenAIClient(apiKey, endpoint);

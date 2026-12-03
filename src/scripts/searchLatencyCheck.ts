@@ -35,6 +35,7 @@ const TIMING_STAGES: ReadonlyArray<keyof SearchStageTimingsMs> = [
   'entity_graph',
   'cosine_backfill',
   'fusion',
+  'rerank',
   'post_process',
 ];
 

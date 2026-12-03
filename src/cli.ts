@@ -22,6 +22,12 @@ import { parseDurationMs } from './lib/recurrence';
 import { normalizeProjectId } from './lib/scope';
 import { formatVersionSummary, getInstallInfo, readPackageVersion } from './lib/version';
 import {
+  LOCAL_RERANK_MODEL_ID,
+  REMOTE_RERANK_MODEL_ID,
+  VENDOR_RERANK_MODELS,
+  type RerankVendor,
+} from './learning/rerank';
+import {
   installAgentIntegration,
   parseCliArgs as parseInstallAgentArgs,
   printInstallAgentReport,
@@ -32,12 +38,18 @@ import {
 export type RuntimeMode = 'docker' | 'qdrant-docker' | 'local-only';
 export type ConfiguredMode = RuntimeMode | 'agents-only';
 
+export type InteractiveEmbedTier = 'local' | 'local-gpu' | 'remote' | 'vendor';
+
 export interface InitializeBrainHomeOptions {
   homeDir?: string;
   mode: RuntimeMode;
   port?: number;
   https?: boolean;
   gpu?: boolean;
+  embedTier?: InteractiveEmbedTier;
+  endpoint?: string;
+  vendor?: RerankVendor;
+  vendorApiKey?: string;
 }
 
 export interface InitializeBrainHomeResult {
@@ -193,9 +205,25 @@ export function initializeBrainHome(options: InitializeBrainHomeOptions): Initia
   if (options.mode === 'local-only') {
     updates.BRAIN_EMBED = 'none';
   } else {
-    updates.BRAIN_EMBED = options.gpu ? 'local-gpu' : 'local';
-    updates.BRAIN_EMBED_MODEL = parsed.BRAIN_EMBED_MODEL?.trim() || 'nomic';
-    updates.BRAIN_EMBED_DIM = parsed.BRAIN_EMBED_DIM?.trim() || '512';
+    const embedTier: InteractiveEmbedTier = options.embedTier ?? (options.gpu ? 'local-gpu' : 'local');
+    updates.BRAIN_EMBED = embedTier;
+    if (embedTier === 'local' || embedTier === 'local-gpu') {
+      updates.BRAIN_EMBED_MODEL = parsed.BRAIN_EMBED_MODEL?.trim() || 'nomic';
+      updates.BRAIN_EMBED_DIM = parsed.BRAIN_EMBED_DIM?.trim() || '512';
+    } else if (embedTier === 'remote') {
+      const ep = options.endpoint?.trim() || parsed.BRAIN_ENDPOINT?.trim();
+      if (ep) {
+        updates.BRAIN_ENDPOINT = ep.replace(/\/+$/, '');
+      }
+    } else if (embedTier === 'vendor') {
+      const vendor = options.vendor || (parsed.BRAIN_VENDOR?.trim().toLowerCase() === 'openai' ? 'openai' : 'google');
+      updates.BRAIN_VENDOR = vendor;
+      const keyVal = options.vendorApiKey?.trim();
+      if (keyVal) {
+        const keyEnv = vendor === 'openai' ? 'OPENAI_API_KEY' : 'GOOGLE_API_KEY';
+        updates[keyEnv] = keyVal;
+      }
+    }
     if (options.mode === 'qdrant-docker') {
       updates.QDRANT_URL = parsed.QDRANT_URL?.trim() || 'http://127.0.0.1:6333';
     }
@@ -538,6 +566,36 @@ async function promptYesNo(rl: readline.Interface, question: string, defaultYes 
   return answer === 'y' || answer === 'yes';
 }
 
+async function promptEmbedTier(rl: readline.Interface): Promise<InteractiveEmbedTier> {
+  console.log('\nChoose embedding & search reranker tier (BRAIN_EMBED):');
+  console.log(`  1) local      — In-process CPU ONNX (nomic + ${LOCAL_RERANK_MODEL_ID} reranker)`);
+  console.log(`  2) local-gpu  — Local NVIDIA GPU container (nomic + ${REMOTE_RERANK_MODEL_ID} reranker)`);
+  console.log(`  3) remote     — Remote/LAN OpenAI-compatible + /rerank endpoint`);
+  console.log('  4) vendor     — Cloud API (OpenAI or Google, 0 MB local model RAM)');
+
+  while (true) {
+    const answer = (await rl.question('\nSelect embedder tier [1/2/3/4] (default: 1): ')).trim().toLowerCase();
+    if (!answer || answer === '1' || answer === 'local') return 'local';
+    if (answer === '2' || answer === 'local-gpu') return 'local-gpu';
+    if (answer === '3' || answer === 'remote') return 'remote';
+    if (answer === '4' || answer === 'vendor') return 'vendor';
+    console.log('Please enter 1, 2, 3, or 4.');
+  }
+}
+
+async function promptEmbedVendor(rl: readline.Interface): Promise<RerankVendor> {
+  console.log('\nChoose cloud vendor for embeddings & reranking (BRAIN_VENDOR):');
+  console.log(`  1) openai — text-embedding-3-small + ${VENDOR_RERANK_MODELS.openai} reranker`);
+  console.log(`  2) google — gemini-embedding-001 + ${VENDOR_RERANK_MODELS.google} reranker`);
+
+  while (true) {
+    const answer = (await rl.question('\nSelect vendor [1/2] (default: 1): ')).trim().toLowerCase();
+    if (!answer || answer === '1' || answer === 'openai') return 'openai';
+    if (answer === '2' || answer === 'google') return 'google';
+    console.log('Please enter 1 (openai) or 2 (google).');
+  }
+}
+
 function isLocalGpuEmbed(parsedEnv: Record<string, string>): boolean {
   return (parsedEnv.BRAIN_EMBED || '').toLowerCase().trim() === 'local-gpu';
 }
@@ -856,6 +914,10 @@ async function cmdInstall(argv: string[]): Promise<void> {
   let installAgents = opts.agents ?? true;
   let clientApiUrl = opts.apiUrl;
   let clientApiKey = opts.apiKey;
+  let embedTier: InteractiveEmbedTier | undefined = opts.gpu ? 'local-gpu' : undefined;
+  let embedEndpoint: string | undefined;
+  let embedVendor: RerankVendor | undefined;
+  let embedVendorApiKey: string | undefined;
 
   if (isInteractive) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -884,6 +946,33 @@ async function cmdInstall(argv: string[]): Promise<void> {
           if (keyAnswer) clientApiKey = keyAnswer;
         }
       } else {
+        if ((mode === 'docker' || mode === 'qdrant-docker') && !opts.gpu) {
+          embedTier = await promptEmbedTier(rl);
+          if (embedTier === 'remote') {
+            const defaultEndpoint = process.env.BRAIN_ENDPOINT?.trim() || 'http://localhost:7997';
+            const epAnswer = (await rl.question(`\nRemote endpoint URL (BRAIN_ENDPOINT) [${defaultEndpoint}]: `)).trim();
+            embedEndpoint = (epAnswer || defaultEndpoint).replace(/\/+$/, '');
+            console.log(
+              `\n  Note: For cross-encoder search reranking on your remote endpoint, load this secondary model:\n` +
+                `    ${REMOTE_RERANK_MODEL_ID}\n` +
+                `  alongside your embedding model so ${embedEndpoint}/rerank is served (e.g. Infinity: --model-id ${REMOTE_RERANK_MODEL_ID}).`
+            );
+          } else if (embedTier === 'vendor') {
+            embedVendor = await promptEmbedVendor(rl);
+            const keyEnv = embedVendor === 'openai' ? 'OPENAI_API_KEY' : 'GOOGLE_API_KEY';
+            const existingKey = process.env[keyEnv]?.trim();
+            const keyPrompt = existingKey
+              ? `${keyEnv} [keep existing from environment]: `
+              : `${keyEnv} (press Enter to configure later in .env): `;
+            const keyAnswer = (await rl.question(keyPrompt)).trim();
+            if (keyAnswer) {
+              embedVendorApiKey = keyAnswer;
+            }
+            console.log(
+              `\n  Note: Search reranking will use the pinned fast ${embedVendor} model (${VENDOR_RERANK_MODELS[embedVendor]}) with structured JSON scoring.`
+            );
+          }
+        }
         if (opts.global === undefined) {
           installGlobal = await promptYesNo(
             rl,
@@ -961,7 +1050,16 @@ async function cmdInstall(argv: string[]): Promise<void> {
   }
 
   console.log(`\nInitializing ${getBrainHomeDir()} (mode: ${mode})...`);
-  const init = initializeBrainHome({ mode, port: opts.port, https: opts.https, gpu: opts.gpu });
+  const init = initializeBrainHome({
+    mode,
+    port: opts.port,
+    https: opts.https,
+    gpu: opts.gpu,
+    embedTier,
+    endpoint: embedEndpoint,
+    vendor: embedVendor,
+    vendorApiKey: embedVendorApiKey,
+  });
   const protocol = init.https ? 'https' : 'http';
   console.log(`  Config: ${init.envPath}${init.createdEnv ? ' (created)' : ' (updated)'}`);
 

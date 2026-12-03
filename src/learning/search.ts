@@ -37,6 +37,7 @@ import {
   type MatchTier,
 } from '../lib/scope';
 import { deserializeEmbeddingFloat32, embedQuery, resolveEmbedderRecipe } from './embedding';
+import { rerankPassages } from './rerank';
 import { verifyOrCreateStoreMeta } from './storeMeta';
 import { buildObservationEmbedText, getQdrantClient } from './embedWorker';
 import type {
@@ -146,8 +147,17 @@ const INTENT_DEFAULT_KIND_WEIGHTS: Record<
 };
 const KIND_WEIGHT_MIN = 0.1;
 const KIND_WEIGHT_MAX = 5.0;
+// A3 LoCoMo finding: { response: 0.6 } accounts for ~1.0 pt LoCoMo R@50 gap where Speaker B is mapped to `response`; kept for assistant-verbosity protection.
 const DEFAULT_RESPONSE_MAX_KIND_SHARE = 0.6; // Cap response share to 60% when limit >= 5 and intent != assistant
 const DEFAULT_KIND_SHARE_MIN_LIMIT = 5;
+
+// -- Cross-encoder reranker stage (A4, coupled to BRAIN_EMBED) ----------------
+const RERANK_MIN_CANDIDATES = 50; // Minimum top-N RRF pool sent to cross-encoder
+const RERANK_MAX_CANDIDATES = 100; // Hard cap on candidates scored by cross-encoder
+const RERANK_LIMIT_MULT = 2; // Score max(limit * 2, 50) capped at 100
+const RERANK_PASSAGE_MAX_CHARS = 380; // Crisp 150-400 char passage budget per candidate
+const RERANK_SCORE_WEIGHT = 0.72; // Calibrated cross-encoder score weight in blended score
+const RERANK_RRF_WEIGHT = 0.28; // Normalized RRF weight (preserves lexical/entity tie-breaks)
 
 // -- Observation information-density damping (penalizes verbose boilerplate) --
 const DENSITY_MIN_BODY_CHARS = 800; // Short observations are never damped
@@ -1191,6 +1201,7 @@ interface CandidateDoc {
   temporalRecallScore?: number;
   matchedEntities?: string[];
   matchTier?: MatchTier;
+  combinedMultiplier?: number;
   rrfScore?: number;
 }
 
@@ -2329,6 +2340,7 @@ function createEmptyTimings(): SearchStageTimingsMs {
     entity_graph: 0,
     cosine_backfill: 0,
     fusion: 0,
+    rerank: 0,
     post_process: 0,
   };
 }
@@ -3121,8 +3133,11 @@ function fuseAndScoreCandidates(
         }
         obsMult = kindMult * densityMult * signalMult;
       }
-      c.rrfScore = baseScore * tierMult * temporalMult * obsMult;
+      const combinedMult = tierMult * temporalMult * obsMult;
+      c.combinedMultiplier = combinedMult;
+      c.rrfScore = baseScore * combinedMult;
     } else {
+      c.combinedMultiplier = 1.0;
       c.rrfScore = 0;
     }
   }
@@ -3130,6 +3145,186 @@ function fuseAndScoreCandidates(
   const matchedAll = candidates.filter((c) => (c.rrfScore ?? 0) > 0);
   matchedAll.sort((a, b) => (b.rrfScore ?? 0) - (a.rrfScore ?? 0));
   return matchedAll;
+}
+
+/**
+ * Builds a crisp 150-400 char passage for cross-encoder reranking across every record type,
+ * reusing `condenser.ts` and winning dense chunks rather than truncating raw essays.
+ */
+function buildRerankPassage(
+  c: CandidateDoc,
+  parsed: ParsedSearchQuery,
+  winningChunks: Map<string, WinningChunkMeta>
+): string {
+  const maxChars = RERANK_PASSAGE_MAX_CHARS;
+
+  switch (c.record_type) {
+    case 'observation': {
+      const rec = c.record;
+      const toolPrefix = [rec.tool_name, rec.file_path].filter(Boolean).join(' ');
+      const rawBody = [
+        toolPrefix ? `[${toolPrefix}]` : '',
+        typeof rec.input === 'string' ? rec.input.trim() : '',
+        typeof rec.output === 'string' ? rec.output.trim() : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const sourceText =
+        rawBody ||
+        (typeof rec.condensed_text === 'string' ? rec.condensed_text.trim() : '') ||
+        c.text.trim();
+
+      if (!sourceText) return '';
+      if (sourceText.length <= maxChars) return sourceText;
+
+      const resolvedChunk = resolveWinningChunkForRecord(
+        rec,
+        winningChunks.get(docKey(c.record_type, c.id))
+      );
+      const focused = extractQueryFocusedSnippet(sourceText, parsed.q, {
+        maxChars,
+        preferredSpan: resolvePreferredSpanForTarget(sourceText, resolvedChunk, true),
+        precomputedSignals: parsed.querySignals,
+      });
+      if (focused) return focused;
+
+      if (typeof rec.condensed_text === 'string' && rec.condensed_text.trim() !== '') {
+        return condenseText(rec.condensed_text, { kind: rec.kind, maxChars });
+      }
+      return condenseText(sourceText, { kind: rec.kind, maxChars });
+    }
+
+    case 'note': {
+      const title = typeof c.record.title === 'string' ? c.record.title.trim() : '';
+      const content = typeof c.record.content === 'string' ? c.record.content.trim() : '';
+      const combined = [title, content].filter(Boolean).join(': ');
+      if (!combined) return c.text.trim().slice(0, maxChars);
+      if (combined.length <= maxChars) return combined;
+      if (title && title.length < maxChars - 60 && content) {
+        const bodyBudget = maxChars - title.length - 2;
+        const bodySnippet =
+          extractQueryFocusedSnippet(content, parsed.q, {
+            maxChars: bodyBudget,
+            precomputedSignals: parsed.querySignals,
+          }) || condenseText(content, { maxChars: bodyBudget });
+        return `${title}: ${bodySnippet}`;
+      }
+      return (
+        extractQueryFocusedSnippet(combined, parsed.q, {
+          maxChars,
+          precomputedSignals: parsed.querySignals,
+        }) || condenseText(combined, { maxChars })
+      );
+    }
+
+    case 'trajectory': {
+      const combined = [c.record.description, c.record.result]
+        .filter((v): v is string => typeof v === 'string' && v.trim() !== '')
+        .map((v) => v.trim())
+        .join('\n');
+      const sourceText = combined || c.text.trim();
+      if (!sourceText || sourceText.length <= maxChars) return sourceText;
+      return (
+        extractQueryFocusedSnippet(sourceText, parsed.q, {
+          maxChars,
+          precomputedSignals: parsed.querySignals,
+        }) || condenseText(sourceText, { maxChars })
+      );
+    }
+
+    case 'summary': {
+      const claimsText =
+        Array.isArray(c.claims) && c.claims.length > 0
+          ? c.claims.map((cl) => cl.text).filter(Boolean).join(' ')
+          : c.text.trim();
+      if (!claimsText || claimsText.length <= maxChars) return claimsText;
+      return (
+        extractQueryFocusedSnippet(claimsText, parsed.q, {
+          maxChars,
+          precomputedSignals: parsed.querySignals,
+        }) || condenseText(claimsText, { maxChars })
+      );
+    }
+
+    default: {
+      const sourceText = c.text.trim();
+      if (!sourceText || sourceText.length <= maxChars) return sourceText;
+      return (
+        extractQueryFocusedSnippet(sourceText, parsed.q, {
+          maxChars,
+          precomputedSignals: parsed.querySignals,
+        }) || condenseText(sourceText, { maxChars })
+      );
+    }
+  }
+}
+
+/**
+ * Stage 3c: Cross-encoder reranking over top-N RRF candidates (hybrid mode only).
+ * Blends calibrated cross-encoder scores (0..1) with normalized RRF + existing
+ * hierarchy, temporal, and observation multipliers. Strictly fail-open to RRF order.
+ */
+async function rerankSearchCandidates(
+  parsed: ParsedSearchQuery,
+  gathered: GatheredCandidates,
+  ranked: CandidateDoc[]
+): Promise<CandidateDoc[]> {
+  if (gathered.mode !== 'hybrid' || ranked.length <= 1) {
+    return ranked;
+  }
+
+  const poolSize = Math.min(
+    Math.max(parsed.limit * RERANK_LIMIT_MULT, RERANK_MIN_CANDIDATES),
+    RERANK_MAX_CANDIDATES
+  );
+  const pool = ranked.slice(0, poolSize);
+  const tail = ranked.slice(poolSize);
+
+  const passages = pool.map((c) => buildRerankPassage(c, parsed, gathered.winningChunks));
+  const scores = await rerankPassages(parsed.q, passages);
+  if (!scores || scores.length === 0) {
+    return ranked;
+  }
+
+  const scoreByIdx = new Map<number, number>();
+  for (const s of scores) {
+    scoreByIdx.set(s.index, s.score);
+  }
+
+  const maxPoolRrf = Math.max(pool[0]?.rrfScore ?? 0, 1e-9);
+  let minPoolBlended = Number.POSITIVE_INFINITY;
+
+  for (let i = 0; i < pool.length; i++) {
+    const c = pool[i];
+    const normRrf = (c.rrfScore ?? 0) / maxPoolRrf;
+    const ceScore = scoreByIdx.get(i);
+    const blendedBase =
+      ceScore !== undefined
+        ? RERANK_SCORE_WEIGHT * ceScore + RERANK_RRF_WEIGHT * normRrf
+        : RERANK_RRF_WEIGHT * normRrf;
+    const nextScore = blendedBase * (c.combinedMultiplier ?? 1.0);
+    c.rrfScore = nextScore;
+    if (nextScore < minPoolBlended) {
+      minPoolBlended = nextScore;
+    }
+  }
+
+  pool.sort((a, b) => (b.rrfScore ?? 0) - (a.rrfScore ?? 0));
+
+  // Keep un-reranked tail candidates strictly below the reranked pool
+  if (tail.length > 0 && Number.isFinite(minPoolBlended)) {
+    const maxTailRrf = Math.max(tail[0]?.rrfScore ?? 0, 1e-9);
+    const tailCeiling = minPoolBlended * 0.99;
+    if (maxTailRrf >= tailCeiling) {
+      const scale = tailCeiling / maxTailRrf;
+      for (const c of tail) {
+        c.rrfScore = (c.rrfScore ?? 0) * scale;
+      }
+    }
+  }
+
+  return tail.length > 0 ? [...pool, ...tail] : pool;
 }
 
 /**
@@ -3334,8 +3529,15 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
   const ranked = fuseAndScoreCandidates(parsed, gathered);
   timings.fusion = roundMs(performance.now() - tFusion);
 
+  let reranked = ranked;
+  if (gathered.mode === 'hybrid' && ranked.length > 1) {
+    const tRerank = performance.now();
+    reranked = await rerankSearchCandidates(parsed, gathered, ranked);
+    timings.rerank = roundMs(performance.now() - tRerank);
+  }
+
   const tPost = performance.now();
-  const postProcessed = postProcessSearchResults(db, parsed, gathered, ranked);
+  const postProcessed = postProcessSearchResults(db, parsed, gathered, reranked);
   timings.post_process = roundMs(performance.now() - tPost);
 
   timings.total = roundMs(performance.now() - tTotal);

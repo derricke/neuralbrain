@@ -149,6 +149,7 @@ export interface SearchStageTimingsMs {
   entity_graph: number;
   cosine_backfill: number;
   fusion: number;
+  rerank: number;
   post_process: number;
 }
 

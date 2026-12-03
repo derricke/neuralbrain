@@ -21,6 +21,7 @@ const EXPECTED_TIMING_KEYS: ReadonlyArray<keyof SearchStageTimingsMs> = [
   'entity_graph',
   'cosine_backfill',
   'fusion',
+  'rerank',
   'post_process',
 ];
 
@@ -75,6 +76,7 @@ describe('SearchResponse timings_ms (S1)', () => {
     expect(res.timings_ms.qdrant).toBe(0);
     expect(res.timings_ms.dense_hydrate).toBe(0);
     expect(res.timings_ms.dense_fallback).toBe(0);
+    expect(res.timings_ms.rerank).toBe(0);
   });
 
   it('populates timings on early returns (invalid record_types and zero-candidate queries)', async () => {
@@ -207,6 +209,7 @@ describe('SearchResponse timings_ms (S1)', () => {
     expect(res.timings_ms.qdrant).toBe(0);
     expect(res.timings_ms.dense_hydrate).toBe(0);
     expect(res.timings_ms.dense_fallback).toBe(0);
+    expect(res.timings_ms.rerank).toBe(0);
   });
 
   it('passes timings_ms through untouched on POST /search', async () => {
