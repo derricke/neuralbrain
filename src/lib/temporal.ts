@@ -207,7 +207,7 @@ const NUM_TOKEN_NO_ARTICLE_SRC =
 
 // Fast single-pass superset cue check: if none of these temporal tokens appear,
 // none of the 6 relative-date regexes below can match.
-const RELATIVE_DATE_QUICK_CUE_RE =
+export const RELATIVE_DATE_QUICK_CUE_RE =
   /\b(?:yesterday|tomorrow|tonight|today|morning|afternoon|evening|days?|weeks?|months?|years?|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b/i;
 
 const DAY_ANCHOR_RE =

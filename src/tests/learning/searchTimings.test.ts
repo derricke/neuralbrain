@@ -1,6 +1,7 @@
 import request from 'supertest';
 import { createApp } from '../../app';
 import { getDb, resetDb } from '../../lib/db';
+import { logger } from '../../lib/logger';
 import { serializeEmbedding, setCustomEmbedder } from '../../learning/embedding';
 import * as embedWorker from '../../learning/embedWorker';
 import { hybridSearch } from '../../learning/search';
@@ -292,5 +293,152 @@ describe('SearchResponse timings_ms (S1)', () => {
     expect(events[0]).toBe('embed_start');
     expect(events.indexOf('fts_prepare')).toBeGreaterThan(events.indexOf('embed_start'));
     expect(events.indexOf('embed_resolve')).toBeGreaterThan(events.indexOf('fts_prepare'));
+  });
+
+  it('yields before FTS5 so async embedQuery advances past initial microtasks before SQLite runs', async () => {
+    process.env.BRAIN_EMBED = 'local';
+    process.env.BRAIN_EMBED_MODEL = 'nomic';
+    process.env.BRAIN_EMBED_DIM = '4';
+    resetDb();
+    verifyOrCreateStoreMeta();
+
+    const note = createNote({
+      scope: 'project',
+      projectId: 'timings-yield',
+      type: 'fact',
+      title: 'Microtask dispatch before SQLite FTS5',
+      content: 'Verifies embedQuery flushes past internal awaits before SQLite blocks.',
+    });
+
+    const events: string[] = [];
+    const db = getDb();
+    const origPrepare = db.prepare.bind(db);
+    jest.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      if (sql.includes('fts_notes MATCH')) {
+        events.push('fts_prepare');
+      }
+      return origPrepare(sql);
+    }) as any);
+
+    setCustomEmbedder(async () => {
+      events.push('embed_start');
+      // Simulate internal SDK / fetch microtask hops before socket write
+      await Promise.resolve();
+      await Promise.resolve();
+      events.push('embed_dispatched');
+      await new Promise((r) => setTimeout(r, 8));
+      events.push('embed_resolve');
+      return [1, 0, 0, 0];
+    });
+
+    jest.spyOn(embedWorker, 'getQdrantClient').mockReturnValue({
+      search: jest.fn().mockResolvedValue([
+        {
+          id: 'pt-yield',
+          score: 0.92,
+          payload: { record_id: note.id, record_type: 'note' },
+        },
+      ]),
+    } as any);
+
+    const res = await hybridSearch({
+      q: 'Microtask dispatch SQLite FTS5',
+      project_id: 'timings-yield',
+      record_types: ['note'],
+    });
+
+    expect(res.mode).toBe('hybrid');
+    expect(res.results.map((r) => r.id)).toEqual([note.id]);
+    expect(events[0]).toBe('embed_start');
+    expect(events.indexOf('embed_dispatched')).toBeGreaterThan(events.indexOf('embed_start'));
+    expect(events.indexOf('fts_prepare')).toBeGreaterThan(events.indexOf('embed_dispatched'));
+    expect(events.indexOf('embed_resolve')).toBeGreaterThan(events.indexOf('fts_prepare'));
+  });
+
+  it('does not yield via setImmediate on BM25-only (BRAIN_EMBED=none) or store_meta mismatch paths', async () => {
+    createNote({
+      scope: 'project',
+      projectId: 'timings-no-yield',
+      type: 'fact',
+      title: 'Zero-yield BM25 search',
+      content: 'BM25-only search avoids event-loop yield overhead.',
+    });
+
+    const immediateSpy = jest.spyOn(global, 'setImmediate');
+    const bm25Res = await hybridSearch({
+      q: 'Zero-yield BM25 search',
+      project_id: 'timings-no-yield',
+      record_types: ['note'],
+    });
+    expect(bm25Res.mode).toBe('bm25');
+    expect(bm25Res.results).toHaveLength(1);
+    expect(immediateSpy).not.toHaveBeenCalled();
+
+    // Also verify store_meta mismatch short-circuit does not yield
+    process.env.BRAIN_EMBED = 'local';
+    process.env.BRAIN_EMBED_MODEL = 'nomic';
+    process.env.BRAIN_EMBED_DIM = '4';
+    verifyOrCreateStoreMeta();
+    // Change configured dim to trigger mismatch against persisted store_meta
+    process.env.BRAIN_EMBED_DIM = '8';
+    immediateSpy.mockClear();
+
+    const mismatchRes = await hybridSearch({
+      q: 'Zero-yield BM25 search',
+      project_id: 'timings-no-yield',
+      record_types: ['note'],
+    });
+    expect(mismatchRes.mode).toBe('bm25');
+    expect(mismatchRes.degraded).toBeDefined();
+    expect(immediateSpy).not.toHaveBeenCalled();
+  });
+
+  it('degrades cleanly to BM25 and logs a warning when SQLite dense fallback scan throws', async () => {
+    process.env.BRAIN_EMBED = 'local';
+    process.env.BRAIN_EMBED_MODEL = 'nomic';
+    process.env.BRAIN_EMBED_DIM = '4';
+    resetDb();
+    verifyOrCreateStoreMeta();
+
+    const note = createNote({
+      scope: 'project',
+      projectId: 'timings-fallback-err',
+      type: 'fact',
+      title: 'Dense fallback resilience',
+      content: 'Search still returns BM25 hits when fallback scan fails.',
+    });
+
+    setCustomEmbedder(async () => [1, 0, 0, 0]);
+    jest.spyOn(embedWorker, 'getQdrantClient').mockReturnValue({
+      search: jest.fn().mockRejectedValue(new Error('Qdrant timeout')),
+    } as any);
+
+    const warnSpy = jest.spyOn(logger, 'warn').mockImplementation((() => {}) as any);
+    const db = getDb();
+    const origPrepare = db.prepare.bind(db);
+    jest.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      if (sql.includes('embedding IS NOT NULL')) {
+        throw new Error('simulated SQLite fallback scan error');
+      }
+      return origPrepare(sql);
+    }) as any);
+
+    const res = await hybridSearch({
+      q: 'Dense fallback resilience',
+      project_id: 'timings-fallback-err',
+      record_types: ['note'],
+    });
+
+    expect(res.mode).toBe('bm25');
+    expect(res.results.map((r) => r.id)).toEqual([note.id]);
+    expectValidTimings(res.timings_ms);
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ error: 'Qdrant timeout' }),
+      expect.stringContaining('Qdrant dense search failed')
+    );
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ error: 'simulated SQLite fallback scan error' }),
+      expect.stringContaining('SQLite dense fallback scan failed')
+    );
   });
 });

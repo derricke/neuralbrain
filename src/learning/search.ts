@@ -2508,10 +2508,15 @@ function gatherTemporalCandidates(
   }
 }
 
-async function embedDenseQuery(
+interface StartedDenseEmbed {
+  promise: Promise<DenseEmbedStepResult>;
+  asyncPending: boolean;
+}
+
+function startDenseQueryEmbedding(
   parsed: ParsedSearchQuery,
   timings: SearchStageTimingsMs
-): Promise<DenseEmbedStepResult> {
+): StartedDenseEmbed {
   const tEmbed = performance.now();
   const recipe = resolveEmbedderRecipe();
   const verification = verifyOrCreateStoreMeta();
@@ -2520,35 +2525,50 @@ async function embedDenseQuery(
 
   if (recipe.embed_tier === 'none') {
     timings.embed = roundMs(performance.now() - tEmbed);
-    return { mode: 'bm25', degradedMessage: undefined, queryVec: [], qdrantAlias };
+    return {
+      promise: Promise.resolve({
+        mode: 'bm25',
+        degradedMessage: undefined,
+        queryVec: [],
+        qdrantAlias,
+      }),
+      asyncPending: false,
+    };
   }
   if (isMismatch) {
     timings.embed = roundMs(performance.now() - tEmbed);
     return {
-      mode: 'bm25',
-      degradedMessage: verification.mismatchReason,
-      queryVec: [],
-      qdrantAlias,
+      promise: Promise.resolve({
+        mode: 'bm25',
+        degradedMessage: verification.mismatchReason,
+        queryVec: [],
+        qdrantAlias,
+      }),
+      asyncPending: false,
     };
   }
 
-  try {
-    const queryVec = await embedQuery(parsed.q);
-    timings.embed = roundMs(performance.now() - tEmbed);
-    return {
-      mode: 'hybrid',
-      degradedMessage: undefined,
-      queryVec: queryVec ?? [],
-      qdrantAlias,
-    };
-  } catch (err) {
-    timings.embed = roundMs(performance.now() - tEmbed);
-    logger.warn(
-      { error: err instanceof Error ? err.message : String(err) },
-      'dense query embedding failed, falling back to BM25'
-    );
-    return { mode: 'bm25', degradedMessage: undefined, queryVec: [], qdrantAlias };
-  }
+  const promise = (async (): Promise<DenseEmbedStepResult> => {
+    try {
+      const queryVec = await embedQuery(parsed.q);
+      timings.embed = roundMs(performance.now() - tEmbed);
+      return {
+        mode: 'hybrid',
+        degradedMessage: undefined,
+        queryVec: queryVec ?? [],
+        qdrantAlias,
+      };
+    } catch (err) {
+      timings.embed = roundMs(performance.now() - tEmbed);
+      logger.warn(
+        { error: err instanceof Error ? err.message : String(err) },
+        'dense query embedding failed, falling back to BM25'
+      );
+      return { mode: 'bm25', degradedMessage: undefined, queryVec: [], qdrantAlias };
+    }
+  })();
+
+  return { promise, asyncPending: true };
 }
 
 async function queryQdrantDenseHits(
@@ -2689,7 +2709,7 @@ async function gatherDenseCandidates(
   const denseScoresMap = new Map<string, number>();
   const winningChunks = new Map<string, WinningChunkMeta>();
 
-  const { mode, degradedMessage, queryVec, qdrantAlias } = await embedPromise;
+  let { mode, degradedMessage, queryVec, qdrantAlias } = await embedPromise;
 
   if (mode === 'hybrid' && queryVec.length > 0) {
     let qdrantReturnedHits = false;
@@ -2698,8 +2718,11 @@ async function gatherDenseCandidates(
     const tQdrant = performance.now();
     try {
       searchRes = await queryQdrantDenseHits(db, parsed, queryVec, qdrantAlias);
-    } catch {
-      // Fallback to bounded SQLite embedding scan below
+    } catch (err) {
+      logger.warn(
+        { error: err instanceof Error ? err.message : String(err) },
+        'Qdrant dense search failed, falling back to SQLite dense scan'
+      );
       searchRes = [];
     }
     timings.qdrant = roundMs(performance.now() - tQdrant);
@@ -2716,7 +2739,11 @@ async function gatherDenseCandidates(
           winningChunks,
           candidateMap
         );
-      } catch {
+      } catch (err) {
+        logger.warn(
+          { error: err instanceof Error ? err.message : String(err) },
+          'Qdrant dense hit hydration failed, falling back to SQLite dense scan'
+        );
         qdrantReturnedHits = false;
       }
       timings.dense_hydrate = roundMs(performance.now() - tHydrate);
@@ -2724,7 +2751,15 @@ async function gatherDenseCandidates(
 
     if (!qdrantReturnedHits) {
       const tFallback = performance.now();
-      gatherDenseFallbackCandidates(db, parsed, candidateMap);
+      try {
+        gatherDenseFallbackCandidates(db, parsed, candidateMap);
+      } catch (err) {
+        logger.warn(
+          { error: err instanceof Error ? err.message : String(err) },
+          'SQLite dense fallback scan failed, falling back to BM25'
+        );
+        mode = 'bm25';
+      }
       timings.dense_fallback = roundMs(performance.now() - tFallback);
     }
   }
@@ -2839,7 +2874,14 @@ async function gatherSearchCandidates(
 
   // Kick off dense query embedding before synchronous SQLite FTS5 + temporal queries
   // so remote/GPU/ONNX I/O overlaps with local SQLite execution.
-  const embedPromise = embedDenseQuery(parsed, timings);
+  const { promise: embedPromise, asyncPending } = startDenseQueryEmbedding(parsed, timings);
+
+  if (asyncPending) {
+    // Yield once so internal microtasks/fetch setup inside embedQuery actually
+    // dispatch the HTTP request onto the socket before synchronous SQLite blocks
+    // the event loop. Skipped when BM25-only or store_meta mismatch short-circuits.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
 
   try {
     // Signal 1: Two-tier SQLite FTS5 BM25 retrieval across all requested record types

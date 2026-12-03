@@ -132,6 +132,11 @@ export interface SearchResultItem {
   }>;
 }
 
+/**
+ * Per-stage wall-clock latency breakdown in milliseconds for a single search request.
+ * Because `embed` overlaps concurrently with `fts` and `temporal`, individual stage
+ * durations can sum to more than `total`.
+ */
 export interface SearchStageTimingsMs {
   total: number;
   parse: number;

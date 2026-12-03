@@ -5,6 +5,7 @@ import {
   MONTH_INDEX,
   MONTH_NAMES,
   MONTH_NAME_PATTERN,
+  RELATIVE_DATE_QUICK_CUE_RE,
   parseTemporalQueryWindow,
   resolveRelativeDates,
 } from '../../lib/temporal';
@@ -209,6 +210,78 @@ describe('src/lib/temporal — deterministic relative-date resolver and temporal
         'yesterday [2023-05-23]'
       );
       expect(resolveRelativeDates('yesterday', 'invalid-date').annotatedText).toBe('yesterday');
+    });
+
+    it('RELATIVE_DATE_QUICK_CUE_RE matches every relative-date phrase category handled by resolveRelativeDates', () => {
+      const samples = [
+        // Day anchors
+        'the day before yesterday',
+        'the day after tomorrow',
+        'this morning',
+        'this afternoon',
+        'this evening',
+        'yesterday',
+        'tomorrow',
+        'tonight',
+        'today',
+        // Qualified weekdays (full names + all supported abbreviations)
+        'last Monday',
+        'next Tuesday',
+        'this Wednesday',
+        'previous Thursday',
+        'this past Friday',
+        'on Saturday',
+        'last Sunday',
+        'last Mon',
+        'next Tue',
+        'on Tues',
+        'last Wed',
+        'next Thu',
+        'last Thur',
+        'next Thurs',
+        'last Fri',
+        'last Sat',
+        'last Sun',
+        // Past offsets (ago)
+        'a day ago',
+        '3 days ago',
+        'two weeks ago',
+        '1 month ago',
+        'a couple of years ago',
+        // Future offsets (from now / later / in N ...)
+        '2 days from now',
+        '3 weeks later',
+        '1 month from now',
+        '2 years later',
+        'Deployment will run in 3 days',
+        'I am traveling in two weeks',
+        'The renewal is in 1 month',
+        'Contract expires in 2 years',
+        // Period spans (week / month / year)
+        'last week',
+        'this week',
+        'next week',
+        'earlier this week',
+        'this past week',
+        'previous week',
+        'last month',
+        'this month',
+        'next month',
+        'last year',
+        'this year',
+        'next year',
+      ];
+
+      for (const sample of samples) {
+        expect(RELATIVE_DATE_QUICK_CUE_RE.test(sample)).toBe(true);
+        const res = resolveRelativeDates(sample, anchor);
+        expect(res.resolved.length).toBeGreaterThan(0);
+      }
+
+      // Non-temporal text should bypass the 6 regex passes via quick-cue pre-check
+      expect(
+        RELATIVE_DATE_QUICK_CUE_RE.test('Refactored SQLite connection pooling and WAL checkpoints.')
+      ).toBe(false);
     });
   });
 
