@@ -12,6 +12,13 @@ import { logger } from '../lib/logger';
 import { normalizeUtcIso } from '../lib/recurrence';
 import { detectQuerySignalIntent } from '../lib/signalTags';
 import {
+  FTS_STOPWORDS,
+  PURE_CJK_RE,
+  forEachFilteredWordToken,
+  scanBoundedFtsTokens,
+  type ScannedFtsToken,
+} from '../lib/textTokens';
+import {
   parseTemporalQueryWindow,
   resolveRelativeDates,
   type ParsedTemporalWindow,
@@ -793,116 +800,8 @@ function parseTimestampMs(raw: unknown): number | null {
   return null;
 }
 
-const FTS_TOKEN_RE = /[\p{L}\p{N}_]+/gu;
-const FTS_HAS_ALNUM_RE = /[\p{L}\p{N}]/u;
-const FTS_DIGIT_OR_UNDERSCORE_RE = /[0-9_]/;
-const FTS_INTERNAL_UPPER_RE = /\p{Ll}\p{Lu}|\p{Lu}{2,}/u;
-const FTS_INITIAL_UPPER_RE = /^\p{Lu}/u;
-const FTS_TRAILING_LETTER_RE = /\p{L}$/u;
-const FTS_PURE_CJK_RE =
-  /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u30fc\u3005]{2,}$/u;
 const FTS_DOUBLE_QUOTED_RE = /"([^"\r\n]*)"/g;
 const FTS_SINGLE_QUOTED_RE = /(?:^|[^\p{L}\p{N}_])'([^'\r\n]*)'(?=$|[^\p{L}\p{N}_])/gu;
-const FTS_APOSTROPHE_CLITICS = new Set(['s', 't', 'm', 'd', 're', 've', 'll']);
-
-const FTS_STOPWORDS = new Set([
-  'i',
-  'me',
-  'my',
-  'you',
-  'your',
-  'we',
-  'our',
-  'he',
-  'him',
-  'his',
-  'she',
-  'her',
-  'hers',
-  'they',
-  'them',
-  'their',
-  'theirs',
-  'the',
-  'a',
-  'an',
-  'to',
-  'of',
-  'in',
-  'on',
-  'at',
-  'for',
-  'with',
-  'from',
-  'by',
-  'about',
-  'as',
-  'into',
-  'is',
-  'am',
-  'are',
-  'was',
-  'were',
-  'be',
-  'been',
-  'being',
-  'do',
-  'does',
-  'did',
-  'have',
-  'has',
-  'had',
-  'can',
-  'could',
-  'will',
-  'would',
-  'should',
-  'may',
-  'might',
-  'don',
-  'doesn',
-  'didn',
-  'isn',
-  'aren',
-  'wasn',
-  'weren',
-  'hasn',
-  'haven',
-  'hadn',
-  'won',
-  'wouldn',
-  'couldn',
-  'shouldn',
-  'mustn',
-  'ain',
-  'how',
-  'what',
-  'when',
-  'where',
-  'who',
-  'which',
-  'why',
-  'many',
-  'much',
-  'some',
-  'any',
-  'this',
-  'that',
-  'these',
-  'those',
-  'it',
-  'its',
-  'and',
-  'or',
-  'not',
-  'but',
-  'if',
-  'so',
-  'than',
-  'then',
-  'there',
-  'here',
-]);
 
 const STRICT_QUERY_META_VERBS = new Set([
   'mention',
@@ -928,15 +827,6 @@ const STRICT_QUERY_META_VERBS = new Set([
   'suggestions',
 ]);
 
-interface ScannedFtsToken {
-  tok: string;
-  firstIndex: number;
-  hasDigitOrUnderscore: boolean;
-  hasInternalUpper: boolean;
-  isMidSentenceCap: boolean;
-  isInitialCap: boolean;
-}
-
 function quoteFtsToken(tok: string): string {
   return `"${tok.replace(/"/g, '""')}"`;
 }
@@ -958,54 +848,6 @@ function scoreFtsTokenSpecificity(info: ScannedFtsToken): number {
   return score;
 }
 
-function isApostropheClitic(text: string, matchIndex: number, lowerTok: string): boolean {
-  if (!FTS_APOSTROPHE_CLITICS.has(lowerTok) || matchIndex < 2) return false;
-  const quoteChar = text[matchIndex - 1];
-  if (quoteChar !== "'" && quoteChar !== '\u2019' && quoteChar !== '\u2018') return false;
-  const beforeQuote = text.slice(Math.max(0, matchIndex - 3), matchIndex - 1);
-  return FTS_TRAILING_LETTER_RE.test(beforeQuote);
-}
-
-function scanBoundedFtsTokens(q: string): {
-  sample: string;
-  allTokens: ScannedFtsToken[];
-  contentTokens: ScannedFtsToken[];
-} {
-  const sample = q.length > MAX_FTS_QUERY_CHARS ? safeUtf16Slice(q, 0, MAX_FTS_QUERY_CHARS) : q;
-  const byTok = new Map<string, ScannedFtsToken>();
-  const tokenRe = new RegExp(FTS_TOKEN_RE.source, 'gu');
-  let match: RegExpExecArray | null;
-  let ordinal = 0;
-
-  while ((match = tokenRe.exec(sample)) !== null) {
-    const surface = match[0];
-    if (!FTS_HAS_ALNUM_RE.test(surface)) continue;
-    const lower = surface.toLowerCase();
-    if (isApostropheClitic(sample, match.index, lower)) continue;
-    const isUpperStart = FTS_INITIAL_UPPER_RE.test(surface);
-    const hasInternalUpper = FTS_INTERNAL_UPPER_RE.test(surface);
-    const existing = byTok.get(lower);
-    if (!existing) {
-      byTok.set(lower, {
-        tok: lower,
-        firstIndex: ordinal,
-        hasDigitOrUnderscore: FTS_DIGIT_OR_UNDERSCORE_RE.test(lower),
-        hasInternalUpper,
-        isMidSentenceCap: ordinal > 0 && isUpperStart,
-        isInitialCap: ordinal === 0 && isUpperStart,
-      });
-    } else {
-      if (hasInternalUpper) existing.hasInternalUpper = true;
-      if (ordinal > 0 && isUpperStart) existing.isMidSentenceCap = true;
-    }
-    ordinal++;
-  }
-
-  const allTokens = Array.from(byTok.values());
-  const contentTokens = allTokens.filter((t) => !FTS_STOPWORDS.has(t.tok));
-  return { sample, allTokens, contentTokens };
-}
-
 /**
  * Safely convert an arbitrary user query string into a stopword-filtered FTS5 OR
  * expression. Bounds scan length to 4,000 chars and token count to <= 48 so huge
@@ -1014,7 +856,7 @@ function scanBoundedFtsTokens(q: string): {
  */
 export function buildSafeFtsQuery(q: string): string | null {
   if (typeof q !== 'string') return null;
-  const { allTokens, contentTokens } = scanBoundedFtsTokens(q);
+  const { allTokens, contentTokens } = scanBoundedFtsTokens(q, MAX_FTS_QUERY_CHARS);
   if (allTokens.length === 0) return null;
 
   const active = contentTokens.length > 0 ? contentTokens : allTokens;
@@ -1033,7 +875,7 @@ export function buildSafeFtsQuery(q: string): string | null {
 
   return selected
     .map((t) =>
-      FTS_PURE_CJK_RE.test(t.tok) ? `${quoteFtsToken(t.tok)}*` : quoteFtsToken(t.tok)
+      PURE_CJK_RE.test(t.tok) ? `${quoteFtsToken(t.tok)}*` : quoteFtsToken(t.tok)
     )
     .join(' OR ');
 }
@@ -1051,22 +893,16 @@ function extractQuotedPhraseClauses(
     while ((m = re.exec(sample)) !== null && clauses.length < 2) {
       const inner = m[1];
       if (inner.length < 3 || inner.length > 120) continue;
-      const innerTokenRe = new RegExp(FTS_TOKEN_RE.source, 'gu');
       const phraseToks: string[] = [];
       const seenInPhrase = new Set<string>();
       let rawTokenCount = 0;
-      let tokMatch: RegExpExecArray | null;
-      while ((tokMatch = innerTokenRe.exec(inner)) !== null) {
-        const raw = tokMatch[0];
-        if (!FTS_HAS_ALNUM_RE.test(raw)) continue;
-        const lower = raw.toLowerCase();
-        if (isApostropheClitic(inner, tokMatch.index, lower)) continue;
+      forEachFilteredWordToken(inner, (_surface, lower) => {
         rawTokenCount++;
-        if (FTS_STOPWORDS.has(lower) || seenInPhrase.has(lower)) continue;
+        if (FTS_STOPWORDS.has(lower) || seenInPhrase.has(lower)) return;
         seenInPhrase.add(lower);
         phraseToks.push(lower);
-        if (phraseToks.length > 4) break;
-      }
+        if (phraseToks.length > 4) return false;
+      });
       if (rawTokenCount < 2) continue;
       if (phraseToks.length >= 2 && phraseToks.length <= 4) {
         const clause = `NEAR(${phraseToks.map(quoteFtsToken).join(' ')}, 6)`;
@@ -1096,7 +932,7 @@ function extractQuotedPhraseClauses(
  */
 export function buildStrictFtsQuery(q: string): string | null {
   if (typeof q !== 'string') return null;
-  const { sample, contentTokens } = scanBoundedFtsTokens(q);
+  const { sample, contentTokens } = scanBoundedFtsTokens(q, MAX_FTS_QUERY_CHARS);
   if (contentTokens.length < 2) return null;
 
   const { clauses: nearClauses, coveredTokens } = extractQuotedPhraseClauses(sample);

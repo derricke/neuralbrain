@@ -7,6 +7,16 @@
  * passage extraction across arbitrarily long observations.
  */
 
+import {
+  STOPWORDS,
+  alignUtf16End,
+  alignUtf16Start,
+  extractNormalizedTokens,
+  safeUtf16Slice,
+} from './textTokens';
+
+export { STOPWORDS, alignUtf16End, alignUtf16Start, extractNormalizedTokens, safeUtf16Slice };
+
 export interface PassageSpan {
   text: string;
   start: number;
@@ -48,49 +58,6 @@ const JACCARD_WINDOW_SIZE = 20;
 const MAX_QUERY_PARSE_CHARS = 8_000;
 const MAX_DENSITY_SAMPLE_CHARS = 12_000;
 const MAX_DENSITY_SAMPLE_LINES = 200;
-
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-/**
- * Advances `index` past a trailing low surrogate when `index` splits a valid UTF-16 surrogate pair.
- */
-export function alignUtf16Start(text: string, index: number): number {
-  if (index <= 0) return 0;
-  if (index >= text.length) return text.length;
-  if (isLowSurrogate(text.charCodeAt(index)) && isHighSurrogate(text.charCodeAt(index - 1))) {
-    return index + 1;
-  }
-  return index;
-}
-
-/**
- * Retreats `end` before a dangling high surrogate when `end` splits a valid UTF-16 surrogate pair.
- */
-export function alignUtf16End(text: string, end: number, minStart = 0): number {
-  if (end <= minStart) return minStart;
-  if (end >= text.length) return text.length;
-  if (isHighSurrogate(text.charCodeAt(end - 1)) && isLowSurrogate(text.charCodeAt(end))) {
-    return Math.max(minStart, end - 1);
-  }
-  return end;
-}
-
-/**
- * Slices `text` cleanly on UTF-16 code-point boundaries so lone surrogates are never emitted.
- */
-export function safeUtf16Slice(text: string, start: number, end?: number): string {
-  const len = text.length;
-  const s = alignUtf16Start(text, Math.max(0, Math.min(len, start)));
-  const rawEnd = end === undefined ? len : Math.max(s, Math.min(len, end));
-  const e = alignUtf16End(text, rawEnd, s);
-  return text.slice(s, e);
-}
 
 const NON_BREAKING_ABBREVIATIONS = new Set([
   'e.g',
@@ -150,179 +117,6 @@ const NON_BREAKING_ABBREVIATIONS = new Set([
   'e.u',
   'a.m',
   'p.m',
-]);
-
-export const STOPWORDS = new Set([
-  'a',
-  'about',
-  'above',
-  'after',
-  'again',
-  'against',
-  'all',
-  'also',
-  'am',
-  'an',
-  'and',
-  'any',
-  'are',
-  'aren',
-  'as',
-  'at',
-  'be',
-  'because',
-  'been',
-  'before',
-  'being',
-  'below',
-  'between',
-  'both',
-  'but',
-  'by',
-  'can',
-  'could',
-  'did',
-  'didn',
-  'do',
-  'does',
-  'doesn',
-  'doing',
-  'don',
-  'down',
-  'during',
-  'each',
-  'few',
-  'for',
-  'from',
-  'further',
-  'get',
-  'got',
-  'had',
-  'has',
-  'have',
-  'having',
-  'he',
-  'her',
-  'here',
-  'hers',
-  'herself',
-  'him',
-  'himself',
-  'his',
-  'how',
-  'i',
-  'if',
-  'in',
-  'into',
-  'is',
-  'isn',
-  'it',
-  'its',
-  'itself',
-  'just',
-  'let',
-  'make',
-  'may',
-  'me',
-  'might',
-  'more',
-  'most',
-  'must',
-  'my',
-  'myself',
-  'no',
-  'nor',
-  'not',
-  'now',
-  'of',
-  'off',
-  'on',
-  'once',
-  'only',
-  'or',
-  'other',
-  'ought',
-  'our',
-  'ours',
-  'ourselves',
-  'out',
-  'over',
-  'own',
-  'please',
-  'same',
-  'she',
-  'should',
-  'so',
-  'some',
-  'such',
-  'than',
-  'that',
-  'the',
-  'their',
-  'theirs',
-  'them',
-  'themselves',
-  'then',
-  'there',
-  'these',
-  'they',
-  'this',
-  'those',
-  'through',
-  'to',
-  'too',
-  'under',
-  'until',
-  'up',
-  'very',
-  'was',
-  'wasn',
-  'we',
-  'were',
-  'weren',
-  'what',
-  'when',
-  'where',
-  'which',
-  'while',
-  'who',
-  'whom',
-  'why',
-  'will',
-  'with',
-  'would',
-  'you',
-  'your',
-  'yours',
-  'yourself',
-  'yourselves',
-  // Assistant conversational filler words excluded from content-density vocabulary
-  'sure',
-  'certainly',
-  'absolutely',
-  'definitely',
-  'happy',
-  'glad',
-  'help',
-  'helps',
-  'helping',
-  'hope',
-  'feel',
-  'free',
-  'ask',
-  'questions',
-  'question',
-  'know',
-  'need',
-  'anything',
-  'else',
-  'further',
-  'hesitate',
-  'reach',
-  'additionally',
-  'furthermore',
-  'moreover',
-  'overall',
 ]);
 
 const CODE_FENCE_ONLY_RE = /^`{3,}[a-zA-Z0-9_-]*$/;
@@ -624,60 +418,6 @@ export function isBoilerplatePassage(text: string): boolean {
     if (pat.test(trimmed)) return true;
   }
   return false;
-}
-
-const ASCII_ONLY_RE = /^[\x00-\x7f]*$/;
-const ASCII_WORD_RE = /[a-z0-9_]+/g;
-const UNICODE_WORD_RE = /[\p{L}\p{N}_]+/gu;
-const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
-const NON_CJK_WORD_RE =
-  /[^\P{L}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}0-9_]+|[\p{N}_]+/gu;
-
-function extractNormalizedTokens(text: string): string[] {
-  if (!text) return [];
-  const lower = text.toLowerCase();
-  if (ASCII_ONLY_RE.test(lower)) {
-    const matches = lower.match(ASCII_WORD_RE);
-    return matches ? matches : [];
-  }
-
-  const wordRuns = lower.match(UNICODE_WORD_RE);
-  if (!wordRuns) return [];
-
-  const tokens: string[] = [];
-  for (const run of wordRuns) {
-    if (ASCII_ONLY_RE.test(run)) {
-      tokens.push(run);
-      continue;
-    }
-
-    let hadCjk = false;
-    CJK_RUN_RE.lastIndex = 0;
-    let cm: RegExpExecArray | null;
-    while ((cm = CJK_RUN_RE.exec(run)) !== null) {
-      hadCjk = true;
-      const chars = Array.from(cm[0]);
-      if (chars.length === 1) {
-        tokens.push(chars[0]);
-      } else {
-        for (let i = 0; i + 1 < chars.length; i++) {
-          tokens.push(chars[i] + chars[i + 1]);
-        }
-      }
-    }
-
-    if (!hadCjk) {
-      tokens.push(run);
-    } else {
-      const nonCjk = run.replace(CJK_RUN_RE, ' ').trim();
-      if (nonCjk) {
-        const sub = nonCjk.match(UNICODE_WORD_RE);
-        if (sub) tokens.push(...sub);
-      }
-      void NON_CJK_WORD_RE;
-    }
-  }
-  return tokens;
 }
 
 function tokenSetJaccard(a: Set<string>, b: Set<string>): number {
