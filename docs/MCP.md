@@ -70,6 +70,14 @@ the bounded `record.input`/`record.output` fields or `snippet_mode: "raw"` for v
 Surfaces `"degraded"` verbatim when vector search is unavailable. An agent must
 be able to tell BM25-only results from hybrid ones.
 
+Also returns additive `timings_ms` (`SearchStageTimingsMs`) with 12 per-stage
+wall-clock millisecond keys (`total`, `parse`, `fts`, `temporal`, `embed`,
+`qdrant`, `dense_hydrate`, `dense_fallback`, `entity_graph`, `cosine_backfill`,
+`fusion`, `post_process`). Because `embed` overlaps concurrently with `fts` +
+`temporal`, the stage wall times can sum to more than `total`. Use
+`src/scripts/searchLatencyCheck.ts` to profile latency (default `:memory:` runs
+BM25-only; `--url <baseUrl>` profiles the full hybrid dense path).
+
 ## `brain_save`
 
 Write a note deliberately — the one place free prose belongs.
