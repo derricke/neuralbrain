@@ -45,6 +45,7 @@ import {
   upsertEntity,
 } from './memory/graphStore';
 import { renameProject } from './memory/projectRename';
+import { rederiveObservations } from './memory/rederiveStore';
 import {
   ackReminders,
   checkReminders,
@@ -1293,6 +1294,84 @@ export function createApp(): express.Application {
           error: {
             code: 'SCHEMA_INVALID',
             message: err.message,
+            trace_id: getCorrelationId(req),
+          },
+        });
+        return;
+      }
+      next(err);
+    }
+  });
+
+  /**
+   * Batched, resumable, idempotent recomputation of derived observation fields
+   * (`condensed_text`, `resolved_dates_json`, `signal_tags`, `pair_id`, `turn_index`)
+   * across live and archived observations, plus stale entity-edge cleanup and
+   * deterministic entity re-linking on live observations only.
+   */
+  app.post('/maintenance/rederive', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const body =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : {};
+
+      const rawBatchSize = body.batch_size ?? body.batchSize;
+      let batchSize: number | undefined;
+      if (rawBatchSize !== undefined && rawBatchSize !== null) {
+        if (typeof rawBatchSize !== 'number' || !Number.isFinite(rawBatchSize)) {
+          res.status(400).json({
+            error: {
+              code: 'SCHEMA_INVALID',
+              message: 'batch_size must be a finite number',
+              trace_id: getCorrelationId(req),
+            },
+          });
+          return;
+        }
+        batchSize = rawBatchSize;
+      }
+
+      const rawIncludeArchive = body.include_archive ?? body.includeArchive;
+      if (rawIncludeArchive !== undefined && typeof rawIncludeArchive !== 'boolean') {
+        res.status(400).json({
+          error: {
+            code: 'SCHEMA_INVALID',
+            message: 'include_archive must be a boolean',
+            trace_id: getCorrelationId(req),
+          },
+        });
+        return;
+      }
+
+      const rawDryRun = body.dry_run ?? body.dryRun;
+      if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+        res.status(400).json({
+          error: {
+            code: 'SCHEMA_INVALID',
+            message: 'dry_run must be a boolean',
+            trace_id: getCorrelationId(req),
+          },
+        });
+        return;
+      }
+
+      const result = rederiveObservations({
+        batchSize,
+        cursor: body.cursor as string | null | undefined,
+        includeArchive: rawIncludeArchive as boolean | undefined,
+        scope: body.scope as string | null | undefined,
+        projectId: (body.project_id ?? body.projectId) as string | null | undefined,
+        dryRun: rawDryRun as boolean | undefined,
+      });
+
+      res.json(result);
+    } catch (err: any) {
+      if (err && typeof err === 'object' && err.code === 'SCHEMA_INVALID') {
+        res.status(400).json({
+          error: {
+            code: 'SCHEMA_INVALID',
+            message: err instanceof Error ? err.message : String(err),
             trace_id: getCorrelationId(req),
           },
         });

@@ -5,7 +5,7 @@ import { logger } from '../lib/logger';
 import { enqueueForEmbedding } from './embedQueueStore';
 import { recordDeadLetter } from './deadLetterStore';
 import { buildHierarchicalScopeSql, resolveScope } from '../lib/scope';
-import { normalizeUtcIso } from '../lib/recurrence';
+import { normalizeUtcIso, parseTimestampMs } from '../lib/recurrence';
 import { redactOptional } from '../lib/redactSecrets';
 import { condenseObservation } from '../lib/condenser';
 import { extractSignalTags } from '../lib/signalTags';
@@ -218,6 +218,75 @@ function validateObservationItem(
   };
 }
 
+export interface DerivedObservationFields {
+  condensedText: string | null;
+  resolvedDatesJson: string | null;
+  signalTagsJson: string | null;
+}
+
+/**
+ * Pure capture-time derivation for additive observation columns (`condensed_text`,
+ * `resolved_dates_json`, `signal_tags`). Shared between `captureObservations` and
+ * `rederiveObservations` so both paths stay 100% identical. Never modifies raw
+ * `input` or `output`.
+ */
+export function deriveObservationFields(obs: {
+  kind: ObservationKind;
+  toolName: string | null;
+  filePath: string | null;
+  input: string | null;
+  output: string | null;
+  eventAt: string | null;
+  createdAt: number;
+}): DerivedObservationFields {
+  let anchorIso: string;
+  if (obs.eventAt) {
+    const parsedMs = parseTimestampMs(obs.eventAt);
+    anchorIso =
+      parsedMs !== null
+        ? new Date(parsedMs).toISOString()
+        : new Date(obs.createdAt * 1000).toISOString();
+  } else {
+    anchorIso = new Date(obs.createdAt * 1000).toISOString();
+  }
+
+  const inputTemporal = obs.input ? resolveRelativeDates(obs.input, anchorIso) : null;
+  const outputTemporal = obs.output ? resolveRelativeDates(obs.output, anchorIso) : null;
+
+  const combinedResolved = [
+    ...(inputTemporal
+      ? inputTemporal.resolved.map((ann) => ({ field: 'input' as const, ...ann }))
+      : []),
+    ...(outputTemporal
+      ? outputTemporal.resolved.map((ann) => ({ field: 'output' as const, ...ann }))
+      : []),
+  ];
+  const resolvedDatesJson =
+    combinedResolved.length > 0 ? JSON.stringify(combinedResolved) : null;
+
+  // Raw input and output stay 100% verbatim in SQLite;
+  // inline [YYYY-MM-DD] annotations feed additive condensed_text.
+  const condensedText = condenseObservation({
+    kind: obs.kind,
+    toolName: obs.toolName,
+    filePath: obs.filePath,
+    input: inputTemporal ? inputTemporal.annotatedText : obs.input,
+    output: outputTemporal ? outputTemporal.annotatedText : obs.output,
+  });
+  const tags = extractSignalTags({
+    kind: obs.kind,
+    input: obs.input,
+    output: obs.output,
+  });
+  const signalTagsJson = tags.length > 0 ? JSON.stringify(tags) : null;
+
+  return {
+    condensedText,
+    resolvedDatesJson,
+    signalTagsJson,
+  };
+}
+
 export function captureObservations(rawItems: unknown[]): CaptureResult {
   if (!Array.isArray(rawItems)) {
     throw new Error('captureObservations expects an array of observation items');
@@ -332,36 +401,15 @@ export function captureObservations(rawItems: unknown[]): CaptureResult {
         partnerPromptIdToLink: string | null
       ) => {
         const item = entry.item;
-        const anchorIso = item.eventAt ?? new Date(item.createdAt * 1000).toISOString();
-        const inputTemporal = item.input ? resolveRelativeDates(item.input, anchorIso) : null;
-        const outputTemporal = item.output ? resolveRelativeDates(item.output, anchorIso) : null;
-
-        const combinedResolved = [
-          ...(inputTemporal
-            ? inputTemporal.resolved.map((ann) => ({ field: 'input' as const, ...ann }))
-            : []),
-          ...(outputTemporal
-            ? outputTemporal.resolved.map((ann) => ({ field: 'output' as const, ...ann }))
-            : []),
-        ];
-        const resolvedDatesJson =
-          combinedResolved.length > 0 ? JSON.stringify(combinedResolved) : null;
-
-        // Raw item.input and item.output stay 100% verbatim in SQLite;
-        // inline [YYYY-MM-DD] annotations feed additive condensed_text.
-        const condensedText = condenseObservation({
+        const { condensedText, resolvedDatesJson, signalTagsJson } = deriveObservationFields({
           kind: item.kind,
           toolName: item.toolName,
           filePath: item.filePath,
-          input: inputTemporal ? inputTemporal.annotatedText : item.input,
-          output: outputTemporal ? outputTemporal.annotatedText : item.output,
-        });
-        const tags = extractSignalTags({
-          kind: item.kind,
           input: item.input,
           output: item.output,
+          eventAt: item.eventAt,
+          createdAt: item.createdAt,
         });
-        const signalTagsJson = tags.length > 0 ? JSON.stringify(tags) : null;
         insertStmt.run(
           item.id,
           item.scope,

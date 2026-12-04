@@ -1,0 +1,538 @@
+import { getDb } from '../lib/db';
+import { transaction } from '../lib/sqlite';
+import { parseTimestampMs } from '../lib/recurrence';
+import { clampLimit, optionalString } from '../lib/validation';
+import { normalizeProjectId, resolveScope } from '../lib/scope';
+import {
+  deriveObservationFields,
+  ObservationKind,
+  ObservationScope,
+} from './observationStore';
+import {
+  extractDeterministicEntities,
+  extractAndLinkObservationEntities,
+} from '../learning/deterministicExtractor';
+
+const DEFAULT_REDERIVE_BATCH_SIZE = 200;
+const MAX_REDERIVE_BATCH_SIZE = 1000;
+const AUTO_EXTRACTOR_METADATA_JSON = '{"source":"deterministic_extractor"}';
+
+export interface RederiveOptions {
+  batchSize?: number;
+  cursor?: string | null;
+  includeArchive?: boolean;
+  scope?: ObservationScope | string | null;
+  projectId?: string | null;
+  dryRun?: boolean;
+}
+
+export interface RederiveResult {
+  processed_live: number;
+  updated_live: number;
+  processed_archive: number;
+  updated_archive: number;
+  pairs_assigned: number;
+  entities_relinked: number;
+  stale_edges_removed: number;
+  next_cursor: string | null;
+  done: boolean;
+  dry_run: boolean;
+}
+
+interface StoredObservationRow {
+  id: string;
+  scope: ObservationScope;
+  project_id: string | null;
+  user_id: string | null;
+  agent_id: string | null;
+  session_id: string | null;
+  kind: ObservationKind;
+  tool_name: string | null;
+  file_path: string | null;
+  input: string | null;
+  output: string | null;
+  condensed_text: string | null;
+  resolved_dates_json: string | null;
+  signal_tags: string | null;
+  pair_id: string | null;
+  turn_index: number | null;
+  event_at: string | null;
+  created_at: number;
+}
+
+interface SessionOrderRow {
+  id: string;
+  kind: ObservationKind;
+  event_at: string | null;
+  created_at: number;
+}
+
+interface ExistingMentionEdgeRow {
+  edge_id: string;
+  entity_id: string;
+  entity_type: string | null;
+  name: string | null;
+  metadata_json: string | null;
+}
+
+interface ParsedCursor {
+  phase: 'live' | 'archive';
+  afterId: string | null;
+}
+
+function makeSchemaInvalidError(message: string): Error {
+  const err = new Error(message);
+  (err as { code?: string }).code = 'SCHEMA_INVALID';
+  return err;
+}
+
+function parseCursor(rawCursor: string | null): ParsedCursor {
+  if (!rawCursor) {
+    return { phase: 'live', afterId: null };
+  }
+  if (rawCursor.startsWith('live:')) {
+    const afterId = rawCursor.slice('live:'.length);
+    return { phase: 'live', afterId: afterId === '' ? null : afterId };
+  }
+  if (rawCursor.startsWith('archive:')) {
+    const afterId = rawCursor.slice('archive:'.length);
+    return { phase: 'archive', afterId: afterId === '' ? null : afterId };
+  }
+  throw makeSchemaInvalidError("Invalid cursor format; expected 'live:<id>' or 'archive:<id>'");
+}
+
+function normalizedRowTimestampMs(row: { event_at: string | null; created_at: number }): number {
+  if (row.event_at !== null && row.event_at !== undefined) {
+    const parsed = parseTimestampMs(row.event_at);
+    if (parsed !== null) {
+      return parsed;
+    }
+  }
+  const createdMs = parseTimestampMs(row.created_at);
+  return createdMs ?? 0;
+}
+
+function computeSessionTurnAssignments(
+  sessionId: string,
+  rows: SessionOrderRow[]
+): Map<string, { turnIndex: number; pairId: string | null }> {
+  const sorted = [...rows].sort((a, b) => {
+    const tsDiff = normalizedRowTimestampMs(a) - normalizedRowTimestampMs(b);
+    if (tsDiff !== 0) return tsDiff;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+
+  const assignments = new Map<string, { turnIndex: number; pairId: string | null }>();
+  for (let i = 0; i < sorted.length; i++) {
+    assignments.set(sorted[i].id, { turnIndex: i, pairId: null });
+  }
+
+  for (let i = 0; i < sorted.length - 1; i++) {
+    if (sorted[i].kind === 'prompt' && sorted[i + 1].kind === 'response') {
+      const pairId = `pair_${sessionId}_${i}`;
+      assignments.set(sorted[i].id, { turnIndex: i, pairId });
+      assignments.set(sorted[i + 1].id, { turnIndex: i + 1, pairId });
+      i++;
+    }
+  }
+
+  return assignments;
+}
+
+function buildFilterClause(
+  scope: ObservationScope | null,
+  projectId: string | null
+): { conditions: string[]; params: unknown[] } {
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+
+  if (scope !== null) {
+    conditions.push('scope = ?');
+    params.push(scope);
+  }
+  if (projectId !== null) {
+    conditions.push('project_id = ?');
+    params.push(projectId);
+  }
+
+  return { conditions, params };
+}
+
+/**
+ * Batched, resumable, idempotent recomputation of derived observation fields
+ * (`condensed_text`, `resolved_dates_json`, `signal_tags`, `pair_id`, `turn_index`)
+ * across `observations` and (when `includeArchive !== false`) `observations_archive`,
+ * plus stale `'mentions'` entity-edge cleanup and deterministic entity re-linking
+ * on live `observations` only.
+ *
+ * Raw `input` and `output` are never modified (Rules 2 & 6).
+ */
+export function rederiveObservations(options?: RederiveOptions): RederiveResult {
+  const batchSize = clampLimit(
+    options?.batchSize,
+    DEFAULT_REDERIVE_BATCH_SIZE,
+    MAX_REDERIVE_BATCH_SIZE,
+    { nonPositiveFallback: 'min' }
+  );
+  const includeArchive = options?.includeArchive !== false;
+  const dryRun = Boolean(options?.dryRun);
+
+  const cursorStr = optionalString(options?.cursor, 'cursor');
+  const parsedCursor = parseCursor(cursorStr);
+
+  const rawScope = optionalString(options?.scope, 'scope');
+  const rawProjectId = optionalString(options?.projectId, 'project_id');
+
+  let filterScope: ObservationScope | null = null;
+  let filterProjectId: string | null = null;
+
+  if (rawScope !== null) {
+    if (rawScope !== 'project' && rawScope !== 'global' && rawScope !== 'unknown') {
+      throw makeSchemaInvalidError(
+        `Invalid scope '${rawScope}'. Must be 'project', 'global', or 'unknown'`
+      );
+    }
+    filterScope = rawScope;
+  }
+
+  if (rawProjectId !== null) {
+    if (filterScope !== null && filterScope !== 'project') {
+      throw makeSchemaInvalidError("project_id is only allowed when scope is 'project'");
+    }
+    const norm = normalizeProjectId(rawProjectId);
+    if (!norm.ok) {
+      throw makeSchemaInvalidError(norm.error);
+    }
+    filterScope = 'project';
+    filterProjectId = norm.projectId;
+  }
+
+  const db = getDb();
+  const baseFilter = buildFilterClause(filterScope, filterProjectId);
+
+  const fetchBatch = (
+    table: 'observations' | 'observations_archive',
+    afterId: string | null,
+    limit: number
+  ): StoredObservationRow[] => {
+    const conditions = [...baseFilter.conditions];
+    const params = [...baseFilter.params];
+    if (afterId !== null) {
+      conditions.push('id > ?');
+      params.push(afterId);
+    }
+    const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    params.push(limit);
+
+    return db
+      .prepare(
+        `SELECT id, scope, project_id, user_id, agent_id, session_id, kind,
+                tool_name, file_path, input, output,
+                condensed_text, resolved_dates_json, signal_tags,
+                pair_id, turn_index, event_at, created_at
+         FROM ${table}
+         ${whereSql}
+         ORDER BY id ASC
+         LIMIT ?`
+      )
+      .all(...params) as StoredObservationRow[];
+  };
+
+  const hasAnyArchiveRows = (): boolean => {
+    const whereSql =
+      baseFilter.conditions.length > 0 ? `WHERE ${baseFilter.conditions.join(' AND ')}` : '';
+    const row = db
+      .prepare(`SELECT id FROM observations_archive ${whereSql} ORDER BY id ASC LIMIT 1`)
+      .get(...baseFilter.params) as { id: string } | undefined;
+    return Boolean(row);
+  };
+
+  let liveBatch: StoredObservationRow[] = [];
+  let archiveBatch: StoredObservationRow[] = [];
+  let nextCursor: string | null = null;
+  let remaining = batchSize;
+
+  if (parsedCursor.phase === 'live') {
+    const fetchedLive = fetchBatch('observations', parsedCursor.afterId, remaining + 1);
+    if (fetchedLive.length > remaining) {
+      liveBatch = fetchedLive.slice(0, remaining);
+      nextCursor = `live:${liveBatch[liveBatch.length - 1].id}`;
+      remaining = 0;
+    } else {
+      liveBatch = fetchedLive;
+      remaining -= liveBatch.length;
+      if (includeArchive) {
+        if (remaining > 0) {
+          const fetchedArchive = fetchBatch('observations_archive', null, remaining + 1);
+          if (fetchedArchive.length > remaining) {
+            archiveBatch = fetchedArchive.slice(0, remaining);
+            nextCursor = `archive:${archiveBatch[archiveBatch.length - 1].id}`;
+          } else {
+            archiveBatch = fetchedArchive;
+            nextCursor = null;
+          }
+        } else if (hasAnyArchiveRows()) {
+          nextCursor = 'archive:';
+        }
+      }
+    }
+  } else if (includeArchive) {
+    const fetchedArchive = fetchBatch('observations_archive', parsedCursor.afterId, remaining + 1);
+    if (fetchedArchive.length > remaining) {
+      archiveBatch = fetchedArchive.slice(0, remaining);
+      nextCursor = `archive:${archiveBatch[archiveBatch.length - 1].id}`;
+    } else {
+      archiveBatch = fetchedArchive;
+      nextCursor = null;
+    }
+  }
+
+  let updatedLive = 0;
+  let updatedArchive = 0;
+  let entitiesRelinked = 0;
+  let staleEdgesRemoved = 0;
+  const assignedPairs = new Set<string>();
+
+  const sessionCache = new Map<string, Map<string, { turnIndex: number; pairId: string | null }>>();
+
+  const selectSessionLiveStmt = db.prepare(
+    `SELECT id, kind, event_at, created_at
+     FROM observations
+     WHERE session_id = ? AND scope = ? AND project_id IS ?`
+  );
+  const selectSessionArchiveStmt = db.prepare(
+    `SELECT id, kind, event_at, created_at
+     FROM observations_archive
+     WHERE session_id = ? AND scope = ? AND project_id IS ?`
+  );
+
+  const getSessionAssignment = (
+    table: 'observations' | 'observations_archive',
+    row: StoredObservationRow
+  ): { turnIndex: number | null; pairId: string | null } => {
+    if (!row.session_id) {
+      return { turnIndex: null, pairId: null };
+    }
+    const cacheKey = `${table}\0${row.scope}\0${row.project_id ?? ''}\0${row.session_id}`;
+    let assignments = sessionCache.get(cacheKey);
+    if (!assignments) {
+      const stmt = table === 'observations' ? selectSessionLiveStmt : selectSessionArchiveStmt;
+      const sessionRows = stmt.all(
+        row.session_id,
+        row.scope,
+        row.project_id
+      ) as SessionOrderRow[];
+      assignments = computeSessionTurnAssignments(row.session_id, sessionRows);
+      sessionCache.set(cacheKey, assignments);
+    }
+    return assignments.get(row.id) ?? { turnIndex: null, pairId: null };
+  };
+
+  const updateLiveStmt = db.prepare(
+    `UPDATE observations
+     SET condensed_text = ?,
+         resolved_dates_json = ?,
+         signal_tags = ?,
+         pair_id = ?,
+         turn_index = ?
+     WHERE id = ?`
+  );
+
+  const updateArchiveStmt = db.prepare(
+    `UPDATE observations_archive
+     SET condensed_text = ?,
+         resolved_dates_json = ?,
+         signal_tags = ?,
+         pair_id = ?,
+         turn_index = ?
+     WHERE id = ?`
+  );
+
+  const existingMentionEdgesStmt = db.prepare(
+    `SELECT ee.id AS edge_id,
+            ee.source_id AS entity_id,
+            e.entity_type,
+            e.name,
+            e.metadata_json
+     FROM entity_edges ee
+     LEFT JOIN entities e ON e.id = ee.source_id
+     WHERE ee.source_type = 'entity'
+       AND ee.target_type = 'observation'
+       AND ee.target_id = ?
+       AND ee.relation = 'mentions'`
+  );
+
+  const deleteEdgeStmt = db.prepare(`DELETE FROM entity_edges WHERE id = ?`);
+  const pruneOrphanAutoEntityStmt = db.prepare(
+    `DELETE FROM entities
+     WHERE id = ?
+       AND metadata_json = ?
+       AND NOT EXISTS (
+         SELECT 1 FROM entity_edges
+         WHERE source_id = entities.id OR target_id = entities.id
+       )`
+  );
+
+  const processBatch = () => {
+    for (const row of liveBatch) {
+      const derived = deriveObservationFields({
+        kind: row.kind,
+        toolName: row.tool_name,
+        filePath: row.file_path,
+        input: row.input,
+        output: row.output,
+        eventAt: row.event_at,
+        createdAt: row.created_at,
+      });
+      const { turnIndex: desiredTurnIndex, pairId: desiredPairId } = getSessionAssignment(
+        'observations',
+        row
+      );
+
+      const columnsChanged =
+        row.condensed_text !== derived.condensedText ||
+        row.resolved_dates_json !== derived.resolvedDatesJson ||
+        row.signal_tags !== derived.signalTagsJson ||
+        row.pair_id !== desiredPairId ||
+        row.turn_index !== desiredTurnIndex;
+
+      if (columnsChanged) {
+        updatedLive++;
+        if (desiredPairId !== null && row.pair_id !== desiredPairId) {
+          assignedPairs.add(`live:${desiredPairId}`);
+        }
+        if (!dryRun) {
+          updateLiveStmt.run(
+            derived.condensedText,
+            derived.resolvedDatesJson,
+            derived.signalTagsJson,
+            desiredPairId,
+            desiredTurnIndex,
+            row.id
+          );
+        }
+      }
+
+      // Live observations only: diff stale 'mentions' edges & re-link current deterministic entities
+      const scoped = resolveScope(row.scope, row.project_id);
+      const extracted = scoped.ok
+        ? extractDeterministicEntities({
+            kind: row.kind,
+            filePath: row.file_path,
+            input: row.input,
+            output: row.output,
+          })
+        : [];
+      const desiredEntityKeys = new Set(
+        extracted.map((e) => `${e.entity_type}\0${e.name.toLowerCase()}`)
+      );
+
+      const existingEdges = existingMentionEdgesStmt.all(row.id) as ExistingMentionEdgeRow[];
+      const keptKeys = new Set<string>();
+      const staleEdges: ExistingMentionEdgeRow[] = [];
+
+      for (const edge of existingEdges) {
+        if (edge.entity_type && edge.name) {
+          const key = `${edge.entity_type}\0${edge.name.toLowerCase()}`;
+          if (desiredEntityKeys.has(key)) {
+            keptKeys.add(key);
+            continue;
+          }
+        }
+        staleEdges.push(edge);
+      }
+
+      const missingCount = extracted.filter(
+        (e) => !keptKeys.has(`${e.entity_type}\0${e.name.toLowerCase()}`)
+      ).length;
+
+      if (staleEdges.length > 0) {
+        staleEdgesRemoved += staleEdges.length;
+        if (!dryRun) {
+          for (const stale of staleEdges) {
+            deleteEdgeStmt.run(stale.edge_id);
+            if (stale.metadata_json === AUTO_EXTRACTOR_METADATA_JSON) {
+              pruneOrphanAutoEntityStmt.run(stale.entity_id, AUTO_EXTRACTOR_METADATA_JSON);
+            }
+          }
+        }
+      }
+
+      if (missingCount > 0) {
+        entitiesRelinked += missingCount;
+        if (!dryRun) {
+          extractAndLinkObservationEntities(db, {
+            id: row.id,
+            scope: row.scope,
+            project_id: row.project_id,
+            user_id: row.user_id,
+            agent_id: row.agent_id,
+            kind: row.kind,
+            file_path: row.file_path,
+            input: row.input,
+            output: row.output,
+          });
+        }
+      }
+    }
+
+    for (const row of archiveBatch) {
+      const derived = deriveObservationFields({
+        kind: row.kind,
+        toolName: row.tool_name,
+        filePath: row.file_path,
+        input: row.input,
+        output: row.output,
+        eventAt: row.event_at,
+        createdAt: row.created_at,
+      });
+      const { turnIndex: desiredTurnIndex, pairId: desiredPairId } = getSessionAssignment(
+        'observations_archive',
+        row
+      );
+
+      const columnsChanged =
+        row.condensed_text !== derived.condensedText ||
+        row.resolved_dates_json !== derived.resolvedDatesJson ||
+        row.signal_tags !== derived.signalTagsJson ||
+        row.pair_id !== desiredPairId ||
+        row.turn_index !== desiredTurnIndex;
+
+      if (columnsChanged) {
+        updatedArchive++;
+        if (desiredPairId !== null && row.pair_id !== desiredPairId) {
+          assignedPairs.add(`archive:${desiredPairId}`);
+        }
+        if (!dryRun) {
+          updateArchiveStmt.run(
+            derived.condensedText,
+            derived.resolvedDatesJson,
+            derived.signalTagsJson,
+            desiredPairId,
+            desiredTurnIndex,
+            row.id
+          );
+        }
+      }
+    }
+  };
+
+  if (dryRun) {
+    processBatch();
+  } else {
+    transaction(db, processBatch)();
+  }
+
+  return {
+    processed_live: liveBatch.length,
+    updated_live: updatedLive,
+    processed_archive: archiveBatch.length,
+    updated_archive: updatedArchive,
+    pairs_assigned: assignedPairs.size,
+    entities_relinked: entitiesRelinked,
+    stale_edges_removed: staleEdgesRemoved,
+    next_cursor: nextCursor,
+    done: nextCursor === null,
+    dry_run: dryRun,
+  };
+}
