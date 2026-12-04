@@ -9,7 +9,7 @@ import {
 } from '../lib/condenser';
 import { logger } from '../lib/logger';
 import { decomposeQuery } from '../lib/queryDecompose';
-import { normalizeUtcIso, parseTimestampMs } from '../lib/recurrence';
+import { formatUtcDatePrefix, normalizeUtcIso, parseTimestampMs } from '../lib/recurrence';
 import { detectQuerySignalIntent } from '../lib/signalTags';
 import {
   DEFAULT_MAX_FTS_QUERY_CHARS,
@@ -40,6 +40,7 @@ import {
   normalizeProjectId,
   type MatchTier,
 } from '../lib/scope';
+import { extractDeterministicEntities } from './deterministicExtractor';
 import { deserializeEmbeddingFloat32, embedQuery, resolveEmbedderRecipe } from './embedding';
 import { isRerankerAvailable, rerankPassages } from './rerank';
 import { verifyOrCreateStoreMeta } from './storeMeta';
@@ -53,6 +54,7 @@ import type {
   SearchStageTimingsMs,
   SearchSummarySource,
   SnippetMode,
+  TimelineCluster,
 } from './types';
 
 export type QueryKindIntent = 'assistant' | 'tool' | 'general';
@@ -182,6 +184,11 @@ const SESSION_NEIGHBOR_DIST_DECAY = 0.2; // Distance decay: 1 / (1 + decay * tur
 const RRF_SESSION_NEIGHBOR_WEIGHT = 0.65; // Auxiliary session-sibling rank weight in hybrid RRF
 const BM25_ONLY_SESSION_NEIGHBOR_WEIGHT = 0.35; // Session-sibling boost in BM25-only mode
 const PARTNER_PREVIEW_MAX_CHARS = 160; // Condensed 1-line partner preview char cap
+
+// -- Chronological timeline clustering (A8 / #13) -----------------------------
+const TIMELINE_MIN_DISTINCT_DATES = 2; // Minimum distinct UTC calendar dates required to form a cluster
+const TIMELINE_MAX_ENTITY_DF_RATIO = 0.75; // Suppress catch-all non-file_path entities appearing in >75% of results
+const TIMELINE_RESULT_DF_MIN_OBS = 6; // Apply result-set DF suppression only when >=6 observation results are present
 
 // -- Observation information-density damping (penalizes verbose boilerplate) --
 const DENSITY_MIN_BODY_CHARS = 800; // Short observations are never damped
@@ -3968,6 +3975,378 @@ function postProcessSearchResults(
   return { results: finalResults, tokensUsed, truncatedByBudget };
 }
 
+function timelineEntityTypeRank(entityType: string | undefined, isFilePath: boolean): number {
+  if (isFilePath) return 0;
+  if (entityType === 'document') return 1;
+  if (entityType === 'tool') return 2;
+  if (entityType === 'topic') return 3;
+  return 4;
+}
+
+/**
+ * Stage 5 (additive): Group observation results that share >=1 high-IDF entity (or file_path)
+ * across >=2 distinct UTC calendar dates into chronological timeline clusters.
+ * Strictly observations-only (never clusters notes, trajectories, or summaries) and never reorders results.
+ */
+export function clusterResultTimelines(
+  db: ReturnType<typeof getDb>,
+  results: SearchResultItem[]
+): TimelineCluster[] | undefined {
+  const obsItems = results.filter((r) => r.record_type === 'observation');
+  if (obsItems.length < TIMELINE_MIN_DISTINCT_DATES) {
+    return undefined;
+  }
+
+  interface DatedObs {
+    item: SearchResultItem;
+    tsMs: number;
+    dateStr: string;
+  }
+
+  const validObs: DatedObs[] = [];
+  const allDistinctDates = new Set<string>();
+  for (const item of obsItems) {
+    const rawTs =
+      typeof item.record?.event_at === 'string' && item.record.event_at.trim() !== ''
+        ? item.record.event_at
+        : item.record?.created_at;
+    const tsMs = parseTimestampMs(rawTs);
+    const dateStr = formatUtcDatePrefix(rawTs);
+    if (tsMs === null || dateStr === null) continue;
+    validObs.push({ item, tsMs, dateStr });
+    allDistinctDates.add(dateStr);
+  }
+
+  if (
+    validObs.length < TIMELINE_MIN_DISTINCT_DATES ||
+    allDistinctDates.size < TIMELINE_MIN_DISTINCT_DATES
+  ) {
+    return undefined;
+  }
+
+  // 1. One batched SQLite query for stored entity_edges ('mentions') on the observation result IDs
+  const obsIds = validObs.map((o) => o.item.id);
+  const obsPlaceholders = obsIds.map(() => '?').join(',');
+  const storedEdgeRows = db
+    .prepare(
+      `
+      SELECT ee.target_id AS obs_id, e.id AS entity_id, e.name AS entity_name, e.entity_type AS entity_type
+      FROM entity_edges ee
+      JOIN entities e ON e.id = ee.source_id
+      WHERE ee.source_type = 'entity'
+        AND ee.target_type = 'observation'
+        AND ee.relation = 'mentions'
+        AND ee.target_id IN (${obsPlaceholders})
+      UNION ALL
+      SELECT ee.source_id AS obs_id, e.id AS entity_id, e.name AS entity_name, e.entity_type AS entity_type
+      FROM entity_edges ee
+      JOIN entities e ON e.id = ee.target_id
+      WHERE ee.source_type = 'observation'
+        AND ee.target_type = 'entity'
+        AND ee.relation = 'mentions'
+        AND ee.source_id IN (${obsPlaceholders})
+      `
+    )
+    .all(...obsIds, ...obsIds) as Array<{
+    obs_id: string;
+    entity_id: string;
+    entity_name: string;
+    entity_type: string | null;
+  }>;
+
+  const storedByObsId = new Map<
+    string,
+    Array<{ entityId: string; name: string; entityType: string | undefined }>
+  >();
+  for (const row of storedEdgeRows) {
+    const name = typeof row.entity_name === 'string' ? row.entity_name.trim() : '';
+    if (!name) continue;
+    let list = storedByObsId.get(row.obs_id);
+    if (!list) {
+      list = [];
+      storedByObsId.set(row.obs_id, list);
+    }
+    list.push({
+      entityId: row.entity_id,
+      name,
+      entityType: typeof row.entity_type === 'string' && row.entity_type ? row.entity_type : undefined,
+    });
+  }
+
+  // For observations without stored edges whose payload fields were stripped in compact snippet mode,
+  // hydrate raw input/output in one batched PK lookup so fallback extraction matches ingest extraction.
+  const fallbackNeedTextIds: string[] = [];
+  for (const obs of validObs) {
+    if (
+      !storedByObsId.has(obs.item.id) &&
+      obs.item.record?.input === undefined &&
+      obs.item.record?.output === undefined
+    ) {
+      fallbackNeedTextIds.push(obs.item.id);
+    }
+  }
+  const hydratedTextById = new Map<string, { input: string | null; output: string | null }>();
+  if (fallbackNeedTextIds.length > 0) {
+    const textPlaceholders = fallbackNeedTextIds.map(() => '?').join(',');
+    const textRows = db
+      .prepare(`SELECT id, input, output FROM observations WHERE id IN (${textPlaceholders})`)
+      .all(...fallbackNeedTextIds) as Array<{
+      id: string;
+      input: string | null;
+      output: string | null;
+    }>;
+    for (const row of textRows) {
+      hydratedTextById.set(row.id, { input: row.input, output: row.output });
+    }
+  }
+
+  // 2. Build inverted index: normalized entity key -> candidate cluster
+  interface CandidateGroup {
+    key: string;
+    name: string;
+    entityType: string | undefined;
+    isFilePath: boolean;
+    entityIds: Set<string>;
+    members: DatedObs[];
+    memberIds: Set<string>;
+    distinctDates: Set<string>;
+    corpusDegree: number | undefined;
+  }
+
+  const groupsByKey = new Map<string, CandidateGroup>();
+
+  const registerEntityForObs = (
+    obs: DatedObs,
+    rawName: string,
+    entityType: string | undefined,
+    isFilePath: boolean,
+    entityId?: string
+  ) => {
+    const name = rawName.trim();
+    if (!name) return;
+    const key = name.toLowerCase();
+    let group = groupsByKey.get(key);
+    if (!group) {
+      group = {
+        key,
+        name,
+        entityType,
+        isFilePath,
+        entityIds: new Set<string>(),
+        members: [],
+        memberIds: new Set<string>(),
+        distinctDates: new Set<string>(),
+        corpusDegree: undefined,
+      };
+      groupsByKey.set(key, group);
+    } else {
+      if (isFilePath) {
+        group.isFilePath = true;
+        group.entityType = 'document';
+      } else if (
+        entityType &&
+        timelineEntityTypeRank(entityType, false) < timelineEntityTypeRank(group.entityType, false)
+      ) {
+        group.entityType = entityType;
+      }
+    }
+    if (entityId) {
+      group.entityIds.add(entityId);
+    }
+    if (!group.memberIds.has(obs.item.id)) {
+      group.memberIds.add(obs.item.id);
+      group.members.push(obs);
+      group.distinctDates.add(obs.dateStr);
+    }
+  };
+
+  for (const obs of validObs) {
+    // Always include explicit file_path as a high-signal document entity key
+    if (typeof obs.item.record?.file_path === 'string' && obs.item.record.file_path.trim() !== '') {
+      const normalizedPath = obs.item.record.file_path.trim().replace(/^\.\//, '');
+      if (normalizedPath.length >= 2) {
+        registerEntityForObs(obs, normalizedPath, 'document', true);
+      }
+    }
+
+    const stored = storedByObsId.get(obs.item.id);
+    if (stored && stored.length > 0) {
+      for (const ent of stored) {
+        registerEntityForObs(obs, ent.name, ent.entityType, false, ent.entityId);
+      }
+    } else {
+      const hydrated = hydratedTextById.get(obs.item.id);
+      const rawInput =
+        obs.item.record?.input !== undefined
+          ? obs.item.record.input
+          : hydrated !== undefined
+            ? hydrated.input
+            : obs.item.snippet ?? null;
+      const rawOutput =
+        obs.item.record?.output !== undefined
+          ? obs.item.record.output
+          : hydrated !== undefined
+            ? hydrated.output
+            : null;
+      const extracted = extractDeterministicEntities({
+        kind: typeof obs.item.record?.kind === 'string' ? obs.item.record.kind : undefined,
+        filePath: typeof obs.item.record?.file_path === 'string' ? obs.item.record.file_path : null,
+        input: typeof rawInput === 'string' ? rawInput : null,
+        output: typeof rawOutput === 'string' ? rawOutput : null,
+      });
+      for (const ent of extracted) {
+        registerEntityForObs(obs, ent.name, ent.entity_type, false);
+      }
+    }
+  }
+
+  // 3. Filter to groups spanning >=2 distinct calendar dates
+  let candidates = Array.from(groupsByKey.values()).filter(
+    (g) => g.members.length >= 2 && g.distinctDates.size >= TIMELINE_MIN_DISTINCT_DATES
+  );
+  if (candidates.length === 0) {
+    return undefined;
+  }
+
+  // 4. High-IDF / stop-entity suppression (corpus-level via STOP_ENTITY_MAX_RATIO + result-set DF cap)
+  const candidateEntityIds = new Set<string>();
+  for (const g of candidates) {
+    for (const eid of g.entityIds) {
+      candidateEntityIds.add(eid);
+    }
+  }
+
+  const degreeByEntityId = new Map<string, number>();
+  if (candidateEntityIds.size > 0) {
+    const eids = Array.from(candidateEntityIds);
+    const eidPlaceholders = eids.map(() => '?').join(',');
+    const degreeRows = db
+      .prepare(
+        `
+        SELECT seed_id, COUNT(DISTINCT neighbor_id) AS degree
+        FROM (
+          SELECT source_id AS seed_id, target_id AS neighbor_id
+          FROM entity_edges
+          WHERE source_id IN (${eidPlaceholders}) AND target_type = 'observation' AND relation = 'mentions'
+          UNION ALL
+          SELECT target_id AS seed_id, source_id AS neighbor_id
+          FROM entity_edges
+          WHERE target_id IN (${eidPlaceholders}) AND source_type = 'observation' AND relation = 'mentions'
+        )
+        GROUP BY seed_id
+        `
+      )
+      .all(...eids, ...eids) as Array<{ seed_id: string; degree: number }>;
+
+    let maxDegree = 0;
+    for (const row of degreeRows) {
+      degreeByEntityId.set(row.seed_id, row.degree);
+      if (row.degree > maxDegree) maxDegree = row.degree;
+    }
+
+    for (const g of candidates) {
+      let groupDeg: number | undefined;
+      for (const eid of g.entityIds) {
+        const d = degreeByEntityId.get(eid);
+        if (d !== undefined) {
+          groupDeg = groupDeg === undefined ? d : Math.max(groupDeg, d);
+        }
+      }
+      g.corpusDegree = groupDeg;
+    }
+
+    const minPrunableDegree = STOP_ENTITY_MIN_CORPUS * STOP_ENTITY_MAX_RATIO;
+    if (maxDegree > minPrunableDegree) {
+      const obsCountRow = db.prepare(`SELECT COUNT(*) AS cnt FROM observations`).get() as
+        | { cnt: number }
+        | undefined;
+      const obsCorpusCount = obsCountRow?.cnt ?? 0;
+      if (obsCorpusCount >= STOP_ENTITY_MIN_CORPUS) {
+        const maxAllowedDegree = obsCorpusCount * STOP_ENTITY_MAX_RATIO;
+        candidates = candidates.filter(
+          (g) => g.isFilePath || g.corpusDegree === undefined || g.corpusDegree <= maxAllowedDegree
+        );
+      }
+    }
+  }
+
+  if (validObs.length >= TIMELINE_RESULT_DF_MIN_OBS) {
+    candidates = candidates.filter(
+      (g) => g.isFilePath || g.members.length / validObs.length <= TIMELINE_MAX_ENTITY_DF_RATIO
+    );
+  }
+
+  if (candidates.length === 0) {
+    return undefined;
+  }
+
+  // 5. Sort each cluster's members chronologically (ASC) and sort clusters by specificity (most specific first)
+  for (const g of candidates) {
+    g.members.sort((a, b) => a.tsMs - b.tsMs || a.item.id.localeCompare(b.item.id));
+  }
+
+  candidates.sort((a, b) => {
+    // Lowest frequency in results (highest IDF) first
+    if (a.members.length !== b.members.length) {
+      return a.members.length - b.members.length;
+    }
+    // Entity type specificity: file_path > document > tool > topic
+    const rankDiff =
+      timelineEntityTypeRank(a.entityType, a.isFilePath) -
+      timelineEntityTypeRank(b.entityType, b.isFilePath);
+    if (rankDiff !== 0) {
+      return rankDiff;
+    }
+    // Lower corpus degree (higher corpus IDF) first
+    const degA = a.corpusDegree ?? Number.MAX_SAFE_INTEGER;
+    const degB = b.corpusDegree ?? Number.MAX_SAFE_INTEGER;
+    if (degA !== degB) {
+      return degA - degB;
+    }
+    // More distinct dates first
+    if (a.distinctDates.size !== b.distinctDates.size) {
+      return b.distinctDates.size - a.distinctDates.size;
+    }
+    return a.key.localeCompare(b.key);
+  });
+
+  // 6. Attach timeline_group for the single most specific cluster per observation & build SearchResponse.timeline_clusters
+  const timelineClusters: TimelineCluster[] = [];
+  for (const g of candidates) {
+    const total = g.members.length;
+    const recordIds: string[] = [];
+    const orderedDates: string[] = [];
+    const seenDates = new Set<string>();
+
+    for (let i = 0; i < total; i++) {
+      const m = g.members[i];
+      recordIds.push(m.item.id);
+      if (!seenDates.has(m.dateStr)) {
+        seenDates.add(m.dateStr);
+        orderedDates.push(m.dateStr);
+      }
+      if (m.item.timeline_group === undefined) {
+        m.item.timeline_group = {
+          entity: g.name,
+          position: i + 1,
+          total,
+          is_latest_mention: i + 1 === total,
+        };
+      }
+    }
+
+    timelineClusters.push({
+      entity: g.name,
+      ...(g.entityType ? { entity_type: g.entityType } : {}),
+      record_ids: recordIds,
+      dates: orderedDates,
+      latest_record_id: recordIds[recordIds.length - 1],
+    });
+  }
+
+  return timelineClusters.length > 0 ? timelineClusters : undefined;
+}
+
 export async function hybridSearch(params: SearchRequest): Promise<SearchResponse> {
   const tTotal = performance.now();
   const timings = createEmptyTimings();
@@ -4024,6 +4403,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
 
   const tPost = performance.now();
   const postProcessed = postProcessSearchResults(db, parsed, gathered, reranked);
+  const timelineClusters = clusterResultTimelines(db, postProcessed.results);
   timings.post_process = roundMs(performance.now() - tPost);
 
   timings.total = roundMs(performance.now() - tTotal);
@@ -4039,6 +4419,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
           truncated_by_budget: postProcessed.truncatedByBudget,
         }
       : {}),
+    ...(timelineClusters ? { timeline_clusters: timelineClusters } : {}),
     timings_ms: timings,
   };
 }

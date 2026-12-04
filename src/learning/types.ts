@@ -114,6 +114,22 @@ export interface SearchSummarySource {
   preview?: string | null;
 }
 
+export interface TimelineGroupMeta {
+  entity: string;
+  position: number;
+  total: number;
+  is_latest_mention: boolean;
+}
+
+export interface TimelineCluster {
+  entity: string;
+  entity_type?: string;
+  record_ids: string[];
+  /** Distinct UTC calendar dates (`YYYY-MM-DD`) spanned by this cluster, sorted chronologically ASC. */
+  dates: string[];
+  latest_record_id: string;
+}
+
 export interface SearchResultItem {
   id: string;
   record_type: MemoryRecordType;
@@ -124,6 +140,8 @@ export interface SearchResultItem {
   snippet?: string;
   /** Condensed 1-line preview of the deduplicated prompt/response partner sharing the same pair_id. */
   partner_preview?: string;
+  /** Deterministic chronological position within the most specific multi-date observation timeline cluster. */
+  timeline_group?: TimelineGroupMeta;
   record: Record<string, any>;
   sources?: SearchSummarySource[];
   sources_total?: number;
@@ -170,6 +188,8 @@ export interface SearchResponse {
   tokens_used?: number;
   /** True when at least one formatted result was skipped due to `max_tokens` (present whenever `max_tokens` is active). */
   truncated_by_budget?: boolean;
+  /** Chronological timeline clusters of observations sharing a high-IDF entity (or file_path) across >=2 distinct dates. */
+  timeline_clusters?: TimelineCluster[];
   /** Per-stage latency breakdown in milliseconds. */
   timings_ms?: SearchStageTimingsMs;
 }
