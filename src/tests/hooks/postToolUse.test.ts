@@ -79,6 +79,63 @@ describe('postToolUse hook output bounding', () => {
     expect(captured[1].body.output.length).toBeLessThan(FAILURE_OUTPUT_TAIL_CHARS + 64);
   });
 
+  it('stamps event_at at capture time and keeps it through a spool flush', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const os = require('os');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { flushSpool } = require('../../lib/spool');
+
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'nb-hook-event-at-'));
+    const origBrainHome = process.env.BRAIN_HOME;
+    process.env.BRAIN_HOME = tmpHome;
+    const capturedAt = new Date('2026-11-30T09:15:00.000Z');
+    try {
+      const sent: any[] = [];
+      await runPostToolUse(
+        { tool_name: 'Bash', tool_input: { command: 'ls' }, tool_response: 'ok', session_id: 'sess-live' },
+        {
+          apiUrl: 'http://127.0.0.1:3737',
+          projectId: 'neuralbrain',
+          now: () => capturedAt,
+          fetchFn: async (_url: string, init: any) => {
+            sent.push(JSON.parse(init.body));
+            return { ok: true, status: 200 };
+          },
+        }
+      );
+      expect(sent[0].event_at).toBe('2026-11-30T09:15:00.000Z');
+
+      // Service down: the payload is spooled and flushed later with its original time.
+      await runPostToolUse(
+        { tool_name: 'Bash', tool_input: { command: 'pwd' }, tool_response: 'ok', session_id: 'sess-down' },
+        {
+          apiUrl: 'http://127.0.0.1:3737',
+          projectId: 'neuralbrain',
+          now: () => capturedAt,
+          fetchFn: async () => {
+            throw new Error('ECONNREFUSED');
+          },
+        }
+      );
+      const flushed: any[] = [];
+      const result = await flushSpool(async (_endpoint: string, payload: any) => {
+        flushed.push(payload);
+        return true;
+      });
+      expect(result.flushed).toBe(1);
+      expect(flushed[0].session_id).toBe('sess-down');
+      expect(flushed[0].event_at).toBe('2026-11-30T09:15:00.000Z');
+    } finally {
+      if (origBrainHome === undefined) delete process.env.BRAIN_HOME;
+      else process.env.BRAIN_HOME = origBrainHome;
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
   it('skips brain_*, memory_*, and noisy bookkeeping tools', () => {
     expect(shouldSkipTool('brain_search')).toBe(true);
     expect(shouldSkipTool('mcp__agentmemory__memory_recall')).toBe(true);

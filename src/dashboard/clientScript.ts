@@ -45,6 +45,345 @@ export const dashboardJs = `
   let isBootstrapRequired = false;
   let isSessionAuthenticated = false;
   let sessionKeyName = '';
+  let authRequiredFlag = true;
+
+  // Real-time SSE Live Feed state
+  const MAX_LIVE_FEED_ROWS = 100;
+  const LIVE_DEBOUNCE_MS = 400;
+  const LIVE_MAX_WAIT_MS = 2000;
+  const LIVE_RECONNECT_BASE_MS = 1500;
+  const LIVE_RECONNECT_MAX_MS = 30000;
+  const LIVE_DISCONNECT_FALLBACK_MS = 30000;
+  let liveEventSource = null;
+  let liveFeedDebounceTimer = null;
+  let liveFeedMaxWaitTimer = null;
+  let liveFeedTimeTimer = null;
+  let shouldMaintainLiveFeed = false;
+  let liveReconnectTimer = null;
+  let liveReconnectAttempt = 0;
+  let liveFallbackTimer = null;
+  const pendingLiveDomains = new Set();
+  const liveFeedEvents = [];
+  const liveFeedSeenSeqs = new Set();
+
+  function formatRelativeAge(isoStr) {
+    if (!isoStr) return 'now';
+    const ms = Date.parse(isoStr);
+    if (Number.isNaN(ms)) return 'now';
+    const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (sec < 45) return 'just now';
+    if (sec < 3600) return Math.floor(sec / 60) + 'm ago';
+    if (sec < 86400) return Math.floor(sec / 3600) + 'h ago';
+    return Math.floor(sec / 86400) + 'd ago';
+  }
+
+  function setLiveFeedStatus(label, variant) {
+    const badge = document.getElementById('liveFeedStatusBadge');
+    if (!badge) return;
+    const safeVariant = ['emerald', 'amber', 'rose', 'subtle'].includes(variant) ? variant : 'subtle';
+    badge.className = 'badge badge-' + safeVariant + ' badge-mono live-feed-status-badge';
+    badge.replaceChildren(
+      el('span', { className: 'badge-dot' }),
+      'LIVE: ' + label
+    );
+  }
+
+  function buildLiveFeedRow(ev) {
+    const safeVariant = ['emerald', 'amber', 'rose', 'neutral'].includes(ev.variant) ? ev.variant : 'neutral';
+    const catText = String(ev.category || 'EVENT').toUpperCase();
+    const msgText = String(ev.message || '');
+    const tsIso = String(ev.timestamp || '');
+    return el(
+      'div',
+      { className: 'live-feed-row', 'data-seq': String(ev.seq || 0) },
+      el('span', { className: 'live-feed-badge live-feed-badge-' + safeVariant }, catText),
+      el('span', { className: 'live-feed-msg', title: msgText, textContent: msgText }),
+      el('span', { className: 'live-feed-time', 'data-ts': tsIso, title: tsIso }, formatRelativeAge(tsIso))
+    );
+  }
+
+  function renderLiveFeed() {
+    const listEl = document.getElementById('liveFeedList');
+    if (!listEl) return;
+    listEl.replaceChildren();
+    if (liveFeedEvents.length === 0) {
+      listEl.appendChild(
+        el('div', { className: 'live-feed-empty' }, 'Waiting for live events...')
+      );
+      return;
+    }
+    for (const ev of liveFeedEvents) {
+      listEl.appendChild(buildLiveFeedRow(ev));
+    }
+  }
+
+  function updateLiveFeedTimestamps() {
+    const nodes = document.querySelectorAll('#liveFeedList .live-feed-time[data-ts]');
+    nodes.forEach((node) => {
+      const ts = node.getAttribute('data-ts');
+      if (ts) node.textContent = formatRelativeAge(ts);
+    });
+  }
+
+  function invalidateCacheForDomain(domain) {
+    swrCache.stats = null;
+    if (domain === 'notes') {
+      swrCache.notes.clear();
+    } else if (domain === 'sessions') {
+      swrCache.sessions.clear();
+    } else if (domain === 'actions') {
+      swrCache.actions.clear();
+    } else if (domain === 'trajectories') {
+      swrCache.trajectories = null;
+    } else if (domain === 'observations') {
+      swrCache.observations = null;
+    } else if (domain === 'summaries') {
+      swrCache.summaries = null;
+    } else if (domain === 'graph') {
+      swrCache.graph.clear();
+    }
+  }
+
+  function shouldRefreshActiveTabForDomains(domains) {
+    if (!domains || domains.size === 0) return false;
+    if (activeTab === 'overview' || activeTab === 'search') return false;
+    if (activeTab === 'notes') return domains.has('notes');
+    if (activeTab === 'shortTerm') return domains.has('sessions') || domains.has('actions');
+    if (activeTab === 'trajectories') {
+      return domains.has('observations') || domains.has('trajectories') || domains.has('summaries');
+    }
+    if (activeTab === 'graph') return domains.has('graph');
+    if (activeTab === 'conformance') return domains.has('dead_letters') || domains.has('observations');
+    return false;
+  }
+
+  function flushLiveRefresh() {
+    if (liveFeedDebounceTimer) {
+      clearTimeout(liveFeedDebounceTimer);
+      liveFeedDebounceTimer = null;
+    }
+    if (liveFeedMaxWaitTimer) {
+      clearTimeout(liveFeedMaxWaitTimer);
+      liveFeedMaxWaitTimer = null;
+    }
+    const flushedDomains = new Set(pendingLiveDomains);
+    pendingLiveDomains.clear();
+    fetchStats();
+    if (shouldRefreshActiveTabForDomains(flushedDomains)) {
+      refreshActiveTab();
+    }
+  }
+
+  function scheduleLiveDebouncedRefresh(domain) {
+    if (typeof domain === 'string' && domain) {
+      pendingLiveDomains.add(domain);
+    }
+    if (liveFeedDebounceTimer) {
+      clearTimeout(liveFeedDebounceTimer);
+    }
+    liveFeedDebounceTimer = setTimeout(flushLiveRefresh, LIVE_DEBOUNCE_MS);
+    if (liveFeedMaxWaitTimer === null) {
+      liveFeedMaxWaitTimer = setTimeout(flushLiveRefresh, LIVE_MAX_WAIT_MS);
+    }
+  }
+
+  function clearLiveRecoveryTimers() {
+    liveReconnectAttempt = 0;
+    if (liveReconnectTimer) {
+      clearTimeout(liveReconnectTimer);
+      liveReconnectTimer = null;
+    }
+    if (liveFallbackTimer) {
+      clearInterval(liveFallbackTimer);
+      liveFallbackTimer = null;
+    }
+  }
+
+  function disconnectLiveFeed() {
+    shouldMaintainLiveFeed = false;
+    if (liveEventSource) {
+      try {
+        liveEventSource.close();
+      } catch {
+        // ignore close errors
+      }
+      liveEventSource = null;
+    }
+    if (liveFeedDebounceTimer) {
+      clearTimeout(liveFeedDebounceTimer);
+      liveFeedDebounceTimer = null;
+    }
+    if (liveFeedMaxWaitTimer) {
+      clearTimeout(liveFeedMaxWaitTimer);
+      liveFeedMaxWaitTimer = null;
+    }
+    clearLiveRecoveryTimers();
+    pendingLiveDomains.clear();
+    setLiveFeedStatus('paused', 'subtle');
+  }
+
+  function connectLiveFeed() {
+    shouldMaintainLiveFeed = true;
+    if (typeof EventSource !== 'function') {
+      setLiveFeedStatus('paused', 'subtle');
+      return;
+    }
+    if (liveEventSource && liveEventSource.readyState !== 2) {
+      return;
+    }
+    if (liveReconnectTimer) {
+      clearTimeout(liveReconnectTimer);
+      liveReconnectTimer = null;
+    }
+
+    setLiveFeedStatus('connecting', 'subtle');
+    const es = new EventSource('/dashboard/api/events');
+    liveEventSource = es;
+
+    es.addEventListener('open', () => {
+      if (liveEventSource !== es) return;
+      clearLiveRecoveryTimers();
+      setLiveFeedStatus('connected', 'emerald');
+    });
+
+    es.addEventListener('snapshot', (e) => {
+      if (liveEventSource !== es) return;
+      clearLiveRecoveryTimers();
+      try {
+        const rows = JSON.parse(e.data);
+        if (Array.isArray(rows)) {
+          liveFeedEvents.length = 0;
+          liveFeedSeenSeqs.clear();
+          for (const ev of rows.slice(0, MAX_LIVE_FEED_ROWS)) {
+            if (!ev || typeof ev !== 'object') continue;
+            if (typeof ev.seq === 'number') {
+              if (liveFeedSeenSeqs.has(ev.seq)) continue;
+              liveFeedSeenSeqs.add(ev.seq);
+            }
+            liveFeedEvents.push(ev);
+          }
+          renderLiveFeed();
+        }
+      } catch {
+        // ignore malformed snapshot JSON
+      }
+      setLiveFeedStatus('connected', 'emerald');
+    });
+
+    es.addEventListener('brain_event', (e) => {
+      if (liveEventSource !== es) return;
+      clearLiveRecoveryTimers();
+      try {
+        const ev = JSON.parse(e.data);
+        if (!ev || typeof ev !== 'object') return;
+        if (typeof ev.seq === 'number') {
+          if (liveFeedSeenSeqs.has(ev.seq)) return;
+          liveFeedSeenSeqs.add(ev.seq);
+        }
+        liveFeedEvents.unshift(ev);
+        if (liveFeedEvents.length > MAX_LIVE_FEED_ROWS) {
+          const evicted = liveFeedEvents.splice(MAX_LIVE_FEED_ROWS);
+          for (const oldEv of evicted) {
+            if (oldEv && typeof oldEv.seq === 'number') {
+              liveFeedSeenSeqs.delete(oldEv.seq);
+            }
+          }
+        }
+        renderLiveFeed();
+        invalidateCacheForDomain(ev.domain);
+        scheduleLiveDebouncedRefresh(ev.domain);
+      } catch {
+        // ignore malformed event JSON
+      }
+      setLiveFeedStatus('connected', 'emerald');
+    });
+
+    es.addEventListener('auth_expired', () => {
+      if (liveEventSource !== es) return;
+      disconnectLiveFeed();
+      isSessionAuthenticated = false;
+      sessionKeyName = '';
+      updateAuthStatusUI();
+      showToast('Live feed session expired. Re-authenticate to resume live updates.', 'amber', 6000);
+    });
+
+    es.addEventListener('error', () => {
+      if (liveEventSource !== es) return;
+      if (authRequiredFlag && !isSessionAuthenticated) {
+        disconnectLiveFeed();
+        return;
+      }
+      setLiveFeedStatus('reconnecting', 'amber');
+      if (es.readyState === 2) {
+        try {
+          es.close();
+        } catch {
+          // ignore close errors
+        }
+        liveEventSource = null;
+        if (shouldMaintainLiveFeed) {
+          if (!liveReconnectTimer) {
+            const delay = Math.min(
+              LIVE_RECONNECT_MAX_MS,
+              LIVE_RECONNECT_BASE_MS * Math.pow(2, liveReconnectAttempt++)
+            );
+            liveReconnectTimer = setTimeout(() => {
+              liveReconnectTimer = null;
+              if (shouldMaintainLiveFeed) {
+                connectLiveFeed();
+              }
+            }, delay);
+          }
+          if (!liveFallbackTimer) {
+            liveFallbackTimer = setInterval(() => {
+              if (!liveEventSource && shouldMaintainLiveFeed) {
+                fetchStats();
+              }
+            }, LIVE_DISCONNECT_FALLBACK_MS);
+          }
+        }
+      }
+    });
+  }
+
+  function closeLiveFeedInfoPopover() {
+    const btn = document.getElementById('btnLiveFeedInfo');
+    const pop = document.getElementById('liveFeedInfoPopover');
+    if (pop) pop.classList.add('hidden');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+
+  function initLiveFeed() {
+    renderLiveFeed();
+    const infoBtn = document.getElementById('btnLiveFeedInfo');
+    const infoPop = document.getElementById('liveFeedInfoPopover');
+    if (infoBtn && infoPop) {
+      infoBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const isOpen = !infoPop.classList.contains('hidden');
+        if (isOpen) {
+          closeLiveFeedInfoPopover();
+        } else {
+          infoPop.classList.remove('hidden');
+          infoBtn.setAttribute('aria-expanded', 'true');
+        }
+      });
+      infoPop.addEventListener('click', (e) => {
+        e.stopPropagation();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && !infoPop.classList.contains('hidden')) {
+          closeLiveFeedInfoPopover();
+          infoBtn.focus();
+        }
+      });
+    }
+
+    if (!liveFeedTimeTimer) {
+      liveFeedTimeTimer = setInterval(updateLiveFeedTimestamps, 30000);
+    }
+    window.addEventListener('beforeunload', disconnectLiveFeed);
+  }
 
   // Idempotency key generator for safe mutation retries
   function generateIdempotencyKey() {
@@ -84,6 +423,7 @@ export const dashboardJs = `
         if (resp.status === 401 && !url.includes('/dashboard/api/session')) {
           isSessionAuthenticated = false;
           updateAuthStatusUI();
+          disconnectLiveFeed();
         }
         if (resp.status >= 500 && attempt < maxRetries) {
           attempt++;
@@ -108,6 +448,7 @@ export const dashboardJs = `
       if (resp.ok) {
         const data = await resp.json();
         isBootstrapRequired = Boolean(data.bootstrap_required);
+        authRequiredFlag = data.auth_required !== false;
         if (data.authenticated) {
           isSessionAuthenticated = true;
           sessionKeyName = data.session_key_name || 'Active';
@@ -115,6 +456,11 @@ export const dashboardJs = `
           isSessionAuthenticated = false;
         }
         updateAuthStatusUI();
+        if (isSessionAuthenticated || !authRequiredFlag) {
+          connectLiveFeed();
+        } else if (!inMemoryApiKey) {
+          disconnectLiveFeed();
+        }
       }
     } catch {
       // ignore
@@ -1272,14 +1618,33 @@ export const dashboardJs = `
         isStaleRevalidating
       ));
 
-      // Card 7: Dead Letters
+      // Card 7: Dead Letters (clickable -> Dead Letters Inspector)
       const dlCount = counts.dead_letters || 0;
-      kpiGrid.appendChild(createKpiCard(
+      const dlCard = createKpiCard(
         'Dead Letters (Malformed)',
         dlCount,
         [createBadge('Rule 3: 0 volume drops', dlCount > 0 ? 'rose' : 'subtle', true)],
         isStaleRevalidating
-      ));
+      );
+      dlCard.classList.add('kpi-card-interactive');
+      dlCard.setAttribute('role', 'button');
+      dlCard.setAttribute('tabindex', '0');
+      dlCard.setAttribute('title', 'Open Dead Letters Inspector');
+      const openDeadLettersView = () => {
+        switchTab('conformance');
+        requestAnimationFrame(() => {
+          const card = document.getElementById('deadLettersCard');
+          if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      };
+      dlCard.addEventListener('click', openDeadLettersView);
+      dlCard.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openDeadLettersView();
+        }
+      });
+      kpiGrid.appendChild(dlCard);
 
       // Card 8: Entities (Graph)
       const entitiesCount = typeof statsData.entities_count === 'number' ? statsData.entities_count : 0;
@@ -2264,7 +2629,7 @@ export const dashboardJs = `
       const card = el('div', { className: 'result-card' });
 
       // Header row
-      const recordType = item.record_type || item.grain || 'record';
+      const recordType = item.record_type || 'record';
       const typeVariant = (recordType === 'note' || recordType === 'summary' || recordType === 'entity')
         ? 'emerald'
         : (recordType === 'action' ? 'rose' : (recordType === 'trajectory' ? 'subtle' : 'amber'));
@@ -2296,7 +2661,9 @@ export const dashboardJs = `
 
       // Title & Content
       const titleText = rec.title || rec.name || rec.task_type || rec.tool_name || item.title || item.id;
-      const bodyText = rec.content || rec.description || rec.input || rec.output || item.content || '';
+      const bodyText = recordType === 'observation'
+        ? (item.snippet || rec.input || rec.output || rec.condensed_text || '')
+        : (rec.content || rec.description || item.snippet || rec.input || rec.output || rec.condensed_text || item.content || '');
 
       const titleEl = el('div', { className: 'result-title', textContent: titleText });
       const bodyEl = el('div', { className: 'result-body', textContent: bodyText });
@@ -3933,7 +4300,7 @@ export const dashboardJs = `
 
     const bodyNodes = [
       el('div', {},
-        el('label', { for: 'captureGrain', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'GRAIN'),
+        el('label', { for: 'captureGrain', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'MODEL TYPE'),
         grainSelect
       ),
       el('div', {},
@@ -4090,6 +4457,14 @@ export const dashboardJs = `
     if (btnRun) {
       btnRun.addEventListener('click', runConformanceDiagnostics);
     }
+    const btnInspectDl = document.getElementById('btnInspectDeadLetters');
+    if (btnInspectDl) {
+      btnInspectDl.addEventListener('click', openDeadLettersInspectorModal);
+    }
+    const btnClearDl = document.getElementById('btnClearDeadLetters');
+    if (btnClearDl) {
+      btnClearDl.addEventListener('click', confirmClearDeadLetters);
+    }
   }
 
   async function runConformanceDiagnostics() {
@@ -4242,7 +4617,12 @@ export const dashboardJs = `
     const deadLettersData = statsData.dead_letters || {};
     const items = deadLettersData.items || [];
     const byReason = deadLettersData.by_reason || [];
-    const byProducer = deadLettersData.by_producer || [];
+    const totalCount = (statsData.counts && typeof statsData.counts.dead_letters === 'number')
+      ? statsData.counts.dead_letters
+      : items.length;
+
+    const btnClearDl = document.getElementById('btnClearDeadLetters');
+    if (btnClearDl) btnClearDl.disabled = totalCount === 0;
 
     // Breakdown Pills
     const breakdownPills = el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } });
@@ -4308,6 +4688,148 @@ export const dashboardJs = `
     );
 
     tableContainer.appendChild(table);
+  }
+
+  async function openDeadLettersInspectorModal() {
+    const filterSource = el('select', { className: 'form-select', style: { width: 'auto', minWidth: '140px' } },
+      el('option', { value: '' }, 'All sources'),
+      el('option', { value: 'capture' }, 'capture'),
+      el('option', { value: 'consolidate' }, 'consolidate'),
+      el('option', { value: 'summarize' }, 'summarize')
+    );
+    const filterReason = el('select', { className: 'form-select', style: { width: 'auto', minWidth: '160px' } },
+      el('option', { value: '' }, 'All reasons'),
+      el('option', { value: 'schema_invalid' }, 'schema_invalid'),
+      el('option', { value: 'not_verbatim' }, 'not_verbatim'),
+      el('option', { value: 'citation_unresolved' }, 'citation_unresolved'),
+      el('option', { value: 'unparseable' }, 'unparseable'),
+      el('option', { value: 'empty_content' }, 'empty_content'),
+      el('option', { value: 'truncated' }, 'truncated')
+    );
+
+    const summaryBar = el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' } });
+    const listWrap = el('div', { style: { maxHeight: '420px', overflowY: 'auto' } });
+
+    async function loadFiltered() {
+      listWrap.replaceChildren(el('div', { className: 'text-muted', style: { padding: '16px' } }, 'Loading dead letters...'));
+      const params = new URLSearchParams({ limit: '100' });
+      if (filterSource.value) params.set('source', filterSource.value);
+      if (filterReason.value) params.set('reason', filterReason.value);
+
+      try {
+        const resp = await apiFetch('/dashboard/api/dead-letters?' + params.toString());
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data?.error?.message || 'Failed to load dead letters');
+
+        summaryBar.replaceChildren(
+          createBadge('TOTAL: ' + (data.total || 0), (data.total || 0) > 0 ? 'rose' : 'subtle', true),
+          ...Object.entries(data.bySource || {}).map(([k, v]) => createBadge(k + ': ' + v, 'subtle', true)),
+          ...Object.entries(data.byReason || {}).map(([k, v]) => createBadge(k + ': ' + v, 'rose', true))
+        );
+
+        const rows = data.items || [];
+        if (rows.length === 0) {
+          listWrap.replaceChildren(el('div', { className: 'text-muted', style: { padding: '20px', textAlign: 'center' } }, 'No matching dead letters.'));
+          return;
+        }
+
+        const tbl = el('table', { className: 'data-table' },
+          el('thead', {},
+            el('tr', {},
+              el('th', {}, 'ID'),
+              el('th', {}, 'Source'),
+              el('th', {}, 'Reason'),
+              el('th', {}, 'Producer'),
+              el('th', {}, 'Recorded'),
+              el('th', {}, 'Payload')
+            )
+          ),
+          el('tbody', {},
+            ...rows.map((dl) => el('tr', {},
+              el('td', {}, el('span', { className: 'code-pill text-mono' }, dl.id)),
+              el('td', {}, createBadge(dl.source, 'subtle', true)),
+              el('td', {}, createBadge(dl.reason, 'rose', true)),
+              el('td', {}, el('span', { className: 'code-pill' }, dl.producer || 'unknown')),
+              el('td', {}, el('span', { className: 'text-mono', style: { fontSize: '12px' } }, formatTimestamp(dl.created_at))),
+              el('td', {},
+                el('button', {
+                  type: 'button',
+                  className: 'btn hit-slop',
+                  style: { height: '28px', padding: '0 10px', fontSize: '12px' },
+                  onClick: () => {
+                    let pretty = dl.payload;
+                    try { pretty = JSON.stringify(JSON.parse(dl.payload), null, 2); } catch {}
+                    showModal('Dead Letter Payload (' + dl.id + ')', [
+                      el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' } },
+                        createBadge('SOURCE: ' + dl.source, 'subtle', true),
+                        createBadge('REASON: ' + dl.reason, 'rose', true),
+                        createBadge('PRODUCER: ' + (dl.producer || 'unknown'), 'subtle', true)
+                      ),
+                      el('pre', { className: 'code-block', style: { maxHeight: '400px' }, textContent: pretty }),
+                      createProvenanceLine('id: ' + dl.id + ' · recorded: ' + formatTimestamp(dl.created_at))
+                    ]);
+                  }
+                }, 'View')
+              )
+            ))
+          )
+        );
+        listWrap.replaceChildren(tbl);
+      } catch (err) {
+        listWrap.replaceChildren(el('div', { className: 'text-rose', style: { padding: '16px' } }, err?.message || 'Failed to load dead letters'));
+      }
+    }
+
+    filterSource.addEventListener('change', loadFiltered);
+    filterReason.addEventListener('change', loadFiltered);
+
+    const filterRow = el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px', alignItems: 'center' } },
+      filterSource,
+      filterReason,
+      el('span', { className: 'text-muted', style: { fontSize: '12px' } }, 'Showing up to 100 most recent')
+    );
+
+    showModal('Dead Letters Inspector', [summaryBar, filterRow, listWrap]);
+    loadFiltered();
+  }
+
+  function confirmClearDeadLetters() {
+    const totalCount = (statsData && statsData.counts && typeof statsData.counts.dead_letters === 'number')
+      ? statsData.counts.dead_letters
+      : 0;
+    if (totalCount === 0) {
+      showToast('No dead letters to clear.', 'subtle');
+      return;
+    }
+
+    showModal('Clear Dead Letters', [
+      el('p', { style: { margin: '0 0 8px 0' } },
+        'This will permanently delete all ' + totalCount + ' dead letter record(s) from the database.'
+      ),
+      el('p', { className: 'text-muted', style: { margin: 0, fontSize: '13px' } },
+        'Only clear after you have inspected or resolved the underlying ingestion/consolidation errors.'
+      )
+    ], [
+      {
+        label: 'Clear ' + totalCount + ' Dead Letter(s)',
+        variant: 'rose btn-solid',
+        onClick: async (e, close) => {
+          const btn = e.currentTarget;
+          if (btn) btn.disabled = true;
+          try {
+            const resp = await apiFetch('/dashboard/api/dead-letters', { method: 'DELETE' });
+            const result = await resp.json();
+            if (!resp.ok) throw new Error(result?.error?.message || 'Failed to clear dead letters');
+            close();
+            showToast('Cleared ' + result.deleted + ' dead letter(s).', 'emerald');
+            await fetchStats();
+          } catch (err) {
+            if (btn) btn.disabled = false;
+            showToast(err?.message || 'Failed to clear dead letters', 'rose');
+          }
+        }
+      }
+    ]);
   }
 
   // API Key Management & Generator Modal (Safe DOM only)
@@ -4729,7 +5251,17 @@ export const dashboardJs = `
           isSessionAuthenticated = true;
           sessionKeyName = data.name || 'Active';
           isBootstrapRequired = false;
+          try {
+            await apiFetch('/dashboard/api/session', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ key: data.key })
+            });
+          } catch {
+            // ignore cookie sync error
+          }
           updateAuthStatusUI();
+          connectLiveFeed();
 
           showToast(wasBootstrap ? 'Initial operator key claimed.' : 'API key created.', 'emerald', 3000);
           await openApiKeyManagerModal(data);
@@ -4757,6 +5289,7 @@ export const dashboardJs = `
         isSessionAuthenticated = false;
         sessionKeyName = '';
         updateAuthStatusUI();
+        disconnectLiveFeed();
         showToast('Logged out of dashboard session.', 'amber', 3000);
         const apiKeyInput = document.getElementById('inputDashboardApiKey');
         if (apiKeyInput) apiKeyInput.focus();
@@ -7008,6 +7541,7 @@ export const dashboardJs = `
               isBootstrapRequired = false;
               apiKeyInput.value = '';
               updateAuthStatusUI();
+              connectLiveFeed();
               showToast('Authenticated as ' + sessionKeyName + '.', 'emerald', 3000);
               fetchStats();
               refreshActiveTab();
@@ -7042,6 +7576,7 @@ export const dashboardJs = `
       });
     }
 
+    initLiveFeed();
     checkAuthStatus();
     fetchStats();
 
@@ -7051,20 +7586,18 @@ export const dashboardJs = `
       prerenderTab('shortTerm');
     }, 1200);
 
-    // Auto-refresh stats every 30 seconds (chained setTimeout prevents overlapping requests)
-    const scheduleStatsRefresh = () => {
-      setTimeout(async () => {
-        try {
-          await fetchStats();
-        } finally {
-          scheduleStatsRefresh();
-        }
-      }, 30000);
-    };
-    scheduleStatsRefresh();
-
-    // Global click listener to close open dropdowns when clicking outside
+    // Global click listener to close open dropdowns and live-feed info popover when clicking outside
     document.addEventListener('click', (e) => {
+      const infoPop = document.getElementById('liveFeedInfoPopover');
+      const infoBtn = document.getElementById('btnLiveFeedInfo');
+      if (
+        infoPop &&
+        !infoPop.classList.contains('hidden') &&
+        !infoPop.contains(e.target) &&
+        (!infoBtn || !infoBtn.contains(e.target))
+      ) {
+        closeLiveFeedInfoPopover();
+      }
       document.querySelectorAll('.searchable-dropdown.open').forEach((w) => {
         if (!w.contains(e.target)) {
           w.classList.remove('open');

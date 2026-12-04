@@ -944,12 +944,15 @@ describe('Multi-Agent Installer (installAgent)', () => {
     expect(updatedCursor.mcpServers['neuralbrain']).toBeDefined();
   });
 
-  test('formatNodeHookCommand quotes paths containing whitespace and leaves others unquoted', () => {
+  test('formatNodeHookCommand normalizes backslashes, quotes paths with whitespace, and leaves others unquoted', () => {
     expect(formatNodeHookCommand('/home/user/.neuralbrain/hooks/sessionStart.js')).toBe(
       'node /home/user/.neuralbrain/hooks/sessionStart.js'
     );
+    expect(formatNodeHookCommand('C:\\Users\\derri\\.neuralbrain\\hooks\\sessionStart.js')).toBe(
+      'node C:/Users/derri/.neuralbrain/hooks/sessionStart.js'
+    );
     expect(formatNodeHookCommand('C:\\Users\\John Doe\\.neuralbrain\\hooks\\sessionStart.js')).toBe(
-      'node "C:\\Users\\John Doe\\.neuralbrain\\hooks\\sessionStart.js"'
+      'node "C:/Users/John Doe/.neuralbrain/hooks/sessionStart.js"'
     );
 
     const spacedHome = path.join(tmpBase, 'John Doe');

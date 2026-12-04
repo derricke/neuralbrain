@@ -218,6 +218,8 @@ const OBSERVATIONS_DDL = `
     condensed_text TEXT,
     resolved_dates_json TEXT,
     signal_tags    TEXT,
+    pair_id        TEXT,
+    turn_index     INTEGER,
     duration_ms    INTEGER NOT NULL DEFAULT 0,
     failed       INTEGER NOT NULL DEFAULT 0,     -- set by the failure hook, never inferred
     event_at     TEXT,                           -- optional UTC ISO-8601 when event occurred
@@ -233,6 +235,8 @@ const OBSERVATIONS_INDEX_DDL = `
   CREATE INDEX IF NOT EXISTS idx_obs_scope_proj ON observations(scope, project_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_obs_event_at  ON observations(scope, project_id, event_at);
   CREATE INDEX IF NOT EXISTS idx_obs_session   ON observations(session_id);
+  CREATE INDEX IF NOT EXISTS idx_obs_session_turn ON observations(scope, project_id, session_id, turn_index);
+  CREATE INDEX IF NOT EXISTS idx_obs_pair      ON observations(pair_id);
   CREATE INDEX IF NOT EXISTS idx_obs_created   ON observations(created_at);
   CREATE INDEX IF NOT EXISTS idx_obs_note      ON observations(note_ref);
   CREATE INDEX IF NOT EXISTS idx_obs_task      ON observations(task_ref);
@@ -261,6 +265,8 @@ const OBSERVATIONS_ARCHIVE_DDL = `
     condensed_text          TEXT,
     resolved_dates_json     TEXT,
     signal_tags             TEXT,
+    pair_id                 TEXT,
+    turn_index              INTEGER,
     duration_ms             INTEGER NOT NULL DEFAULT 0,
     failed                  INTEGER NOT NULL DEFAULT 0,
     event_at                TEXT,
@@ -274,6 +280,7 @@ const OBSERVATIONS_ARCHIVE_INDEX_DDL = `
   CREATE INDEX IF NOT EXISTS idx_obs_arc_project    ON observations_archive(project_id);
   CREATE INDEX IF NOT EXISTS idx_obs_arc_scope      ON observations_archive(scope);
   CREATE INDEX IF NOT EXISTS idx_obs_arc_scope_proj ON observations_archive(scope, project_id);
+  CREATE INDEX IF NOT EXISTS idx_obs_arc_session    ON observations_archive(session_id);
   CREATE INDEX IF NOT EXISTS idx_obs_arc_archived   ON observations_archive(archived_at);
 `;
 
@@ -299,6 +306,8 @@ function alignObservationsSchema(db: Database): void {
       { name: 'condensed_text', ddl: 'TEXT' },
       { name: 'resolved_dates_json', ddl: 'TEXT' },
       { name: 'signal_tags', ddl: 'TEXT' },
+      { name: 'pair_id', ddl: 'TEXT' },
+      { name: 'turn_index', ddl: 'INTEGER' },
     ]);
 
     const row = db
@@ -1050,6 +1059,7 @@ function runMigrations(db: Database): void {
     CREATE INDEX IF NOT EXISTS idx_entities_ext_ref    ON entities(external_ref) WHERE external_ref IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_entities_user       ON entities(user_id) WHERE user_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_entities_dedup      ON entities(COALESCE(project_id, '__SCOPE__:' || scope), entity_type, lower(name));
+    CREATE INDEX IF NOT EXISTS idx_entities_dedup_user ON entities(COALESCE(project_id, '__SCOPE__:' || scope), COALESCE(user_id, ''), entity_type, lower(name));
 
     -- entity_edges
     CREATE TABLE IF NOT EXISTS entity_edges (

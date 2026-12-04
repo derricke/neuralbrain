@@ -1,14 +1,8 @@
 import { Router, Request, Response } from 'express';
+import { parseBoundedLimit } from '../lib/validation';
 import { getTrajectory, getSwarmTrajectories, runCleanup } from '../memory/trajectoryStore';
 
 export const memoriesRouter = Router();
-
-function parseBoundedLimit(raw: unknown, defaultLimit = 50, maxLimit = 200): number {
-  if (raw === undefined || raw === null || raw === '') return defaultLimit;
-  const parsed = parseInt(String(raw), 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) return defaultLimit;
-  return Math.min(parsed, maxLimit);
-}
 
 // GET /memories/trajectories/:id
 memoriesRouter.get('/trajectories/:id', (req: Request, res: Response) => {

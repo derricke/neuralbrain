@@ -319,11 +319,13 @@ function isClaudeHookRegistered(list: any[], scriptName: string): boolean {
 }
 
 /**
- * Formats a `node <scriptPath>` hook command, quoting the script path when it
- * contains whitespace (e.g., Windows user directories like `C:\Users\John Doe\...`).
+ * Formats a `node <scriptPath>` hook command, normalizing backslashes to
+ * forward slashes (so Git Bash / sh on Windows does not strip `\` escapes)
+ * and quoting the path when it contains whitespace.
  */
 export function formatNodeHookCommand(scriptPath: string): string {
-  return /\s/.test(scriptPath) ? `node "${scriptPath}"` : `node ${scriptPath}`;
+  const normalized = scriptPath.replace(/\\/g, '/');
+  return /\s/.test(normalized) ? `node "${normalized}"` : `node ${normalized}`;
 }
 
 export function installRuntimeHooks(

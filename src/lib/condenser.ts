@@ -7,6 +7,17 @@
  * passage extraction across arbitrarily long observations.
  */
 
+import { MONTH_ABBREVS, MONTH_NAME_PATTERN } from './temporal';
+import {
+  STOPWORDS,
+  alignUtf16End,
+  alignUtf16Start,
+  extractNormalizedTokens,
+  safeUtf16Slice,
+} from './textTokens';
+
+export { STOPWORDS, alignUtf16End, alignUtf16Start, extractNormalizedTokens, safeUtf16Slice };
+
 export interface PassageSpan {
   text: string;
   start: number;
@@ -32,6 +43,7 @@ export interface QueryFocusedSnippetOptions {
   maxChars?: number;
   contextSentences?: number;
   preferredSpan?: { start: number; end: number };
+  precomputedSignals?: ParsedQuerySignals;
 }
 
 export interface InformationDensityMetrics {
@@ -48,49 +60,6 @@ const JACCARD_WINDOW_SIZE = 20;
 const MAX_QUERY_PARSE_CHARS = 8_000;
 const MAX_DENSITY_SAMPLE_CHARS = 12_000;
 const MAX_DENSITY_SAMPLE_LINES = 200;
-
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-/**
- * Advances `index` past a trailing low surrogate when `index` splits a valid UTF-16 surrogate pair.
- */
-export function alignUtf16Start(text: string, index: number): number {
-  if (index <= 0) return 0;
-  if (index >= text.length) return text.length;
-  if (isLowSurrogate(text.charCodeAt(index)) && isHighSurrogate(text.charCodeAt(index - 1))) {
-    return index + 1;
-  }
-  return index;
-}
-
-/**
- * Retreats `end` before a dangling high surrogate when `end` splits a valid UTF-16 surrogate pair.
- */
-export function alignUtf16End(text: string, end: number, minStart = 0): number {
-  if (end <= minStart) return minStart;
-  if (end >= text.length) return text.length;
-  if (isHighSurrogate(text.charCodeAt(end - 1)) && isLowSurrogate(text.charCodeAt(end))) {
-    return Math.max(minStart, end - 1);
-  }
-  return end;
-}
-
-/**
- * Slices `text` cleanly on UTF-16 code-point boundaries so lone surrogates are never emitted.
- */
-export function safeUtf16Slice(text: string, start: number, end?: number): string {
-  const len = text.length;
-  const s = alignUtf16Start(text, Math.max(0, Math.min(len, start)));
-  const rawEnd = end === undefined ? len : Math.max(s, Math.min(len, end));
-  const e = alignUtf16End(text, rawEnd, s);
-  return text.slice(s, e);
-}
 
 const NON_BREAKING_ABBREVIATIONS = new Set([
   'e.g',
@@ -133,196 +102,12 @@ const NON_BREAKING_ABBREVIATIONS = new Set([
   'col',
   'capt',
   'sgt',
-  'jan',
-  'feb',
-  'mar',
-  'apr',
-  'jun',
-  'jul',
-  'aug',
-  'sep',
-  'sept',
-  'oct',
-  'nov',
-  'dec',
+  ...MONTH_ABBREVS,
   'u.s',
   'u.k',
   'e.u',
   'a.m',
   'p.m',
-]);
-
-export const STOPWORDS = new Set([
-  'a',
-  'about',
-  'above',
-  'after',
-  'again',
-  'against',
-  'all',
-  'also',
-  'am',
-  'an',
-  'and',
-  'any',
-  'are',
-  'aren',
-  'as',
-  'at',
-  'be',
-  'because',
-  'been',
-  'before',
-  'being',
-  'below',
-  'between',
-  'both',
-  'but',
-  'by',
-  'can',
-  'could',
-  'did',
-  'didn',
-  'do',
-  'does',
-  'doesn',
-  'doing',
-  'don',
-  'down',
-  'during',
-  'each',
-  'few',
-  'for',
-  'from',
-  'further',
-  'get',
-  'got',
-  'had',
-  'has',
-  'have',
-  'having',
-  'he',
-  'her',
-  'here',
-  'hers',
-  'herself',
-  'him',
-  'himself',
-  'his',
-  'how',
-  'i',
-  'if',
-  'in',
-  'into',
-  'is',
-  'isn',
-  'it',
-  'its',
-  'itself',
-  'just',
-  'let',
-  'make',
-  'may',
-  'me',
-  'might',
-  'more',
-  'most',
-  'must',
-  'my',
-  'myself',
-  'no',
-  'nor',
-  'not',
-  'now',
-  'of',
-  'off',
-  'on',
-  'once',
-  'only',
-  'or',
-  'other',
-  'ought',
-  'our',
-  'ours',
-  'ourselves',
-  'out',
-  'over',
-  'own',
-  'please',
-  'same',
-  'she',
-  'should',
-  'so',
-  'some',
-  'such',
-  'than',
-  'that',
-  'the',
-  'their',
-  'theirs',
-  'them',
-  'themselves',
-  'then',
-  'there',
-  'these',
-  'they',
-  'this',
-  'those',
-  'through',
-  'to',
-  'too',
-  'under',
-  'until',
-  'up',
-  'very',
-  'was',
-  'wasn',
-  'we',
-  'were',
-  'weren',
-  'what',
-  'when',
-  'where',
-  'which',
-  'while',
-  'who',
-  'whom',
-  'why',
-  'will',
-  'with',
-  'would',
-  'you',
-  'your',
-  'yours',
-  'yourself',
-  'yourselves',
-  // Assistant conversational filler words excluded from content-density vocabulary
-  'sure',
-  'certainly',
-  'absolutely',
-  'definitely',
-  'happy',
-  'glad',
-  'help',
-  'helps',
-  'helping',
-  'hope',
-  'feel',
-  'free',
-  'ask',
-  'questions',
-  'question',
-  'know',
-  'need',
-  'anything',
-  'else',
-  'further',
-  'hesitate',
-  'reach',
-  'additionally',
-  'furthermore',
-  'moreover',
-  'overall',
 ]);
 
 const CODE_FENCE_ONLY_RE = /^`{3,}[a-zA-Z0-9_-]*$/;
@@ -624,60 +409,6 @@ export function isBoilerplatePassage(text: string): boolean {
     if (pat.test(trimmed)) return true;
   }
   return false;
-}
-
-const ASCII_ONLY_RE = /^[\x00-\x7f]*$/;
-const ASCII_WORD_RE = /[a-z0-9_]+/g;
-const UNICODE_WORD_RE = /[\p{L}\p{N}_]+/gu;
-const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
-const NON_CJK_WORD_RE =
-  /[^\P{L}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}0-9_]+|[\p{N}_]+/gu;
-
-function extractNormalizedTokens(text: string): string[] {
-  if (!text) return [];
-  const lower = text.toLowerCase();
-  if (ASCII_ONLY_RE.test(lower)) {
-    const matches = lower.match(ASCII_WORD_RE);
-    return matches ? matches : [];
-  }
-
-  const wordRuns = lower.match(UNICODE_WORD_RE);
-  if (!wordRuns) return [];
-
-  const tokens: string[] = [];
-  for (const run of wordRuns) {
-    if (ASCII_ONLY_RE.test(run)) {
-      tokens.push(run);
-      continue;
-    }
-
-    let hadCjk = false;
-    CJK_RUN_RE.lastIndex = 0;
-    let cm: RegExpExecArray | null;
-    while ((cm = CJK_RUN_RE.exec(run)) !== null) {
-      hadCjk = true;
-      const chars = Array.from(cm[0]);
-      if (chars.length === 1) {
-        tokens.push(chars[0]);
-      } else {
-        for (let i = 0; i + 1 < chars.length; i++) {
-          tokens.push(chars[i] + chars[i + 1]);
-        }
-      }
-    }
-
-    if (!hadCjk) {
-      tokens.push(run);
-    } else {
-      const nonCjk = run.replace(CJK_RUN_RE, ' ').trim();
-      if (nonCjk) {
-        const sub = nonCjk.match(UNICODE_WORD_RE);
-        if (sub) tokens.push(...sub);
-      }
-      void NON_CJK_WORD_RE;
-    }
-  }
-  return tokens;
 }
 
 function tokenSetJaccard(a: Set<string>, b: Set<string>): number {
@@ -1160,6 +891,55 @@ export function parseQuerySignals(query: string): ParsedQuerySignals {
   };
 }
 
+const LIST_NOUN_SRC =
+  '(?:items?|steps?|options?|points?|parameters?|entry|entries|rules?|tips?|ideas?|suggestions?|recommendations?|reasons?|questions?|examples?|bullets?)';
+const NUMERIC_ORDINAL_RE = /\b(\d{1,3})(?:st|nd|rd|th)\b/g;
+const DATE_BEFORE_ORDINAL_RE = new RegExp(`\\b(?:${MONTH_NAME_PATTERN})\\.?\\s{1,3}(?:the\\s{1,3})?$`);
+const NON_LIST_AFTER_ORDINAL_RE = new RegExp(
+  `^\\s{1,3}(?:(?:of\\s{1,3})?(?:${MONTH_NAME_PATTERN})\\b|century|birthday|anniversary|street|avenue|floor|grade)`
+);
+const WORD_ORDINALS: Record<string, number> = {
+  first: 1, second: 2, third: 3, fourth: 4, fifth: 5,
+  sixth: 6, seventh: 7, eighth: 8, ninth: 9, tenth: 10,
+};
+const WORD_ORDINAL_RE = new RegExp(
+  `\\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\\s{1,3}${LIST_NOUN_SRC}\\b`,
+  'g'
+);
+const NUMBERED_ITEM_RE = new RegExp(`(?:\\b(?:${LIST_NOUN_SRC}|number)\\s{1,3}#?|#)(\\d{1,3})\\b`, 'g');
+const ORDINAL_ITEM_BONUS = 12;
+const LIST_MARKER_RE = /^[ \t]*(?:\*\*)?(\d{1,3})[.)](?=\s|\*)/;
+
+/** Numbered-list positions a query asks for ("the 27th parameter", "step 3", "#4"). */
+function parseListOrdinals(query: string): Set<number> {
+  const lower = query.toLowerCase();
+  const out = new Set<number>();
+  for (const m of lower.matchAll(NUMERIC_ORDINAL_RE)) {
+    const before = lower.slice(Math.max(0, m.index - 20), m.index);
+    const after = lower.slice(m.index + m[0].length, m.index + m[0].length + 24);
+    if (DATE_BEFORE_ORDINAL_RE.test(before) || NON_LIST_AFTER_ORDINAL_RE.test(after)) continue;
+    out.add(Number(m[1]));
+  }
+  for (const m of lower.matchAll(WORD_ORDINAL_RE)) out.add(WORD_ORDINALS[m[1]]);
+  for (const m of lower.matchAll(NUMBERED_ITEM_RE)) out.add(Number(m[1]));
+  return out;
+}
+
+/** Passages that are the requested items of a real numbered list (an adjacent number must exist). */
+function findOrdinalPassages(passages: PassageSpan[], ordinals: Set<number>): Set<number> {
+  const hits = new Set<number>();
+  if (ordinals.size === 0) return hits;
+  const markers = passages.map((p) => {
+    const m = LIST_MARKER_RE.exec(p.text);
+    return m ? Number(m[1]) : null;
+  });
+  const present = new Set(markers);
+  markers.forEach((n, i) => {
+    if (n !== null && ordinals.has(n) && (present.has(n - 1) || present.has(n + 1))) hits.add(i);
+  });
+  return hits;
+}
+
 function windowAroundMatch(
   passageText: string,
   signals: ParsedQuerySignals,
@@ -1256,7 +1036,7 @@ export function extractQueryFocusedSnippet(
     return clipCleanly(text, maxChars);
   }
 
-  const signals = parseQuerySignals(query);
+  const signals = options?.precomputedSignals ?? parseQuerySignals(query);
   const stems = signals.contentTokens.map(lightStem);
   const cleanFullQuery =
     query.length > MAX_QUERY_PARSE_CHARS
@@ -1268,6 +1048,8 @@ export function extractQueryFocusedSnippet(
   const searchNeedles = Array.from(
     new Set([...stems, ...signals.phrases, ...signals.specialLiterals].filter(Boolean))
   );
+
+  const ordinalPassages = findOrdinalPassages(passages, parseListOrdinals(cleanFullQuery));
 
   const passageTokenSets: Array<Set<string> | null> = new Array(passages.length).fill(null);
   const passageStemSets: Array<Set<string> | null> = new Array(passages.length).fill(null);
@@ -1281,6 +1063,7 @@ export function extractQueryFocusedSnippet(
     passageLowers[i] = lower;
 
     let maybeMatches =
+      ordinalPassages.has(i) ||
       Boolean(preferredSpan && p.start < preferredSpan.end && p.end > preferredSpan.start) ||
       (cleanFullQuery.length >= 4 && lower.includes(cleanFullQuery));
 
@@ -1378,6 +1161,11 @@ export function extractQueryFocusedSnippet(
       if (lower.includes(lit)) {
         qScore += 4.0;
       }
+    }
+
+    // Requested numbered-list item ("the 27th parameter") shares no words with the query
+    if (ordinalPassages.has(i)) {
+      qScore += ORDINAL_ITEM_BONUS;
     }
 
     // Preferred span overlap bonus

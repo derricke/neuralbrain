@@ -250,6 +250,30 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
     <section id="paneOverview" class="tab-pane active" role="tabpanel" aria-labelledby="tabBtnOverview">
       <div id="overviewKpiGrid" class="kpi-grid"></div>
 
+      <!-- Real-Time Live Feed (SSE) -->
+      <div class="card live-feed-card">
+        <div class="card-header live-feed-header">
+          <div class="live-feed-title-wrap">
+            <h2 class="card-title">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
+              </svg>
+              LIVE FEED
+            </h2>
+            <button id="btnLiveFeedInfo" type="button" class="live-feed-info-btn" aria-label="About live updates" aria-expanded="false" aria-controls="liveFeedInfoPopover" title="About live updates">?</button>
+            <div id="liveFeedInfoPopover" class="live-feed-popover hidden" role="dialog" aria-labelledby="liveFeedInfoHeading">
+              <div id="liveFeedInfoHeading" class="live-feed-popover-title">Live updates</div>
+              <p class="live-feed-popover-body">The viewer keeps one SSE connection open and updates every page the moment data changes. Nothing is refreshed on a timer.</p>
+            </div>
+          </div>
+          <span id="liveFeedStatusBadge" class="badge badge-subtle badge-mono live-feed-status-badge">
+            <span class="badge-dot"></span>
+            LIVE: connecting
+          </span>
+        </div>
+        <div id="liveFeedList" class="live-feed-list" role="log" aria-live="polite"></div>
+      </div>
+
       <!-- Scope Breakdown (Rule 4 Visualization) -->
       <div class="card">
         <div class="card-header">
@@ -1028,7 +1052,7 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
       </div>
 
       <!-- Dead Letters Inspector -->
-      <div class="card">
+      <div id="deadLettersCard" class="card">
         <div class="card-header">
           <div>
             <h2 class="card-title">
@@ -1039,6 +1063,22 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
               Dead Letters Inspector
             </h2>
             <div class="card-subtitle">Rule 3 guarantee: Dead letters are strictly for malformed records, never for capacity or volume</div>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button id="btnInspectDeadLetters" type="button" class="btn">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"></circle>
+                <path d="m21 21-4.3-4.3"></path>
+              </svg>
+              <span class="btn-label">Inspect</span>
+            </button>
+            <button id="btnClearDeadLetters" type="button" class="btn btn-rose">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <polyline points="3 6 5 6 21 6"></polyline>
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+              </svg>
+              <span class="btn-label">Clear</span>
+            </button>
           </div>
         </div>
         <div id="deadLettersBreakdownContainer" class="dead-letters-breakdown"></div>

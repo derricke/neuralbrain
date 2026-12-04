@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { getDb } from '../lib/db';
+import { emitBrainEvent } from '../lib/eventBus';
 import { logger } from '../lib/logger';
 import { redactSecrets } from '../lib/redactSecrets';
 import { recordDeadLetter, type DeadLetterReason } from '../memory/deadLetterStore';
@@ -198,8 +199,9 @@ export function verifyAndStoreSummary(
     return reject('schema_invalid', 'lease_id is required');
   }
 
+  let committedProjectId: string | null = null;
   try {
-    return transaction(db, (): GateVerificationResult => {
+    const gateResult = transaction(db, (): GateVerificationResult => {
       const now = Math.floor(Date.now() / 1000);
       const lease = db
         .prepare('SELECT * FROM consolidation_leases WHERE lease_id = ?')
@@ -427,6 +429,7 @@ export function verifyAndStoreSummary(
         'summary successfully verified and stored'
       );
 
+      committedProjectId = lease.project_id ?? null;
       return {
         ok: true,
         status: 201,
@@ -435,6 +438,22 @@ export function verifyAndStoreSummary(
         claims_count: claims.length,
       };
     })();
+
+    if (gateResult.ok) {
+      try {
+        emitBrainEvent({
+          category: 'SUMMARY',
+          variant: 'emerald',
+          domain: 'summaries',
+          message: `Summary verified (${gateResult.outcome}, ${gateResult.claims_count} claims)`,
+          project_id: committedProjectId,
+          record_id: gateResult.summary_id,
+        });
+      } catch {
+        // Never disrupt summary persistence
+      }
+    }
+    return gateResult;
   } catch (err) {
     logger.error(
       { leaseId, error: err instanceof Error ? err.message : String(err) },

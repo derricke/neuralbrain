@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { getDb } from '../lib/db';
+import { emitBrainEvent } from '../lib/eventBus';
 import { logger } from '../lib/logger';
 import { redactOptional, redactSecrets } from '../lib/redactSecrets';
 import { buildHierarchicalScopeSql, resolveScope } from '../lib/scope';
@@ -142,7 +143,10 @@ function toCleanString(val: unknown): string | null {
   return typeof val === 'string' && val.trim() !== '' ? val.trim() : null;
 }
 
-export function logTrajectory(record: TrajectoryRecord): string {
+export function logTrajectory(
+  record: TrajectoryRecord,
+  options?: { skipLiveEvent?: boolean }
+): string {
   const db = getDb();
   const id = record.id && record.id.trim() !== '' ? record.id.trim() : randomUUID();
 
@@ -375,6 +379,20 @@ export function logTrajectory(record: TrajectoryRecord): string {
   }
 
   logger.debug({ id, projectId, success: successInt }, 'trajectory logged');
+  if (!options?.skipLiveEvent) {
+    try {
+      emitBrainEvent({
+        category: 'TRAJECTORY',
+        variant: successInt === 0 ? 'rose' : 'emerald',
+        domain: 'trajectories',
+        message: `[${taskType || 'task'}] ${sanitizedDescription}`,
+        project_id: projectId,
+        record_id: id,
+      });
+    } catch {
+      // Never disrupt trajectory logging
+    }
+  }
   return id;
 }
 
@@ -471,7 +489,7 @@ export function captureTrajectories(rawItems: unknown[]): CaptureTrajectoriesRes
     }
 
     try {
-      const id = logTrajectory(normalizeTrajectoryItem(item));
+      const id = logTrajectory(normalizeTrajectoryItem(item), { skipLiveEvent: true });
       ids.push(id);
     } catch (err) {
       recordDeadLetter({
@@ -486,6 +504,33 @@ export function captureTrajectories(rawItems: unknown[]): CaptureTrajectoriesRes
       });
     }
   });
+
+  const emitIds = ids.slice(-20);
+  for (const id of emitIds) {
+    try {
+      const row = getTrajectory(id) as
+        | {
+            id: string;
+            project_id: string | null;
+            task_type: string | null;
+            success: number | null;
+            description: string;
+          }
+        | undefined;
+      if (row) {
+        emitBrainEvent({
+          category: 'TRAJECTORY',
+          variant: row.success === 0 ? 'rose' : 'emerald',
+          domain: 'trajectories',
+          message: `[${row.task_type || 'task'}] ${row.description}`,
+          project_id: row.project_id,
+          record_id: row.id,
+        });
+      }
+    } catch {
+      // Never disrupt bulk trajectory capture
+    }
+  }
 
   return {
     accepted: ids.length,
@@ -609,7 +654,7 @@ export function runCleanup(): CleanupResult {
   const selectObsBatch = db.prepare(`
     SELECT id, scope, project_id, user_id, agent_id, note_ref, task_ref, session_id, agent,
            kind, tool_name, file_path, input, output, condensed_text, resolved_dates_json, signal_tags,
-           duration_ms, failed, event_at, created_at, archived_at
+           pair_id, turn_index, duration_ms, failed, event_at, created_at, archived_at
     FROM observations
     WHERE (created_at < ? AND archived_at IS NULL) OR archived_at IS NOT NULL
     LIMIT ?
@@ -619,8 +664,8 @@ export function runCleanup(): CleanupResult {
     INSERT OR IGNORE INTO observations_archive (
       id, original_observation_id, scope, project_id, user_id, agent_id, note_ref, task_ref, session_id, agent,
       kind, tool_name, file_path, input, output, condensed_text, resolved_dates_json, signal_tags,
-      duration_ms, failed, event_at, created_at, archived_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      pair_id, turn_index, duration_ms, failed, event_at, created_at, archived_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const deleteObsActive = db.prepare('DELETE FROM observations WHERE id = ?');
@@ -646,6 +691,8 @@ export function runCleanup(): CleanupResult {
         condensed_text: string | null;
         resolved_dates_json: string | null;
         signal_tags: string | null;
+        pair_id: string | null;
+        turn_index: number | null;
         duration_ms: number;
         failed: number;
         event_at: string | null;
@@ -675,6 +722,8 @@ export function runCleanup(): CleanupResult {
           obs.condensed_text,
           obs.resolved_dates_json,
           obs.signal_tags,
+          obs.pair_id,
+          obs.turn_index,
           obs.duration_ms,
           obs.failed,
           obs.event_at,
@@ -743,6 +792,11 @@ export function runCleanup(): CleanupResult {
       db.prepare(
         `DELETE FROM embed_queue WHERE record_type = 'observation' AND record_id IN (${origPlaceholders})`
       ).run(...origObsIds);
+      db.prepare(
+        `DELETE FROM entity_edges
+         WHERE (target_type = 'observation' AND target_id IN (${origPlaceholders}))
+            OR (source_type = 'observation' AND source_id IN (${origPlaceholders}))`
+      ).run(...origObsIds, ...origObsIds);
 
       return origObsIds;
     })();

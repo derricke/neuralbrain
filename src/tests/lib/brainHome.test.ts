@@ -14,8 +14,10 @@ import {
   loadBrainEnv,
 } from '../../lib/brainHome';
 import {
+  hostNeedsLocalEmbedder,
   initializeAgentClientHome,
   initializeBrainHome,
+  modeUsesCompose,
   parseInstallArgs,
   readRuntimeMode,
   upsertEnvContent,
@@ -159,10 +161,13 @@ describe('brainHome and CLI user-directory setup', () => {
     expect(res1.createdEnv).toBe(true);
     expect(res1.apiUrl).toBe('http://127.0.0.1:3737');
     expect(fs.existsSync(res1.envPath)).toBe(true);
+    expect(fs.existsSync(res1.modePath)).toBe(true);
+    expect(readRuntimeMode(emptyHome)).toBe('agents-only');
+    expect(modeUsesCompose('agents-only')).toBe(false);
+    expect(hostNeedsLocalEmbedder('agents-only', {})).toBe(false);
     expect(fs.existsSync(path.join(res1.brainHome, 'spool'))).toBe(true);
     expect(fs.existsSync(path.join(res1.brainHome, 'data'))).toBe(false);
     expect(fs.existsSync(path.join(res1.brainHome, 'qdrant'))).toBe(false);
-    expect(fs.existsSync(path.join(res1.brainHome, 'mode'))).toBe(false);
 
     // 2. Existing .env with BRAIN_API_URL + BRAIN_API_KEY + custom key -> preserves all when --api-url omitted
     const existingHome = path.join(tmpHome, 'client-existing');

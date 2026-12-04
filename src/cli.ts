@@ -22,6 +22,12 @@ import { parseDurationMs } from './lib/recurrence';
 import { normalizeProjectId } from './lib/scope';
 import { formatVersionSummary, getInstallInfo, readPackageVersion } from './lib/version';
 import {
+  LOCAL_RERANK_MODEL_ID,
+  REMOTE_RERANK_MODEL_ID,
+  VENDOR_RERANK_MODELS,
+  type RerankVendor,
+} from './learning/rerank';
+import {
   installAgentIntegration,
   parseCliArgs as parseInstallAgentArgs,
   printInstallAgentReport,
@@ -30,6 +36,9 @@ import {
 } from './scripts/installAgent';
 
 export type RuntimeMode = 'docker' | 'qdrant-docker' | 'local-only';
+export type ConfiguredMode = RuntimeMode | 'agents-only';
+
+export type InteractiveEmbedTier = 'local' | 'local-gpu' | 'remote' | 'vendor';
 
 export interface InitializeBrainHomeOptions {
   homeDir?: string;
@@ -37,6 +46,10 @@ export interface InitializeBrainHomeOptions {
   port?: number;
   https?: boolean;
   gpu?: boolean;
+  embedTier?: InteractiveEmbedTier;
+  endpoint?: string;
+  vendor?: RerankVendor;
+  vendorApiKey?: string;
 }
 
 export interface InitializeBrainHomeResult {
@@ -75,6 +88,7 @@ export interface InitializeAgentClientHomeOptions {
 export interface InitializeAgentClientHomeResult {
   brainHome: string;
   envPath: string;
+  modePath: string;
   apiUrl: string;
   apiKey?: string;
   createdEnv: boolean;
@@ -98,11 +112,11 @@ function getLogFilePath(homeDir?: string): string {
   return path.join(getBrainHomeDir(homeDir), 'brain.log');
 }
 
-export function readRuntimeMode(homeDir?: string): RuntimeMode | null {
+export function readRuntimeMode(homeDir?: string): ConfiguredMode | null {
   const modePath = getModeFilePath(homeDir);
   if (!fs.existsSync(modePath)) return null;
   const raw = fs.readFileSync(modePath, 'utf8').trim();
-  if (raw === 'docker' || raw === 'qdrant-docker' || raw === 'local-only') {
+  if (raw === 'docker' || raw === 'qdrant-docker' || raw === 'local-only' || raw === 'agents-only') {
     return raw;
   }
   return null;
@@ -112,20 +126,30 @@ export function readRuntimeMode(homeDir?: string): RuntimeMode | null {
  * Updates or appends key=value pairs in an existing .env string while preserving
  * unrelated lines and comments.
  */
-export function upsertEnvContent(existing: string, updates: Record<string, string>): string {
+export function upsertEnvContent(
+  existing: string,
+  updates: Record<string, string>,
+  removals?: Iterable<string>
+): string {
   const lines = existing ? existing.split(/\r?\n/) : [];
   const remaining = new Map<string, string>(Object.entries(updates));
+  const toRemove = new Set<string>(removals ?? []);
   const out: string[] = [];
 
   for (const line of lines) {
     const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/);
-    if (match && remaining.has(match[1])) {
+    if (match) {
       const key = match[1];
-      out.push(`${key}=${remaining.get(key)}`);
-      remaining.delete(key);
-    } else {
-      out.push(line);
+      if (remaining.has(key)) {
+        out.push(`${key}=${remaining.get(key)}`);
+        remaining.delete(key);
+        continue;
+      }
+      if (toRemove.has(key)) {
+        continue;
+      }
     }
+    out.push(line);
   }
 
   // Trim trailing empty lines before appending new keys
@@ -188,12 +212,45 @@ export function initializeBrainHome(options: InitializeBrainHomeOptions): Initia
     throw new Error('--gpu requires --mode docker or --mode qdrant-docker (spawns the Docker Compose gpu profile).');
   }
 
+  const removals: string[] = [];
+
   if (options.mode === 'local-only') {
     updates.BRAIN_EMBED = 'none';
   } else {
-    updates.BRAIN_EMBED = options.gpu ? 'local-gpu' : 'local';
-    updates.BRAIN_EMBED_MODEL = parsed.BRAIN_EMBED_MODEL?.trim() || 'nomic';
-    updates.BRAIN_EMBED_DIM = parsed.BRAIN_EMBED_DIM?.trim() || '512';
+    const embedTier: InteractiveEmbedTier = options.embedTier ?? (options.gpu ? 'local-gpu' : 'local');
+    const prevEmbedTier = (parsed.BRAIN_EMBED?.trim() || '').toLowerCase();
+    const prevEmbedModel = (parsed.BRAIN_EMBED_MODEL?.trim() || '').toLowerCase();
+    updates.BRAIN_EMBED = embedTier;
+    if (embedTier === 'local' || embedTier === 'local-gpu') {
+      updates.BRAIN_EMBED_MODEL = parsed.BRAIN_EMBED_MODEL?.trim() || 'nomic';
+      updates.BRAIN_EMBED_DIM = parsed.BRAIN_EMBED_DIM?.trim() || '512';
+    } else if (embedTier === 'remote') {
+      if (prevEmbedTier !== 'remote' || prevEmbedModel === 'nomic' || prevEmbedModel === 'minilm') {
+        removals.push('BRAIN_EMBED_MODEL', 'BRAIN_EMBED_DIM');
+      }
+      const ep = options.endpoint?.trim() || parsed.BRAIN_ENDPOINT?.trim();
+      if (ep) {
+        updates.BRAIN_ENDPOINT = ep.replace(/\/+$/, '');
+      }
+    } else if (embedTier === 'vendor') {
+      const prevVendorRaw = (parsed.BRAIN_VENDOR?.trim() || '').toLowerCase();
+      const prevVendor: RerankVendor = prevVendorRaw === 'openai' ? 'openai' : 'google';
+      const vendor = options.vendor || prevVendor;
+      if (
+        prevEmbedTier !== 'vendor' ||
+        prevVendor !== vendor ||
+        prevEmbedModel === 'nomic' ||
+        prevEmbedModel === 'minilm'
+      ) {
+        removals.push('BRAIN_EMBED_MODEL', 'BRAIN_EMBED_DIM');
+      }
+      updates.BRAIN_VENDOR = vendor;
+      const keyVal = options.vendorApiKey?.trim();
+      if (keyVal) {
+        const keyEnv = vendor === 'openai' ? 'OPENAI_API_KEY' : 'GOOGLE_API_KEY';
+        updates[keyEnv] = keyVal;
+      }
+    }
     if (options.mode === 'qdrant-docker') {
       updates.QDRANT_URL = parsed.QDRANT_URL?.trim() || 'http://127.0.0.1:6333';
     }
@@ -202,10 +259,10 @@ export function initializeBrainHome(options: InitializeBrainHomeOptions): Initia
   const nextContent = createdEnv
     ? [
         '# neuralbrain user configuration (~/.neuralbrain/.env)',
-        upsertEnvContent('', updates).trimEnd(),
+        upsertEnvContent('', updates, removals).trimEnd(),
         '',
       ].join('\n')
-    : upsertEnvContent(existingRaw, updates);
+    : upsertEnvContent(existingRaw, updates, removals);
 
   fs.writeFileSync(envPath, nextContent, { mode: 0o600, encoding: 'utf8' });
 
@@ -233,6 +290,7 @@ export function initializeAgentClientHome(
   const brainHome = getBrainHomeDir(options.homeDir);
   const spoolDir = getDefaultSpoolDir(options.homeDir);
   const envPath = getBrainEnvPath(options.homeDir);
+  const modePath = getModeFilePath(options.homeDir);
   const packageRoot = options.packageRoot ?? getPackageRoot();
   const cwd = options.cwd ?? process.cwd();
   const homeDir = options.homeDir ?? os.homedir();
@@ -240,6 +298,8 @@ export function initializeAgentClientHome(
   for (const dir of [brainHome, spoolDir]) {
     fs.mkdirSync(dir, { recursive: true });
   }
+
+  fs.writeFileSync(modePath, 'agents-only\n', 'utf8');
 
   const createdEnv = !fs.existsSync(envPath);
   const existingRaw = createdEnv ? '' : fs.readFileSync(envPath, 'utf8');
@@ -277,6 +337,7 @@ export function initializeAgentClientHome(
   return {
     brainHome,
     envPath,
+    modePath,
     apiUrl: resolvedUrl,
     apiKey: resolvedKey,
     createdEnv,
@@ -532,6 +593,36 @@ async function promptYesNo(rl: readline.Interface, question: string, defaultYes 
   return answer === 'y' || answer === 'yes';
 }
 
+async function promptEmbedTier(rl: readline.Interface): Promise<InteractiveEmbedTier> {
+  console.log('\nChoose embedding & search reranker tier (BRAIN_EMBED):');
+  console.log(`  1) local      — In-process CPU ONNX (nomic + ${LOCAL_RERANK_MODEL_ID} reranker)`);
+  console.log(`  2) local-gpu  — Local NVIDIA GPU container (nomic + ${REMOTE_RERANK_MODEL_ID} reranker)`);
+  console.log(`  3) remote     — Remote/LAN OpenAI-compatible + /rerank endpoint`);
+  console.log('  4) vendor     — Cloud API (OpenAI or Google, 0 MB local model RAM)');
+
+  while (true) {
+    const answer = (await rl.question('\nSelect embedder tier [1/2/3/4] (default: 1): ')).trim().toLowerCase();
+    if (!answer || answer === '1' || answer === 'local') return 'local';
+    if (answer === '2' || answer === 'local-gpu') return 'local-gpu';
+    if (answer === '3' || answer === 'remote') return 'remote';
+    if (answer === '4' || answer === 'vendor') return 'vendor';
+    console.log('Please enter 1, 2, 3, or 4.');
+  }
+}
+
+async function promptEmbedVendor(rl: readline.Interface): Promise<RerankVendor> {
+  console.log('\nChoose cloud vendor for embeddings & reranking (BRAIN_VENDOR):');
+  console.log(`  1) openai — text-embedding-3-small + ${VENDOR_RERANK_MODELS.openai} reranker`);
+  console.log(`  2) google — gemini-embedding-001 + ${VENDOR_RERANK_MODELS.google} reranker`);
+
+  while (true) {
+    const answer = (await rl.question('\nSelect vendor [1/2] (default: 1): ')).trim().toLowerCase();
+    if (!answer || answer === '1' || answer === 'openai') return 'openai';
+    if (answer === '2' || answer === 'google') return 'google';
+    console.log('Please enter 1 (openai) or 2 (google).');
+  }
+}
+
 function isLocalGpuEmbed(parsedEnv: Record<string, string>): boolean {
   return (parsedEnv.BRAIN_EMBED || '').toLowerCase().trim() === 'local-gpu';
 }
@@ -542,8 +633,8 @@ function isLocalGpuEmbed(parsedEnv: Record<string, string>): boolean {
  * @huggingface/transformers dependency on the host. BRAIN_EMBED defaults to
  * `local` when unset.
  */
-export function hostNeedsLocalEmbedder(mode: RuntimeMode, parsedEnv: Record<string, string>): boolean {
-  if (mode === 'docker') return false;
+export function hostNeedsLocalEmbedder(mode: ConfiguredMode, parsedEnv: Record<string, string>): boolean {
+  if (mode === 'docker' || mode === 'agents-only') return false;
   const tier = (parsedEnv.BRAIN_EMBED || 'local').toLowerCase().trim();
   return tier === 'local';
 }
@@ -850,6 +941,10 @@ async function cmdInstall(argv: string[]): Promise<void> {
   let installAgents = opts.agents ?? true;
   let clientApiUrl = opts.apiUrl;
   let clientApiKey = opts.apiKey;
+  let embedTier: InteractiveEmbedTier | undefined = opts.gpu ? 'local-gpu' : undefined;
+  let embedEndpoint: string | undefined;
+  let embedVendor: RerankVendor | undefined;
+  let embedVendorApiKey: string | undefined;
 
   if (isInteractive) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -878,6 +973,33 @@ async function cmdInstall(argv: string[]): Promise<void> {
           if (keyAnswer) clientApiKey = keyAnswer;
         }
       } else {
+        if ((mode === 'docker' || mode === 'qdrant-docker') && !opts.gpu) {
+          embedTier = await promptEmbedTier(rl);
+          if (embedTier === 'remote') {
+            const defaultEndpoint = process.env.BRAIN_ENDPOINT?.trim() || 'http://localhost:7997';
+            const epAnswer = (await rl.question(`\nRemote endpoint URL (BRAIN_ENDPOINT) [${defaultEndpoint}]: `)).trim();
+            embedEndpoint = (epAnswer || defaultEndpoint).replace(/\/+$/, '');
+            console.log(
+              `\n  Note: For cross-encoder search reranking on your remote endpoint, load this secondary model:\n` +
+                `    ${REMOTE_RERANK_MODEL_ID}\n` +
+                `  alongside your embedding model so ${embedEndpoint}/rerank is served (e.g. Infinity: --model-id ${REMOTE_RERANK_MODEL_ID}).`
+            );
+          } else if (embedTier === 'vendor') {
+            embedVendor = await promptEmbedVendor(rl);
+            const keyEnv = embedVendor === 'openai' ? 'OPENAI_API_KEY' : 'GOOGLE_API_KEY';
+            const existingKey = process.env[keyEnv]?.trim();
+            const keyPrompt = existingKey
+              ? `${keyEnv} [keep existing from environment]: `
+              : `${keyEnv} (press Enter to configure later in .env): `;
+            const keyAnswer = (await rl.question(keyPrompt)).trim();
+            if (keyAnswer) {
+              embedVendorApiKey = keyAnswer;
+            }
+            console.log(
+              `\n  Note: Search reranking will use the pinned fast ${embedVendor} model (${VENDOR_RERANK_MODELS[embedVendor]}) with structured JSON scoring.`
+            );
+          }
+        }
         if (opts.global === undefined) {
           installGlobal = await promptYesNo(
             rl,
@@ -955,7 +1077,16 @@ async function cmdInstall(argv: string[]): Promise<void> {
   }
 
   console.log(`\nInitializing ${getBrainHomeDir()} (mode: ${mode})...`);
-  const init = initializeBrainHome({ mode, port: opts.port, https: opts.https, gpu: opts.gpu });
+  const init = initializeBrainHome({
+    mode,
+    port: opts.port,
+    https: opts.https,
+    gpu: opts.gpu,
+    embedTier,
+    endpoint: embedEndpoint,
+    vendor: embedVendor,
+    vendorApiKey: embedVendorApiKey,
+  });
   const protocol = init.https ? 'https' : 'http';
   console.log(`  Config: ${init.envPath}${init.createdEnv ? ' (created)' : ' (updated)'}`);
 
@@ -1015,6 +1146,13 @@ async function cmdStart(): Promise<void> {
   loadBrainEnv();
   const packageRoot = getPackageRoot();
   const mode = readRuntimeMode() || 'local-only';
+  if (mode === 'agents-only') {
+    const apiUrl = resolveApiUrl({}, packageRoot, process.cwd(), os.homedir()).replace(/\/+$/, '');
+    console.log(
+      `Configured in agents-only mode (remote client: ${apiUrl}). Start the Brain service on the host machine, or run \`neuralbrain install\` to switch modes.`
+    );
+    return;
+  }
   const envPath = getBrainEnvPath();
   if (!fs.existsSync(envPath)) {
     throw new Error(`Not initialized. Run \`neuralbrain install\` first (missing ${envPath}).`);
@@ -1036,18 +1174,22 @@ async function cmdStart(): Promise<void> {
  * compose from a `local-only` home would stop some other install's containers.
  * Only modes that start compose stop it; an unknown mode stops nothing in Docker.
  */
-export function modeUsesCompose(mode: RuntimeMode | null): boolean {
+export function modeUsesCompose(mode: ConfiguredMode | null): boolean {
   return mode === 'docker' || mode === 'qdrant-docker';
 }
 
 function cmdStop(): void {
+  const mode = readRuntimeMode();
+  if (mode === 'agents-only') {
+    console.log('Configured in agents-only mode (remote client). No local Brain service is managed here.');
+    return;
+  }
   const packageRoot = getPackageRoot();
   const envPath = getBrainEnvPath();
   const stoppedHost = stopHostDaemon();
   if (stoppedHost) {
     console.log('Stopped host Brain daemon.');
   }
-  const mode = readRuntimeMode();
   if (fs.existsSync(envPath) && modeUsesCompose(mode) && hasDockerCompose()) {
     const extraFiles =
       mode === 'qdrant-docker' ? [path.join(packageRoot, 'docker-compose.qdrant-port.yml')] : [];
@@ -1082,6 +1224,13 @@ export async function waitForShutdown(
 
 async function cmdRestart(): Promise<void> {
   loadBrainEnv();
+  if (readRuntimeMode() === 'agents-only') {
+    const apiUrl = resolveApiUrl({}, getPackageRoot(), process.cwd(), os.homedir()).replace(/\/+$/, '');
+    console.log(
+      `Configured in agents-only mode (remote client: ${apiUrl}). Restart the Brain service on the host machine, or run \`neuralbrain install\` to switch modes.`
+    );
+    return;
+  }
   const envPath = getBrainEnvPath();
   if (!fs.existsSync(envPath)) {
     throw new Error(`Not initialized. Run \`neuralbrain install\` first (missing ${envPath}).`);
@@ -1107,6 +1256,24 @@ async function cmdStatus(): Promise<void> {
   loadBrainEnv();
   const brainHome = getBrainHomeDir();
   const mode = readRuntimeMode() || 'unconfigured';
+
+  if (mode === 'agents-only') {
+    const apiUrl = resolveApiUrl({}, getPackageRoot(), process.cwd(), os.homedir()).replace(/\/+$/, '');
+    let healthStatus = 'unreachable';
+    try {
+      const tlsFetch = createLocalTlsFetch();
+      const res = await tlsFetch(`${apiUrl}/health`, { signal: AbortSignal.timeout(3000) });
+      healthStatus = res.ok ? `healthy (${res.status})` : `unhealthy (${res.status})`;
+    } catch {
+      healthStatus = 'unreachable';
+    }
+    console.log(`Home:   ${brainHome}`);
+    console.log('Mode:   agents-only (remote client)');
+    console.log('Daemon: n/a (remote client)');
+    console.log(`API:    ${apiUrl} (${healthStatus})`);
+    return;
+  }
+
   const port = parseInt(process.env.PORT || '3737', 10);
   const pidFile = getPidFilePath();
   let pidStatus = 'not running';
@@ -1132,6 +1299,10 @@ async function cmdStatus(): Promise<void> {
 
 function cmdLogs(): void {
   const mode = readRuntimeMode();
+  if (mode === 'agents-only') {
+    console.log('Configured in agents-only mode (remote client). Check logs on the host running the Brain service.');
+    return;
+  }
   const envPath = getBrainEnvPath();
   const packageRoot = getPackageRoot();
   if (mode === 'docker' && fs.existsSync(envPath) && hasDockerCompose()) {

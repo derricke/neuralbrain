@@ -1,7 +1,14 @@
 import { QdrantClient } from '@qdrant/js-client-rest';
 import crypto from 'crypto';
+import {
+  alignUtf16End,
+  alignUtf16Start,
+  splitIntoPassages,
+  type PassageSpan,
+} from '../lib/condenser';
 import { getDb } from '../lib/db';
 import { logger } from '../lib/logger';
+import { formatUtcDatePrefix, parseTimestampMs } from '../lib/recurrence';
 import { getProjectAncestors } from '../lib/scope';
 import {
   claimEmbedQueue,
@@ -23,6 +30,7 @@ import {
   serializeEmbedding,
 } from './embedding';
 import { commitStoreMeta, getStoreMeta, verifyOrCreateStoreMeta } from './storeMeta';
+import { extractAndLinkObservationEntities } from './deterministicExtractor';
 import { transaction } from '../lib/sqlite';
 
 export interface DrainOptions {
@@ -84,11 +92,23 @@ export async function probeQdrant(timeoutMs: number = QDRANT_PROBE_TIMEOUT_MS): 
   }
 }
 
+let cachedQdrantClient: { url: string; apiKey: string | undefined; client: QdrantClient } | null =
+  null;
+
 export function getQdrantClient(): QdrantClient | null {
   const url = process.env.QDRANT_URL || 'http://localhost:6333';
   const apiKey = process.env.QDRANT_API_KEY?.trim() || undefined;
+  if (
+    cachedQdrantClient &&
+    cachedQdrantClient.url === url &&
+    cachedQdrantClient.apiKey === apiKey
+  ) {
+    return cachedQdrantClient.client;
+  }
   try {
-    return new QdrantClient({ url, apiKey, checkCompatibility: false });
+    const client = new QdrantClient({ url, apiKey, checkCompatibility: false });
+    cachedQdrantClient = { url, apiKey, client };
+    return client;
   } catch (err) {
     logger.warn({ error: err instanceof Error ? err.message : String(err) }, 'failed to construct QdrantClient');
     return null;
@@ -109,14 +129,211 @@ export function toQdrantPointId(recordId: string): string {
 }
 
 /**
- * Safely delete points from Qdrant by id.
+ * Computes an L2-normalized mean centroid across chunk embeddings for single-BLOB SQLite persistence.
+ */
+export function computeL2NormalizedMeanVector(vectors: number[][]): number[] {
+  if (vectors.length === 0) return [];
+  if (vectors.length === 1) return vectors[0];
+
+  const dim = vectors[0].length;
+  if (dim === 0) return vectors[0];
+
+  const sum = new Array<number>(dim).fill(0);
+  let usedCount = 0;
+  for (const vec of vectors) {
+    if (!Array.isArray(vec) || vec.length !== dim) continue;
+    usedCount++;
+    for (let i = 0; i < dim; i++) {
+      sum[i] += vec[i];
+    }
+  }
+  if (usedCount === 0) return vectors[0];
+
+  let sumSq = 0;
+  for (let i = 0; i < dim; i++) {
+    sumSq += sum[i] * sum[i];
+  }
+  const norm = Math.sqrt(sumSq);
+  if (norm > 1e-12) {
+    const out = new Array<number>(dim);
+    for (let i = 0; i < dim; i++) {
+      out[i] = sum[i] / norm;
+    }
+    return out;
+  }
+  return vectors[0];
+}
+
+const DELETE_BATCH_SIZE = 500;
+const UPSERT_BATCH_SIZE = 500;
+
+export const OBS_CHUNK_THRESHOLD_CHARS = 280;
+export const OBS_CHUNK_TARGET_MIN_CHARS = 150;
+export const OBS_CHUNK_TARGET_MAX_CHARS = 300;
+export const OBS_MAX_CHUNKS = 16;
+
+export interface ObservationChunk {
+  idx: number;
+  start: number;
+  end: number;
+  text: string;
+}
+
+const LEADING_DATE_PREFIX_RE = /^\[\d{4}-\d{2}-\d{2}\]/;
+
+/**
+ * Builds clean observation text for dense embedding without synthetic kind/field wrappers.
+ */
+export function buildObservationEmbedText(obs: {
+  event_at?: string | null;
+  tool_name?: string | null;
+  file_path?: string | null;
+  input?: string | null;
+  output?: string | null;
+}): string {
+  const body = [obs.input, obs.output]
+    .map((v) => (typeof v === 'string' ? v.trim() : ''))
+    .filter(Boolean)
+    .join('\n');
+
+  const toolName = typeof obs.tool_name === 'string' ? obs.tool_name.trim() : '';
+  const filePath = typeof obs.file_path === 'string' ? obs.file_path.trim() : '';
+  const headerParts = [toolName, filePath].filter(Boolean);
+  const header = headerParts.length > 0 ? `[${headerParts.join(' ')}]` : '';
+  const core = [header, body].filter(Boolean).join('\n');
+
+  const datePrefix = typeof obs.event_at === 'string' ? formatUtcDatePrefix(obs.event_at) : null;
+  if (datePrefix && !LEADING_DATE_PREFIX_RE.test(core)) {
+    return core ? `[${datePrefix}] ${core}` : `[${datePrefix}]`;
+  }
+  return core;
+}
+
+function splitOversizedObservationSpan(
+  text: string,
+  span: PassageSpan,
+  out: PassageSpan[]
+): void {
+  if (span.end - span.start <= OBS_CHUNK_TARGET_MAX_CHARS) {
+    out.push(span);
+    return;
+  }
+
+  let cur = span.start;
+  const limitEnd = span.end;
+  while (cur < limitEnd) {
+    if (limitEnd - cur <= OBS_CHUNK_TARGET_MAX_CHARS) {
+      let s = cur;
+      let e = limitEnd;
+      while (s < e && /\s/.test(text[s])) s++;
+      while (e > s && /\s/.test(text[e - 1])) e--;
+      s = alignUtf16Start(text, s);
+      e = alignUtf16End(text, e, s);
+      if (e > s) {
+        out.push({ start: s, end: e, text: text.slice(s, e) });
+      }
+      break;
+    }
+
+    const maxEnd = Math.min(limitEnd, cur + OBS_CHUNK_TARGET_MAX_CHARS);
+    const minBreak = Math.min(maxEnd, cur + OBS_CHUNK_TARGET_MIN_CHARS);
+    let splitAt = -1;
+    for (let i = maxEnd; i >= minBreak; i--) {
+      if (/\s/.test(text[i])) {
+        splitAt = i;
+        break;
+      }
+    }
+    if (splitAt === -1) {
+      const safeEnd = alignUtf16End(text, maxEnd, cur);
+      splitAt = safeEnd > cur ? safeEnd : Math.min(limitEnd, alignUtf16Start(text, maxEnd));
+    }
+
+    let segEnd = splitAt;
+    while (segEnd > cur && /\s/.test(text[segEnd - 1])) segEnd--;
+    segEnd = alignUtf16End(text, segEnd, cur);
+    if (segEnd > cur) {
+      out.push({ start: cur, end: segEnd, text: text.slice(cur, segEnd) });
+    }
+    cur = alignUtf16Start(text, splitAt);
+    while (cur < limitEnd && /\s/.test(text[cur])) cur++;
+  }
+}
+
+/**
+ * Splits long observation embed text into 150-300 char overlapping passage chunks
+ * while preserving exact offsets and tail facts when capped at OBS_MAX_CHUNKS.
+ */
+export function chunkObservationText(text: string): ObservationChunk[] {
+  if (!text || text.length <= OBS_CHUNK_THRESHOLD_CHARS) {
+    return [{ idx: 0, start: 0, end: text ? text.length : 0, text: text || '' }];
+  }
+
+  const rawPassages = splitIntoPassages(text);
+  if (rawPassages.length === 0) {
+    return [{ idx: 0, start: 0, end: text.length, text }];
+  }
+
+  const spans: PassageSpan[] = [];
+  for (const p of rawPassages) {
+    splitOversizedObservationSpan(text, p, spans);
+  }
+  if (spans.length === 0) {
+    return [{ idx: 0, start: 0, end: text.length, text }];
+  }
+
+  const rawChunks: Array<{ start: number; end: number; text: string }> = [];
+  let i = 0;
+  while (i < spans.length) {
+    const first = i;
+    let last = i;
+    while (last + 1 < spans.length) {
+      const candidateLen = spans[last + 1].end - spans[first].start;
+      const currentLen = spans[last].end - spans[first].start;
+      const count = last - first + 1;
+      if (
+        candidateLen <= OBS_CHUNK_TARGET_MAX_CHARS &&
+        (currentLen < OBS_CHUNK_TARGET_MIN_CHARS || count < 2)
+      ) {
+        last++;
+      } else {
+        break;
+      }
+    }
+    const start = spans[first].start;
+    const end = spans[last].end;
+    rawChunks.push({ start, end, text: text.slice(start, end) });
+    if (last === spans.length - 1) {
+      break;
+    }
+    i = last > first ? last : last + 1;
+  }
+
+  const selected =
+    rawChunks.length > OBS_MAX_CHUNKS
+      ? [...rawChunks.slice(0, OBS_MAX_CHUNKS - 1), rawChunks[rawChunks.length - 1]]
+      : rawChunks;
+
+  return selected.map((c, idx) => ({
+    idx,
+    start: c.start,
+    end: c.end,
+    text: c.text,
+  }));
+}
+
+/**
+ * Safely delete points from Qdrant by record_id payload filter (batched in slices of 500).
  * Never throws — logs warnings on error or skips if Qdrant is unreachable / embedder tier is none.
  */
 export async function deleteQdrantPoints(
   ids: string[],
   client?: QdrantClient | null
 ): Promise<void> {
-  if (!ids || ids.length === 0) return;
+  const cleanIds = Array.isArray(ids)
+    ? ids.filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+    : [];
+  if (cleanIds.length === 0) return;
   try {
     const recipe = resolveEmbedderRecipe();
     if (recipe.embed_tier === 'none') return;
@@ -125,14 +342,19 @@ export async function deleteQdrantPoints(
     if (!qdrant) return;
 
     const collection = getStoreMeta()?.qdrant_alias || 'brain';
-    await qdrant.delete(collection, {
-      points: ids.map(toQdrantPointId),
-    });
-    logger.debug({ count: ids.length, collection }, 'deleted points from qdrant');
+    for (let i = 0; i < cleanIds.length; i += DELETE_BATCH_SIZE) {
+      const batch = cleanIds.slice(i, i + DELETE_BATCH_SIZE);
+      await qdrant.delete(collection, {
+        filter: {
+          must: [{ key: 'record_id', match: { any: batch } }],
+        },
+      });
+    }
+    logger.debug({ count: cleanIds.length, collection }, 'deleted points from qdrant');
   } catch (err) {
     logger.warn(
       {
-        count: ids.length,
+        count: cleanIds.length,
         error: err instanceof Error ? err.message : String(err),
       },
       'failed to delete points from qdrant (ignored to preserve sqlite source of truth)'
@@ -149,22 +371,8 @@ const EMBEDDING_TABLE_BY_TYPE: Partial<Record<EmbedRecordType, string>> = {
 };
 
 function toUnixSeconds(raw: unknown): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return Math.floor(raw);
-  }
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    if (trimmed) {
-      const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
-        ? `${trimmed.replace(' ', 'T')}Z`
-        : trimmed;
-      const ms = Date.parse(iso);
-      if (Number.isFinite(ms)) {
-        return Math.floor(ms / 1000);
-      }
-    }
-  }
-  return Math.floor(Date.now() / 1000);
+  const ms = parseTimestampMs(raw);
+  return ms !== null ? Math.floor(ms / 1000) : Math.floor(Date.now() / 1000);
 }
 
 let isDrainRunning = false;
@@ -211,20 +419,30 @@ export async function drainEmbedQueue(
       break;
     }
 
-    const qdrantPointsToUpsert: Array<{ id: string; vector: number[]; payload: Record<string, any> }> = [];
+    let qdrantPointsToUpsert: Array<{ id: string; vector: number[]; payload: Record<string, any> }> = [];
     const pendingQdrantDone: Array<{ record_id: string; record_type: EmbedRecordType }> = [];
     const computedBlobs: Array<{ id: string; record_type: EmbedRecordType; blob: Buffer }> = [];
     const preparedItems: Array<{
       item: (typeof items)[number];
+      recordKey: string;
+      pointId: string;
       text: string;
       payload: Record<string, any>;
     }> = [];
+    const expectedChunksByRecord = new Map<string, number>();
+    const succeededChunksByRecord = new Map<string, number>();
+    const chunkVectorsByRecord = new Map<string, number[][]>();
+    const queuedQdrantRecordKeys = new Set<string>();
+    const settledRecordKeys = new Set<string>();
 
     for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
       const item = items[itemIdx];
+      const recordKey = `${item.record_type}:${item.record_id}`;
       try {
         let text = '';
         let payload: Record<string, any> = {};
+        let chunkEntries: Array<{ pointId: string; text: string; payload: Record<string, any> }> | null =
+          null;
 
         switch (item.record_type) {
           case 'observation': {
@@ -236,14 +454,22 @@ export async function drainEmbedQueue(
               totalProcessed++;
               continue;
             }
-            text = [
-              obs.kind === 'prompt' ? 'prompt: ' : obs.kind === 'response' ? 'response: ' : 'tool: ',
-              obs.tool_name || '',
-              obs.file_path ? ` file: ${obs.file_path}` : '',
-              obs.input ? `\ninput: ${obs.input}` : '',
-              obs.output ? `\noutput: ${obs.output}` : '',
-            ].join('');
-            payload = {
+            if (target === 'live') {
+              try {
+                extractAndLinkObservationEntities(db, obs);
+              } catch (extractErr) {
+                logger.warn(
+                  {
+                    observationId: obs.id,
+                    error: extractErr instanceof Error ? extractErr.message : String(extractErr),
+                  },
+                  'deterministic entity extraction failed for observation'
+                );
+              }
+            }
+            const cleanText = buildObservationEmbedText(obs);
+            const chunks = chunkObservationText(cleanText);
+            const basePayload = {
               record_type: 'observation',
               scope: obs.scope,
               project_id: obs.project_id,
@@ -259,8 +485,23 @@ export async function drainEmbedQueue(
               success: obs.failed === 0,
               event_at: obs.event_at ?? null,
               created_at: obs.created_at,
-              text,
             };
+            chunkEntries = chunks.map((chunk) => ({
+              pointId:
+                chunks.length <= 1
+                  ? toQdrantPointId(obs.id)
+                  : toQdrantPointId(`${obs.id}#c${chunk.idx}`),
+              text: chunk.text,
+              payload: {
+                ...basePayload,
+                record_id: obs.id,
+                chunk_idx: chunk.idx,
+                chunk_start: chunk.start,
+                chunk_end: chunk.end,
+                chunk_count: chunks.length,
+                text: chunk.text,
+              },
+            }));
             break;
           }
           case 'trajectory': {
@@ -426,7 +667,27 @@ export async function drainEmbedQueue(
           }
         }
 
-        preparedItems.push({ item, text, payload });
+        if (chunkEntries) {
+          expectedChunksByRecord.set(recordKey, chunkEntries.length);
+          for (const entry of chunkEntries) {
+            preparedItems.push({
+              item,
+              recordKey,
+              pointId: entry.pointId,
+              text: entry.text,
+              payload: entry.payload,
+            });
+          }
+        } else {
+          expectedChunksByRecord.set(recordKey, 1);
+          preparedItems.push({
+            item,
+            recordKey,
+            pointId: toQdrantPointId(item.record_id),
+            text,
+            payload,
+          });
+        }
       } catch (err) {
         const errorMsg = err instanceof Error ? err.message : String(err);
         logger.error(
@@ -444,50 +705,114 @@ export async function drainEmbedQueue(
     }
 
     if (preparedItems.length > 0) {
+      const releasePendingRecords = (slice: typeof preparedItems, errMsg: string): void => {
+        for (const pending of slice) {
+          if (settledRecordKeys.has(pending.recordKey)) continue;
+          settledRecordKeys.add(pending.recordKey);
+          chunkVectorsByRecord.delete(pending.recordKey);
+          queuedQdrantRecordKeys.delete(pending.recordKey);
+          qdrantPointsToUpsert = qdrantPointsToUpsert.filter(
+            (p) =>
+              p.payload.record_id !== pending.item.record_id ||
+              p.payload.record_type !== pending.item.record_type
+          );
+          releaseEmbedClaim(pending.item.record_id, pending.item.record_type, target, errMsg);
+        }
+      };
+
+      const failRecordOnce = (prepared: (typeof preparedItems)[number], errMsg: string): void => {
+        if (settledRecordKeys.has(prepared.recordKey)) return;
+        settledRecordKeys.add(prepared.recordKey);
+        chunkVectorsByRecord.delete(prepared.recordKey);
+        queuedQdrantRecordKeys.delete(prepared.recordKey);
+        qdrantPointsToUpsert = qdrantPointsToUpsert.filter(
+          (p) =>
+            p.payload.record_id !== prepared.item.record_id ||
+            p.payload.record_type !== prepared.item.record_type
+        );
+        logger.error(
+          {
+            recordId: prepared.item.record_id,
+            record_type: prepared.item.record_type,
+            target,
+            error: errMsg,
+          },
+          'error embedding record'
+        );
+        markEmbedFailed(prepared.item.record_id, prepared.item.record_type, target, errMsg);
+        totalFailed++;
+      };
+
       const persistVector = (
         prepared: (typeof preparedItems)[number],
         vector: number[]
       ): void => {
-        let queuedForQdrant = false;
-        const blob = serializeEmbedding(vector);
-
-        const blobTable = EMBEDDING_TABLE_BY_TYPE[prepared.item.record_type];
-        if (blobTable) {
-          if (!skipSqliteBlobUpdate) {
-            db.prepare(`UPDATE ${blobTable} SET embedding = ? WHERE id = ?`).run(
-              blob,
-              prepared.item.record_id
-            );
-          } else if (options?.onVectorsComputed) {
-            computedBlobs.push({
-              id: prepared.item.record_id,
-              record_type: prepared.item.record_type,
-              blob,
-            });
-          }
-        }
+        if (settledRecordKeys.has(prepared.recordKey)) return;
 
         if (qdrant && vector.length > 0) {
           qdrantPointsToUpsert.push({
-            id: toQdrantPointId(prepared.item.record_id),
+            id: prepared.pointId,
             vector,
             payload: { ...prepared.payload, record_id: prepared.item.record_id },
           });
-          pendingQdrantDone.push({
-            record_id: prepared.item.record_id,
-            record_type: prepared.item.record_type,
-          });
-          queuedForQdrant = true;
+          queuedQdrantRecordKeys.add(prepared.recordKey);
         }
 
-        if (!queuedForQdrant) {
-          markEmbedDone(prepared.item.record_id, prepared.item.record_type, target);
-          totalProcessed++;
+        if (vector.length > 0) {
+          const existingVectors = chunkVectorsByRecord.get(prepared.recordKey);
+          if (existingVectors) {
+            existingVectors.push(vector);
+          } else {
+            chunkVectorsByRecord.set(prepared.recordKey, [vector]);
+          }
+        }
+
+        const expectedCount = expectedChunksByRecord.get(prepared.recordKey) ?? 1;
+        const nextCount = (succeededChunksByRecord.get(prepared.recordKey) ?? 0) + 1;
+        succeededChunksByRecord.set(prepared.recordKey, nextCount);
+
+        if (nextCount >= expectedCount) {
+          settledRecordKeys.add(prepared.recordKey);
+          const sqliteVector = computeL2NormalizedMeanVector(
+            chunkVectorsByRecord.get(prepared.recordKey) ?? []
+          );
+          const blobTable = EMBEDDING_TABLE_BY_TYPE[prepared.item.record_type];
+          if (blobTable && sqliteVector.length > 0) {
+            const blob = serializeEmbedding(sqliteVector);
+            if (!skipSqliteBlobUpdate) {
+              db.prepare(`UPDATE ${blobTable} SET embedding = ? WHERE id = ?`).run(
+                blob,
+                prepared.item.record_id
+              );
+            } else if (options?.onVectorsComputed) {
+              computedBlobs.push({
+                id: prepared.item.record_id,
+                record_type: prepared.item.record_type,
+                blob,
+              });
+            }
+          }
+
+          const hasQdrantChunks = queuedQdrantRecordKeys.has(prepared.recordKey);
+          chunkVectorsByRecord.delete(prepared.recordKey);
+          queuedQdrantRecordKeys.delete(prepared.recordKey);
+
+          if (hasQdrantChunks) {
+            pendingQdrantDone.push({
+              record_id: prepared.item.record_id,
+              record_type: prepared.item.record_type,
+            });
+          } else {
+            markEmbedDone(prepared.item.record_id, prepared.item.record_type, target);
+            totalProcessed++;
+          }
         }
       };
 
       if (recipe.embed_tier === 'none') {
         for (const prepared of preparedItems) {
+          if (settledRecordKeys.has(prepared.recordKey)) continue;
+          settledRecordKeys.add(prepared.recordKey);
           markEmbedDone(prepared.item.record_id, prepared.item.record_type, target);
           totalProcessed++;
         }
@@ -497,9 +822,7 @@ export async function drainEmbedQueue(
           batchVectors = await embedDocuments(preparedItems.map((p) => p.text));
         } catch (err) {
           if (err instanceof EmbeddingConfigurationError) {
-            for (const pending of preparedItems) {
-              releaseEmbedClaim(pending.item.record_id, pending.item.record_type, target, err.message);
-            }
+            releasePendingRecords(preparedItems, err.message);
             logger.error({ target, error: err.message }, 'embedder unavailable; queue left pending');
             embedderUnavailable = true;
           } else {
@@ -514,30 +837,19 @@ export async function drainEmbedQueue(
             );
             for (let idx = 0; idx < preparedItems.length; idx++) {
               const prepared = preparedItems[idx];
+              if (settledRecordKeys.has(prepared.recordKey)) continue;
               try {
                 const vector = await embedDocument(prepared.text);
                 persistVector(prepared, vector);
               } catch (itemErr) {
                 const errorMsg = itemErr instanceof Error ? itemErr.message : String(itemErr);
                 if (itemErr instanceof EmbeddingConfigurationError) {
-                  for (const pending of preparedItems.slice(idx)) {
-                    releaseEmbedClaim(pending.item.record_id, pending.item.record_type, target, errorMsg);
-                  }
+                  releasePendingRecords(preparedItems.slice(idx), errorMsg);
                   logger.error({ target, error: errorMsg }, 'embedder unavailable; queue left pending');
                   embedderUnavailable = true;
                   break;
                 }
-                logger.error(
-                  {
-                    recordId: prepared.item.record_id,
-                    record_type: prepared.item.record_type,
-                    target,
-                    error: errorMsg,
-                  },
-                  'error embedding record'
-                );
-                markEmbedFailed(prepared.item.record_id, prepared.item.record_type, target, errorMsg);
-                totalFailed++;
+                failRecordOnce(prepared, errorMsg);
               }
               await new Promise<void>((resolve) => setImmediate(resolve));
             }
@@ -555,16 +867,21 @@ export async function drainEmbedQueue(
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
 
-    // [CR-09] Bulk upsert all computed points for this batch to Qdrant in a single roundtrip
+    // [CR-09] Bulk upsert all computed points for this batch to Qdrant in slices
     if (qdrant && qdrantPointsToUpsert.length > 0) {
       const targetCollection =
         target === 'live' ? getStoreMeta()?.qdrant_alias || 'brain' : target;
       let upsertSucceeded = false;
       let upsertErrMsg = '';
+      const upsertSlices = async () => {
+        for (let i = 0; i < qdrantPointsToUpsert.length; i += UPSERT_BATCH_SIZE) {
+          await qdrant.upsert(targetCollection, {
+            points: qdrantPointsToUpsert.slice(i, i + UPSERT_BATCH_SIZE),
+          });
+        }
+      };
       try {
-        await qdrant.upsert(targetCollection, {
-          points: qdrantPointsToUpsert,
-        });
+        await upsertSlices();
         upsertSucceeded = true;
       } catch (qdrantErr: any) {
         // If collection was not created yet (e.g. freshly started Qdrant container), create it and retry once
@@ -572,9 +889,7 @@ export async function drainEmbedQueue(
         if (recipe.embed_dim > 0 && (qdrantErr?.status === 404 || upsertErrMsg.toLowerCase().includes('not found'))) {
           try {
             await createQdrantCollectionWithIndexes(qdrant, targetCollection, recipe.embed_dim);
-            await qdrant.upsert(targetCollection, {
-              points: qdrantPointsToUpsert,
-            });
+            await upsertSlices();
             upsertSucceeded = true;
           } catch (retryErr) {
             upsertErrMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
@@ -708,6 +1023,7 @@ export async function createQdrantCollectionWithIndexes(
   });
 
   const keywordFields = [
+    'record_id',
     'scope',
     'project_id',
     'project_ancestors',

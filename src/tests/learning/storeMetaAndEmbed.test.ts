@@ -216,7 +216,7 @@ describe('storeMetaAndEmbed', () => {
       expect(mockClient.delete).not.toHaveBeenCalled();
     });
 
-    it('invokes Qdrant delete with point ids when embed tier is active', async () => {
+    it('invokes Qdrant delete with record_id payload filter in batches of 500 when embed tier is active', async () => {
       process.env.BRAIN_EMBED = 'local';
       verifyOrCreateStoreMeta();
       const mockClient = { delete: jest.fn().mockResolvedValue({}) };
@@ -224,7 +224,9 @@ describe('storeMetaAndEmbed', () => {
       const id2 = '22222222-2222-4222-8222-222222222222';
       await deleteQdrantPoints([id1, id2], mockClient as any);
       expect(mockClient.delete).toHaveBeenCalledWith('brain', {
-        points: [id1, id2],
+        filter: {
+          must: [{ key: 'record_id', match: { any: [id1, id2] } }],
+        },
       });
     });
 

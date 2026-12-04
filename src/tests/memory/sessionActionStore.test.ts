@@ -11,6 +11,10 @@ import {
   listSessions,
   getSessionDetails,
   getLatestSessionSummary,
+  isAgentScratchPath,
+  formatSessionFilePath,
+  isAutoRollupSummary,
+  parseAutoRollupCounts,
 } from '../../memory/sessionStore';
 import {
   createAction,
@@ -134,8 +138,14 @@ describe('Phase 1+2: Sessions, Next Actions, Provenance, and Lesson Notes', () =
       const ended = endSession('sess-rollup');
       expect(ended).toBeDefined();
       expect(ended?.summary).toBe(
-        '2 observations (1 errors). Tools: read_file, run_command. Files: src/app.ts, src/memory/sessionStore.ts.'
+        '2 observations (1 errors). Tools: read_file, run_command. Files (2): src/app.ts, src/memory/sessionStore.ts.'
       );
+      expect(JSON.parse(ended!.files_touched_json!)).toEqual([
+        'src/app.ts',
+        'src/memory/sessionStore.ts',
+      ]);
+      expect(ended?.observation_count).toBe(2);
+      expect(ended?.error_count).toBe(1);
 
       // Session with zero observations
       startSession({
@@ -174,6 +184,157 @@ describe('Phase 1+2: Sessions, Next Actions, Provenance, and Lesson Notes', () =
       const reopened = getSession('sess-reopen');
       expect(reopened?.status).toBe('active');
       expect(reopened?.ended_at).toBeNull();
+      expect(reopened?.observation_count).toBe(1);
+      expect(reopened?.error_count).toBe(0);
+      expect(reopened?.summary).toBe('1 observations (0 errors). Tools: read_file.');
+    });
+
+    it('filters agent scratch paths, formats repo-relative paths safely, caps compact summaries, and hydrates live active session stats over store and HTTP', async () => {
+      // 1. Scratch-path detection
+      expect(
+        isAgentScratchPath('/home/derrick/.gemini/antigravity-cli/brain/44ce/steps/1/output.txt')
+      ).toBe(true);
+      expect(isAgentScratchPath('/home/derrick/.gemini/antigravity-cli/mcp/server.json')).toBe(true);
+      expect(isAgentScratchPath('/home/derrick/.gemini/antigravity-cli/builtin/skills/a.md')).toBe(
+        true
+      );
+      expect(
+        isAgentScratchPath('/home/derrick/.claude/projects/my-proj/tool-results/toolu_123.txt')
+      ).toBe(true);
+      expect(
+        isAgentScratchPath('/home/derrick/.claude/projects/my-proj/scratchpad/draft.md')
+      ).toBe(true);
+      expect(isAgentScratchPath('/tmp/claude-4821/scratchpad/out.log')).toBe(true);
+      expect(isAgentScratchPath('C:\\Users\\dev\\.neuralbrain\\spool\\item.json')).toBe(true);
+      expect(isAgentScratchPath('/home/derrick/.neuralbrain/sessions/sess_1.json')).toBe(true);
+      expect(isAgentScratchPath('/home/derrick/Projects/neuralbrain/src/app.ts')).toBe(false);
+      expect(isAgentScratchPath('/home/derrick/.claude/projects/my-proj/notes.md')).toBe(false);
+
+      // 2. Repo-relative formatting with strict directory-boundary check
+      expect(
+        formatSessionFilePath(
+          '/home/derrick/Projects/neuralbrain/src/learning/search.ts',
+          '/home/derrick/Projects/neuralbrain/'
+        )
+      ).toBe('src/learning/search.ts');
+      expect(formatSessionFilePath('/repo-other/a.ts', '/repo')).toBe('/repo-other/a.ts');
+      expect(formatSessionFilePath('./src/app.ts', '/repo')).toBe('src/app.ts');
+      expect(formatSessionFilePath('C:\\repo\\src\\cli.ts', 'C:\\repo')).toBe('src/cli.ts');
+
+      // 3. Compact summary caps (>12 tools, >5 files) + full filtered files_touched_json + live reactivation
+      startSession({
+        id: 'sess-live-compact',
+        scope: 'project',
+        project_id: 'nb-live',
+        cwd: '/workspace/repo',
+      });
+
+      const obsBatch: Parameters<typeof captureObservations>[0] = [];
+      for (let i = 1; i <= 14; i++) {
+        obsBatch.push({
+          scope: 'project',
+          project_id: 'nb-live',
+          session_id: 'sess-live-compact',
+          kind: 'tool_call',
+          tool_name: `tool_${String(i).padStart(2, '0')}`,
+          file_path:
+            i <= 7
+              ? `/workspace/repo/src/file_${i}.ts`
+              : i === 8
+                ? '/home/derrick/.gemini/antigravity-cli/brain/id/scratch/output.txt'
+                : i === 9
+                  ? '/home/derrick/.claude/projects/p/tool-results/out.txt'
+                  : undefined,
+          input: `raw input ${i}`,
+          failed: i === 1 ? 1 : 0,
+        });
+      }
+      captureObservations(obsBatch);
+
+      // Ended at 14 observations -> summary capped to 12 tools + 5 files, while files_touched_json keeps all 7 filtered repo-relative paths
+      const ended1 = endSession('sess-live-compact');
+      expect(ended1?.observation_count).toBe(14);
+      expect(ended1?.error_count).toBe(1);
+      expect(ended1?.summary).toBe(
+        '14 observations (1 errors). Tools: tool_01, tool_02, tool_03, tool_04, tool_05, tool_06, tool_07, tool_08, tool_09, tool_10, tool_11, tool_12 (+2 more). Files (7): src/file_1.ts, src/file_2.ts, src/file_3.ts, src/file_4.ts, src/file_5.ts (+2 more).'
+      );
+      expect(JSON.parse(ended1!.files_touched_json!)).toEqual([
+        'src/file_1.ts',
+        'src/file_2.ts',
+        'src/file_3.ts',
+        'src/file_4.ts',
+        'src/file_5.ts',
+        'src/file_6.ts',
+        'src/file_7.ts',
+      ]);
+
+      // Reactivate with a 15th observation (error) -> active session MUST show live 15 observations (2 errors), not stale 14
+      captureObservations([
+        {
+          scope: 'project',
+          project_id: 'nb-live',
+          session_id: 'sess-live-compact',
+          kind: 'tool_call',
+          tool_name: 'tool_01',
+          file_path: '/workspace/repo-other/external.ts',
+          input: 'raw input 15',
+          failed: 1,
+        },
+      ]);
+
+      const live = getSession('sess-live-compact');
+      expect(live?.status).toBe('active');
+      expect(live?.observation_count).toBe(15);
+      expect(live?.error_count).toBe(2);
+      expect(live?.summary).toContain('15 observations (2 errors).');
+      expect(live?.summary).toContain('Files (8):');
+
+      const listed = listSessions({ projectId: 'nb-live' }).find(
+        (s) => s.id === 'sess-live-compact'
+      );
+      expect(listed?.observation_count).toBe(15);
+      expect(listed?.error_count).toBe(2);
+      expect(listed?.summary).toContain('15 observations (2 errors).');
+
+      const details = getSessionDetails('sess-live-compact');
+      expect(details?.session.observation_count).toBe(15);
+      expect(details?.session.summary).toContain('15 observations (2 errors).');
+
+      // HTTP GET /sessions and GET /sessions/:id surface live counts and live summary
+      const apiKey = 'test-sess-live-key';
+      getDb()
+        .prepare('INSERT INTO api_keys (id, name, key) VALUES (?, ?, ?)')
+        .run('key-sess-live', 'sess-live', apiKey);
+      const app = createApp();
+
+      const httpList = await request(app)
+        .get('/sessions?project_id=nb-live')
+        .set('Authorization', `Bearer ${apiKey}`);
+      expect(httpList.status).toBe(200);
+      const httpSess = httpList.body.sessions.find((s: any) => s.id === 'sess-live-compact');
+      expect(httpSess.observation_count).toBe(15);
+      expect(httpSess.error_count).toBe(2);
+      expect(httpSess.summary).toContain('15 observations (2 errors).');
+
+      const httpDetail = await request(app)
+        .get('/sessions/sess-live-compact')
+        .set('Authorization', `Bearer ${apiKey}`);
+      expect(httpDetail.status).toBe(200);
+      expect(httpDetail.body.session.observation_count).toBe(15);
+      expect(httpDetail.body.session.error_count).toBe(2);
+
+      // Raw observations remain 100% untouched
+      const rawObs1 = getDb()
+        .prepare("SELECT file_path, input FROM observations WHERE session_id = 'sess-live-compact' ORDER BY rowid ASC LIMIT 1")
+        .get() as { file_path: string; input: string };
+      expect(rawObs1.file_path).toBe('/workspace/repo/src/file_1.ts');
+      expect(rawObs1.input).toBe('raw input 1');
+
+      // Explicit files_touched still overrides rollup.files when provided
+      const explicitOverride = endSession('sess-live-compact', {
+        files_touched: ['explicit/override.ts'],
+      });
+      expect(JSON.parse(explicitOverride!.files_touched_json!)).toEqual(['explicit/override.ts']);
     });
 
     it('lists sessions with filters and returns full session details with provenance', () => {
@@ -574,7 +735,7 @@ describe('Phase 1+2: Sessions, Next Actions, Provenance, and Lesson Notes', () =
       ).toThrow(/conflicts|already exists/i);
     });
 
-    it('redacts secrets in endSession summary and actionStore createAction/updateAction', () => {
+    it('redacts secrets in endSession summary, files_touched_json, and actionStore createAction/updateAction', () => {
       const secret = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456';
       startSession({ id: 'sess-redact', scope: 'global' });
       const ended = endSession('sess-redact', {
@@ -582,6 +743,50 @@ describe('Phase 1+2: Sessions, Next Actions, Provenance, and Lesson Notes', () =
       });
       expect(ended?.summary).not.toContain(secret);
       expect(ended?.summary).toContain('[REDACTED_API_KEY]');
+
+      // Observation file_path containing secret is redacted in BOTH summary and auto-populated files_touched_json
+      startSession({ id: 'sess-redact-obs-path', scope: 'global' });
+      captureObservations([
+        {
+          scope: 'global',
+          session_id: 'sess-redact-obs-path',
+          kind: 'tool_call',
+          tool_name: 'read_file',
+          file_path: `configs/${secret}.json`,
+          input: 'read config',
+        },
+      ]);
+      const endedObsPath = endSession('sess-redact-obs-path');
+      expect(endedObsPath?.summary).not.toContain(secret);
+      expect(endedObsPath?.summary).toContain('configs/[REDACTED_API_KEY].json');
+      expect(endedObsPath?.files_touched_json).not.toContain(secret);
+      expect(JSON.parse(endedObsPath!.files_touched_json!)).toEqual([
+        'configs/[REDACTED_API_KEY].json',
+      ]);
+
+      // Explicit files_touched filters non-string/blank items and redacts secrets
+      startSession({ id: 'sess-redact-explicit-files', scope: 'global' });
+      const endedExplicit = endSession('sess-redact-explicit-files', {
+        files_touched: [
+          `  secrets/${secret}.env  `,
+          null as any,
+          123 as any,
+          {} as any,
+          '   ',
+          'src/app.ts',
+        ],
+      });
+      expect(endedExplicit?.files_touched_json).not.toContain(secret);
+      expect(JSON.parse(endedExplicit!.files_touched_json!)).toEqual([
+        'secrets/[REDACTED_API_KEY].env',
+        'src/app.ts',
+      ]);
+
+      // Explicit files_touched with only invalid/blank elements preserves empty array '[]'
+      const endedEmptyExplicit = endSession('sess-redact-explicit-files', {
+        files_touched: [null as any, 42 as any, '  '],
+      });
+      expect(endedEmptyExplicit?.files_touched_json).toBe('[]');
 
       const act = createAction({
         scope: 'global',
@@ -873,6 +1078,324 @@ describe('Phase 1+2: Sessions, Next Actions, Provenance, and Lesson Notes', () =
         .prepare("SELECT status FROM embed_queue WHERE record_id = ? AND record_type = 'action'")
         .get(next.id) as { status: string } | undefined;
       expect(qRow?.status).toBe('pending');
+    });
+  });
+
+  describe('Task 6b Items #3–#7: Archive-aware stats, handoff preference, home-prefix path sanitization, and batched hydration', () => {
+    it('counts both active and archived observations in session stats and endSession rollup using idx_obs_arc_session', () => {
+      const db = getDb();
+      startSession({
+        id: 'sess-archive-rollup',
+        scope: 'project',
+        project_id: 'neuralbrain',
+        cwd: '/workspace/neuralbrain',
+      });
+
+      const plan = db
+        .prepare('EXPLAIN QUERY PLAN SELECT failed FROM observations_archive WHERE session_id = ?')
+        .all('sess-archive-rollup') as Array<{ detail: string }>;
+      expect(plan.map((p) => p.detail).join(' ')).toContain('idx_obs_arc_session');
+
+      captureObservations([
+        {
+          id: 'obs-arc-sess-1',
+          scope: 'project',
+          project_id: 'neuralbrain',
+          session_id: 'sess-archive-rollup',
+          kind: 'tool_call',
+          tool_name: 'read_file',
+          file_path: '/workspace/neuralbrain/src/active.ts',
+          input: 'read active',
+          failed: false,
+        },
+      ]);
+
+      const now = Math.floor(Date.now() / 1000);
+      db.prepare(`
+        INSERT INTO observations_archive (
+          id, original_observation_id, scope, project_id, session_id, kind,
+          tool_name, file_path, input, failed, created_at, archived_at
+        ) VALUES (?, ?, 'project', 'neuralbrain', 'sess-archive-rollup', 'tool_call', ?, ?, 'edit archived', ?, ?, ?)
+      `).run(
+        'arc_1',
+        'obs-arc-sess-2',
+        'edit_file',
+        '/workspace/neuralbrain/src/archived.ts',
+        1,
+        now - 4000,
+        now - 100
+      );
+
+      const live = getSession('sess-archive-rollup')!;
+      expect(live.observation_count).toBe(2);
+      expect(live.error_count).toBe(1);
+      expect(live.summary).toContain('2 observations (1 errors)');
+      expect(live.summary).toContain('edit_file');
+      expect(live.summary).toContain('read_file');
+      expect(live.summary).toContain('src/archived.ts');
+      expect(live.summary).toContain('src/active.ts');
+
+      const ended = endSession('sess-archive-rollup')!;
+      expect(ended.observation_count).toBe(2);
+      expect(ended.error_count).toBe(1);
+      expect(ended.summary).toContain('2 observations (1 errors)');
+      expect(JSON.parse(ended.files_touched_json!)).toEqual(['src/active.ts', 'src/archived.ts']);
+    });
+
+    it('prefers agent-written handoffs ahead of newer auto-rollups in getLatestSessionSummary across tiers while preserving hierarchy', () => {
+      const db = getDb();
+      expect(isAutoRollupSummary('0 observations recorded.')).toBe(true);
+      expect(isAutoRollupSummary('12 observations (2 errors). Tools: read_file. Files (1): src/a.ts.')).toBe(true);
+      expect(isAutoRollupSummary('Completed schema refactor cleanly.')).toBe(false);
+      expect(parseAutoRollupCounts('7 observations (3 errors).')).toEqual({ total: 7, errors: 3 });
+      expect(parseAutoRollupCounts('Manual summary')).toBeNull();
+
+      // Exact project has an older agent handoff and a NEWER auto-rollup
+      startSession({ id: 'sess-proj-handoff', scope: 'project', project_id: 'acme/cogs' });
+      endSession('sess-proj-handoff', {
+        summary: 'Implemented retry backoff for cogs worker.',
+        handoff_summary_id: 'sum_handoff_cogs',
+      });
+      startSession({ id: 'sess-proj-auto', scope: 'project', project_id: 'acme/cogs' });
+      captureObservations([
+        {
+          scope: 'project',
+          project_id: 'acme/cogs',
+          session_id: 'sess-proj-auto',
+          kind: 'tool_call',
+          tool_name: 'Bash',
+          input: 'check',
+        },
+      ]);
+      endSession('sess-proj-auto');
+      db.prepare("UPDATE sessions SET ended_at = '2026-11-20T10:00:00Z' WHERE id = ?").run('sess-proj-handoff');
+      db.prepare("UPDATE sessions SET ended_at = '2026-11-29T10:00:00Z' WHERE id = ?").run('sess-proj-auto');
+
+      const exactPreferred = getLatestSessionSummary('acme/cogs');
+      expect(exactPreferred?.id).toBe('sess-proj-handoff');
+      expect(exactPreferred?.match_tier).toBe('exact');
+
+      // Subproject with only auto-rollups prefers exact-project auto-rollup ahead of ancestor hierarchy,
+      // and ancestor fallback prefers ancestor handoff ahead of newer ancestor auto-rollup
+      startSession({ id: 'sess-sub-auto-only', scope: 'project', project_id: 'acme/cogs/sub' });
+      endSession('sess-sub-auto-only');
+      expect(getLatestSessionSummary('acme/cogs/sub')?.id).toBe('sess-sub-auto-only');
+
+      startSession({ id: 'sess-sub-empty', scope: 'project', project_id: 'acme/cogs/leaf' });
+      const inheritedFromParent = getLatestSessionSummary('acme/cogs/leaf');
+      expect(inheritedFromParent?.id).toBe('sess-proj-handoff');
+      expect(inheritedFromParent?.match_tier).toBe('ancestor');
+
+      // Global scope also prefers explicit prose summary over newer auto-rollup within 14 days
+      startSession({ id: 'sess-glob-prose', scope: 'global' });
+      endSession('sess-glob-prose', { summary: 'Global release checklist verified.' });
+      startSession({ id: 'sess-glob-auto', scope: 'global' });
+      endSession('sess-glob-auto');
+      db.prepare("UPDATE sessions SET ended_at = '2026-11-20T10:00:00Z' WHERE id = ?").run('sess-glob-prose');
+      db.prepare("UPDATE sessions SET ended_at = '2026-11-29T10:00:00Z' WHERE id = ?").run('sess-glob-auto');
+      expect(getLatestSessionSummary()?.id).toBe('sess-glob-prose');
+
+      // Explicit handoff older than 14 days yields to fresh recent auto-rollup
+      db.prepare("UPDATE sessions SET ended_at = '2026-11-01T10:00:00Z' WHERE id = ?").run('sess-proj-handoff');
+      expect(getLatestSessionSummary('acme/cogs')?.id).toBe('sess-proj-auto');
+
+      db.prepare("UPDATE sessions SET ended_at = '2026-11-01T10:00:00Z' WHERE id = ?").run('sess-glob-prose');
+      expect(getLatestSessionSummary()?.id).toBe('sess-glob-auto');
+    });
+
+    it('sanitizes home-directory prefixes without cwd and runs consistent pipeline on explicit files_touched', () => {
+      // Missing cwd with matching projectId basename strips up through /<basename>/
+      expect(
+        formatSessionFilePath(
+          '/home/derrick/Projects/neuralbrain/src/memory/sessionStore.ts',
+          null,
+          'neuralbrain'
+        )
+      ).toBe('src/memory/sessionStore.ts');
+      expect(
+        formatSessionFilePath(
+          '/Users/alice/dev/calendar/src/index.ts',
+          undefined,
+          'acme/socials/calendar'
+        )
+      ).toBe('src/index.ts');
+      expect(
+        formatSessionFilePath(
+          'C:\\Users\\alice\\repos\\calendar\\src\\win.ts',
+          null,
+          'acme/socials/calendar'
+        )
+      ).toBe('src/win.ts');
+      expect(
+        formatSessionFilePath(
+          '/mnt/c/Users/alice/repos/other/src/wsl.ts',
+          null,
+          'neuralbrain'
+        )
+      ).toBe('~/repos/other/src/wsl.ts');
+      // Username matching basename does not strip username directory itself
+      expect(
+        formatSessionFilePath('/home/alice/work/notes.md', null, 'alice')
+      ).toBe('~/work/notes.md');
+
+      const secret = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456';
+      startSession({ id: 'sess-files-pipeline', scope: 'project', project_id: 'neuralbrain' });
+      const ended = endSession('sess-files-pipeline', {
+        files_touched: [
+          '/home/derrick/Projects/neuralbrain/src/a.ts',
+          '/home/derrick/.gemini/antigravity-cli/brain/conv/scratch.md',
+          `/home/derrick/Projects/neuralbrain/configs/${secret}.json`,
+          '/home/derrick/Projects/neuralbrain/src/a.ts',
+        ],
+      });
+      expect(JSON.parse(ended!.files_touched_json!)).toEqual([
+        'configs/[REDACTED_API_KEY].json',
+        'src/a.ts',
+      ]);
+    });
+
+    it('refreshes stale ended auto-rollups on late observations without overwriting agent handoffs and avoids N+1 queries', () => {
+      const db = getDb();
+
+      // Ended session with auto-rollup gets a late observation while staying ended -> stale auto-rollup refreshed
+      startSession({ id: 'sess-late-auto', scope: 'project', project_id: 'nb-late' });
+      captureObservations([
+        {
+          scope: 'project',
+          project_id: 'nb-late',
+          session_id: 'sess-late-auto',
+          kind: 'tool_call',
+          tool_name: 'read_file',
+          input: 'one',
+          failed: false,
+        },
+      ]);
+      const closedAuto = endSession('sess-late-auto')!;
+      expect(closedAuto.status).toBe('completed');
+      expect(closedAuto.summary).toContain('1 observations (0 errors)');
+
+      db.prepare(`
+        INSERT INTO observations (
+          id, scope, project_id, session_id, kind, tool_name, file_path, input, failed, created_at
+        ) VALUES ('obs-late-direct-1', 'project', 'nb-late', 'sess-late-auto', 'tool_call', 'Bash', 'src/late.ts', 'late cmd', 1, ?)
+      `).run(Math.floor(Date.now() / 1000));
+
+      const refreshedAuto = getSession('sess-late-auto')!;
+      expect(refreshedAuto.status).toBe('completed');
+      expect(refreshedAuto.observation_count).toBe(2);
+      expect(refreshedAuto.error_count).toBe(1);
+      expect(refreshedAuto.summary).toContain('2 observations (1 errors)');
+      expect(refreshedAuto.summary).toContain('Bash');
+      expect(refreshedAuto.summary).toContain('src/late.ts');
+
+      // Ended session with explicit agent-written summary NEVER gets overwritten when late observations exist
+      startSession({ id: 'sess-late-manual', scope: 'project', project_id: 'nb-late' });
+      endSession('sess-late-manual', { summary: 'Authoritative manual handoff prose.' });
+      db.prepare(`
+        INSERT INTO observations (
+          id, scope, project_id, session_id, kind, tool_name, input, failed, created_at
+        ) VALUES ('obs-late-direct-2', 'project', 'nb-late', 'sess-late-manual', 'tool_call', 'Bash', 'extra', 0, ?)
+      `).run(Math.floor(Date.now() / 1000));
+      const fetchedManual = getSession('sess-late-manual')!;
+      expect(fetchedManual.status).toBe('completed');
+      expect(fetchedManual.observation_count).toBe(1);
+      expect(fetchedManual.summary).toBe('Authoritative manual handoff prose.');
+
+      // Create 10 active sessions and verify listSessions executes <= 3 observation SQL queries total (no N+1)
+      for (let i = 0; i < 10; i++) {
+        startSession({ id: `sess-batch-${i}`, scope: 'project', project_id: 'nb-batch-perf' });
+        captureObservations([
+          {
+            scope: 'project',
+            project_id: 'nb-batch-perf',
+            session_id: `sess-batch-${i}`,
+            kind: 'tool_call',
+            tool_name: 'read_file',
+            file_path: `src/file_${i}.ts`,
+            input: `read ${i}`,
+          },
+        ]);
+      }
+
+      const prepareSpy = jest.spyOn(db, 'prepare');
+      const batchListed = listSessions({ projectId: 'nb-batch-perf', limit: 20 });
+      expect(batchListed).toHaveLength(10);
+      for (const s of batchListed) {
+        expect(s.observation_count).toBe(1);
+        expect(s.summary).toContain('1 observations (0 errors)');
+      }
+      const obsQueries = prepareSpy.mock.calls.filter(([sql]) =>
+        typeof sql === 'string' && sql.includes('observations')
+      );
+      expect(obsQueries.length).toBeLessThanOrEqual(3);
+      prepareSpy.mockRestore();
+    });
+
+    it('preserves stored summary and observation/error counts on ended sessions after 90-day observation purge while updating on late arrivals', () => {
+      const db = getDb();
+      startSession({ id: 'sess-purged-hist', scope: 'project', project_id: 'nb-purge' });
+      captureObservations([
+        {
+          id: 'obs-purge-1',
+          scope: 'project',
+          project_id: 'nb-purge',
+          session_id: 'sess-purged-hist',
+          kind: 'tool_call',
+          tool_name: 'read_file',
+          file_path: 'src/purged.ts',
+          input: 'read',
+          failed: false,
+        },
+        {
+          id: 'obs-purge-2',
+          scope: 'project',
+          project_id: 'nb-purge',
+          session_id: 'sess-purged-hist',
+          kind: 'tool_call',
+          tool_name: 'Bash',
+          input: 'test',
+          failed: true,
+        },
+      ]);
+
+      const ended = endSession('sess-purged-hist')!;
+      expect(ended.observation_count).toBe(2);
+      expect(ended.error_count).toBe(1);
+      expect(ended.summary).toContain('2 observations (1 errors)');
+      expect(ended.summary).toContain('src/purged.ts');
+
+      // Move one observation into observations_archive, then simulate 90-day purge clearing both tables
+      const now = Math.floor(Date.now() / 1000);
+      db.prepare(
+        `INSERT INTO observations_archive (id, original_observation_id, scope, project_id, session_id, kind, tool_name, file_path, input, failed, created_at, archived_at)
+         VALUES ('arc-purge-2', 'obs-purge-2', 'project', 'nb-purge', 'sess-purged-hist', 'tool_call', 'Bash', NULL, 'test', 1, ?, ?)`
+      ).run(now - 95 * 86400, now - 91 * 86400);
+      db.prepare('DELETE FROM observations WHERE session_id = ?').run('sess-purged-hist');
+      db.prepare('DELETE FROM observations_archive WHERE session_id = ?').run('sess-purged-hist');
+
+      const afterPurge = getSession('sess-purged-hist')!;
+      expect(afterPurge.summary).toBe(ended.summary);
+      expect(afterPurge.observation_count).toBe(2);
+      expect(afterPurge.error_count).toBe(1);
+      expect(listSessions({ projectId: 'nb-purge' })[0]).toMatchObject({
+        id: 'sess-purged-hist',
+        summary: ended.summary,
+        observation_count: 2,
+        error_count: 1,
+      });
+
+      // If more observations arrive exceeding the stored rollup totals, summary & counts recompute upward
+      for (let i = 1; i <= 3; i++) {
+        db.prepare(
+          `INSERT INTO observations (id, scope, project_id, session_id, kind, tool_name, input, failed, created_at)
+           VALUES (?, 'project', 'nb-purge', 'sess-purged-hist', 'tool_call', 'edit_file', 'late', ?, ?)`
+        ).run(`obs-late-recomp-${i}`, i <= 2 ? 1 : 0, now);
+      }
+      const afterLate = getSession('sess-purged-hist')!;
+      expect(afterLate.observation_count).toBe(3);
+      expect(afterLate.error_count).toBe(2);
+      expect(afterLate.summary).toContain('3 observations (2 errors)');
+      expect(afterLate.summary).toContain('edit_file');
     });
   });
 });

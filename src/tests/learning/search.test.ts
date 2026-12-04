@@ -159,7 +159,7 @@ describe('hybridSearch', () => {
     expect(unknownIds).not.toContain(noteGlobal.id);
   });
 
-  it('filters by grains correctly', async () => {
+  it('filters by record_types correctly', async () => {
     verifyOrCreateStoreMeta();
     setCustomEmbedder(async () => [1, 0, 0, 0]);
 
@@ -382,8 +382,23 @@ describe('hybridSearch', () => {
       record_types: ['observation'],
     });
     expect(obsRes.results).toHaveLength(1);
-    expect(obsRes.results[0].record.input.length).toBeLessThanOrEqual(2003);
-    expect(obsRes.results[0].record.output.length).toBeLessThanOrEqual(2003);
+    expect(obsRes.results[0].snippet).toBeTruthy();
+    expect(obsRes.results[0].snippet!.length).toBeLessThanOrEqual(600);
+    expect(obsRes.results[0].record.input).toBeUndefined();
+    expect(obsRes.results[0].record.output).toBeUndefined();
+    expect(obsRes.results[0].record.condensed_text).toBeUndefined();
+    expect(obsRes.results[0].record.resolved_dates_json).toBeUndefined();
+    expect(obsRes.results[0].record.tool_name).toBe('Bash');
+
+    const obsFullRes = await hybridSearch({
+      q: 'cmd',
+      project_id: 'p-obs-trunc',
+      record_types: ['observation'],
+      include_full_record: true,
+    });
+    expect(obsFullRes.results).toHaveLength(1);
+    expect(obsFullRes.results[0].record.input.length).toBeLessThanOrEqual(2003);
+    expect(obsFullRes.results[0].record.output.length).toBeLessThanOrEqual(2003);
 
     // 2. Hydrate Qdrant hit outside newest 500 SQLite rows
     const oldNote = createNote({

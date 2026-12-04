@@ -13,6 +13,7 @@ import { captureTrajectories } from '../../memory/trajectoryStore';
 import { createAction } from '../../memory/actionStore';
 import { upsertEntity } from '../../memory/graphStore';
 import { startSession } from '../../memory/sessionStore';
+import { recordDeadLetter } from '../../memory/deadLetterStore';
 
 describe('Web Operator Dashboard & UI Route Tests', () => {
   const originalEnv = { ...process.env };
@@ -227,11 +228,43 @@ describe('Web Operator Dashboard & UI Route Tests', () => {
       expect(res.text).toContain('/dashboard/api/graph/entities');
       expect(res.text).toContain('/dashboard/api/graph/edges');
       expect(res.text).toContain('https?:\\/\\/');
+      expect(res.text).toContain("recordType === 'observation'");
+      expect(res.text).toContain('item.snippet');
 
       // Permanent check: Validate that app.js is syntactically valid JavaScript
       expect(() => {
         new vm.Script(res.text);
       }).not.toThrow();
+    });
+
+    it('POST /search observation hit returns populated snippet without redundant record.input/output for dashboard search cards', async () => {
+      captureObservations([
+        {
+          id: 'obs-dash-search-1',
+          scope: 'project',
+          project_id: 'nb-dash-obs',
+          kind: 'tool_call',
+          tool_name: 'Bash',
+          input: 'run smoke test',
+          output: 'dashboard observation compact snippet check passed',
+        },
+      ]);
+
+      const searchRes = await request(app)
+        .post('/search')
+        .set('Authorization', `Bearer ${testApiKey}`)
+        .send({
+          q: 'compact snippet check',
+          project_id: 'nb-dash-obs',
+          record_types: ['observation'],
+        });
+
+      expect(searchRes.status).toBe(200);
+      expect(searchRes.body.results).toHaveLength(1);
+      const hit = searchRes.body.results[0];
+      expect(hit.snippet).toContain('dashboard observation compact snippet check passed');
+      expect('input' in hit.record).toBe(false);
+      expect('output' in hit.record).toBe(false);
     });
   });
 
@@ -292,7 +325,7 @@ describe('Web Operator Dashboard & UI Route Tests', () => {
 
   describe('Dashboard BFF API Endpoints', () => {
     it('GET /dashboard/api/stats returns full telemetry snapshot', async () => {
-      // Seed data across grains
+      // Seed data across model types
       createNote({
         scope: 'project',
         projectId: 'example-app',
@@ -1086,6 +1119,91 @@ describe('Web Operator Dashboard & UI Route Tests', () => {
       expect(css).toContain('.summary-collapsible-row');
       expect(js).toContain('summary-collapsible-row');
       expect(html).not.toContain('id="projectQuickCarousel"');
+    });
+
+    it('GET /dashboard/api/dead-letters and DELETE /dashboard/api/dead-letters inspect and clear dead letters', async () => {
+      recordDeadLetter({
+        source: 'capture',
+        reason: 'schema_invalid',
+        producer: null,
+        payload: { session_id: 's1', scope: 'project' },
+      });
+      recordDeadLetter({
+        source: 'consolidate',
+        reason: 'not_verbatim',
+        producer: 'agent',
+        payload: { lease_id: 'l-1', claims: [] },
+      });
+
+      const listAll = await request(app)
+        .get('/dashboard/api/dead-letters')
+        .set('Authorization', `Bearer ${testApiKey}`);
+      expect(listAll.status).toBe(200);
+      expect(listAll.body.total).toBe(2);
+      expect(listAll.body.items).toHaveLength(2);
+      expect(listAll.body.bySource.capture).toBe(1);
+      expect(listAll.body.bySource.consolidate).toBe(1);
+
+      const listFiltered = await request(app)
+        .get('/dashboard/api/dead-letters?source=capture&reason=schema_invalid')
+        .set('Authorization', `Bearer ${testApiKey}`);
+      expect(listFiltered.status).toBe(200);
+      expect(listFiltered.body.items).toHaveLength(1);
+      expect(listFiltered.body.items[0].source).toBe('capture');
+
+      const clearRes = await request(app)
+        .delete('/dashboard/api/dead-letters')
+        .set('Authorization', `Bearer ${testApiKey}`);
+      expect(clearRes.status).toBe(200);
+      expect(clearRes.body.success).toBe(true);
+      expect(clearRes.body.deleted).toBe(2);
+
+      const afterClear = await request(app)
+        .get('/dashboard/api/dead-letters')
+        .set('Authorization', `Bearer ${testApiKey}`);
+      expect(afterClear.status).toBe(200);
+      expect(afterClear.body.total).toBe(0);
+      expect(afterClear.body.items).toHaveLength(0);
+
+      const htmlRes = await request(app)
+        .get('/dashboard')
+        .set('Authorization', `Bearer ${testApiKey}`);
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.text).toContain('id="btnInspectDeadLetters"');
+      expect(htmlRes.text).toContain('id="btnClearDeadLetters"');
+    });
+
+    it('renders Live Feed SSE markup, styles, EventSource handler, and omits timer-based stats polling', async () => {
+      const [htmlRes, cssRes, jsRes] = await Promise.all([
+        request(app).get('/dashboard'),
+        request(app).get('/dashboard/styles.css'),
+        request(app).get('/dashboard/app.js'),
+      ]);
+
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.text).toContain('id="liveFeedList"');
+      expect(htmlRes.text).toContain('id="btnLiveFeedInfo"');
+      expect(htmlRes.text).toContain('id="liveFeedInfoPopover"');
+      expect(htmlRes.text).toContain('id="liveFeedStatusBadge"');
+      expect(htmlRes.text).toContain('The viewer keeps one SSE connection open');
+
+      expect(cssRes.status).toBe(200);
+      expect(cssRes.text).toContain('.live-feed-info-btn');
+      expect(cssRes.text).toMatch(/\.live-feed-info-btn\s*\{[^}]*cursor:\s*pointer/s);
+      expect(cssRes.text).toContain('.live-feed-popover');
+      expect(cssRes.text).toContain('.live-feed-badge-emerald');
+      expect(cssRes.text).toContain('.live-feed-badge-rose');
+
+      expect(jsRes.status).toBe(200);
+      expect(jsRes.text).toContain("new EventSource('/dashboard/api/events')");
+      expect(jsRes.text).toContain('connectLiveFeed');
+      expect(jsRes.text).toContain('disconnectLiveFeed');
+      expect(jsRes.text).toContain('shouldRefreshActiveTabForDomains');
+      expect(jsRes.text).toContain('auth_expired');
+      expect(jsRes.text).toContain('liveFeedMaxWaitTimer');
+      expect(jsRes.text).toContain('liveReconnectTimer');
+      expect(jsRes.text).not.toContain('scheduleStatsRefresh');
+      expect(() => new vm.Script(jsRes.text)).not.toThrow();
     });
   });
 });

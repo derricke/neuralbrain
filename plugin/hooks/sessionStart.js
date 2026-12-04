@@ -345,6 +345,190 @@ async function readStdin() {
   });
 }
 
+const DEFAULT_MAX_INJECT_CHARS = 4000;
+const MIN_INJECT_CHARS = 500;
+const MAX_INJECT_CHARS_CAP = 16000;
+const MAX_ACTION_DESC_CHARS = 140;
+const MAX_WARNING_LINE_CHARS = 220;
+const MAX_SESSION_SUMMARY_CHARS = 360;
+const MAX_MEMORY_BODY_CHARS = 180;
+const INJECT_TRUNCATION_TIP = 'Tip: Call brain_search for full details on any memory or action above.';
+
+function neutralizePromptDelimiters(text) {
+  if (text === null || text === undefined) return '';
+  return String(text)
+    .replace(/<\|/g, '< |')
+    .replace(/\|>/g, '| >')
+    .replace(
+      /\[[ \t]{0,16}(system|assistant|user|inst|\/system|\/assistant|\/user|\/inst)[ \t]{0,16}\]/gi,
+      (_match, inner) => `(${inner})`
+    )
+    .replace(/<<[ \t]{0,16}(sys|\/sys)[ \t]{0,16}>>/gi, (_match, inner) => `(${inner})`);
+}
+
+function resolveMaxInjectChars(options = {}) {
+  let raw;
+  if (options && options.maxChars !== undefined) {
+    raw = options.maxChars;
+  } else if (
+    process.env.BRAIN_INJECT_MAX_CHARS !== undefined &&
+    String(process.env.BRAIN_INJECT_MAX_CHARS).trim() !== ''
+  ) {
+    raw = process.env.BRAIN_INJECT_MAX_CHARS;
+  } else {
+    return DEFAULT_MAX_INJECT_CHARS;
+  }
+
+  let parsed = null;
+  if (typeof raw === 'number') {
+    if (Number.isInteger(raw)) {
+      parsed = raw;
+    }
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.length <= 20 && /^-?\d+$/.test(trimmed)) {
+      const n = Number.parseInt(trimmed, 10);
+      if (Number.isSafeInteger(n)) {
+        parsed = n;
+      }
+    }
+  }
+
+  if (parsed === null || !Number.isFinite(parsed)) {
+    return DEFAULT_MAX_INJECT_CHARS;
+  }
+  return Math.max(MIN_INJECT_CHARS, Math.min(MAX_INJECT_CHARS_CAP, parsed));
+}
+
+function safeSliceUtf16Prefix(str, maxEnd) {
+  if (maxEnd <= 0) return '';
+  if (maxEnd >= str.length) return str;
+  let end = maxEnd;
+  const lastCode = str.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return str.slice(0, end);
+}
+
+/**
+ * Collapses whitespace runs to single spaces and trims cleanly (linear O(n), no ReDoS),
+ * optionally truncating within `maxLen` at a safe UTF-16 boundary with `'...'`.
+ */
+function compactText(text, maxLen) {
+  if (text === null || text === undefined) return '';
+  const raw = String(text);
+  const chars = [];
+  let inSpace = true;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw.charCodeAt(i);
+    const isWs =
+      ch === 0x20 ||
+      (ch >= 0x09 && ch <= 0x0d) ||
+      ch === 0xa0 ||
+      ch === 0x1680 ||
+      (ch >= 0x2000 && ch <= 0x200a) ||
+      ch === 0x2028 ||
+      ch === 0x2029 ||
+      ch === 0x202f ||
+      ch === 0x205f ||
+      ch === 0x3000 ||
+      ch === 0xfeff;
+    if (isWs) {
+      if (!inSpace) {
+        chars.push(' ');
+        inSpace = true;
+      }
+    } else {
+      chars.push(raw[i]);
+      inSpace = false;
+    }
+  }
+  if (chars.length > 0 && chars[chars.length - 1] === ' ') {
+    chars.pop();
+  }
+  const collapsed = chars.join('');
+
+  if (maxLen === undefined || typeof maxLen !== 'number' || !Number.isFinite(maxLen)) {
+    return collapsed;
+  }
+  const limit = Math.max(0, Math.trunc(maxLen));
+  if (collapsed.length <= limit) {
+    return collapsed;
+  }
+  if (limit === 0) {
+    return '';
+  }
+  if (limit <= 3) {
+    return safeSliceUtf16Prefix(collapsed, limit);
+  }
+  let sliced = safeSliceUtf16Prefix(collapsed, limit - 3);
+  while (sliced.length > 0 && sliced[sliced.length - 1] === ' ') {
+    sliced = sliced.slice(0, -1);
+  }
+  return `${sliced}...`;
+}
+
+function assembleBudgetedSections(sections, maxChars, itemTruncated) {
+  if (!Array.isArray(sections) || sections.length === 0) {
+    return '';
+  }
+
+  const fullText = sections.map((s) => s.rawBlock).join('\n\n');
+  if (!itemTruncated && fullText.length <= maxChars) {
+    return fullText;
+  }
+
+  const tipSuffix = `\n\n${INJECT_TRUNCATION_TIP}`;
+  const contentBudget = Math.max(0, maxChars - tipSuffix.length);
+  const outBlocks = [];
+  let used = 0;
+
+  for (const section of sections) {
+    const sepCost = outBlocks.length > 0 ? 2 : 0;
+
+    if (used + sepCost + section.rawBlock.length <= contentBudget) {
+      outBlocks.push(section.rawBlock);
+      used += sepCost + section.rawBlock.length;
+      continue;
+    }
+
+    const headerPrefix = section.header ? `${section.header}\n` : '';
+    if (used + sepCost + headerPrefix.length >= contentBudget) {
+      // Cannot fit even this section's header + 1 char; continue scanning smaller trailing sections
+      continue;
+    }
+
+    const keptLines = [];
+    let sectionUsed = 0;
+    for (const line of section.lines) {
+      const prefixCost = keptLines.length === 0 ? headerPrefix.length : 1;
+      if (used + sepCost + sectionUsed + prefixCost + line.length <= contentBudget) {
+        keptLines.push(line);
+        sectionUsed += prefixCost + line.length;
+      } else if (outBlocks.length === 0 && keptLines.length === 0) {
+        const availForLine = contentBudget - used - sepCost - headerPrefix.length;
+        if (availForLine >= 20) {
+          const clipped = compactText(line, availForLine);
+          if (clipped) {
+            keptLines.push(clipped);
+            sectionUsed += headerPrefix.length + clipped.length;
+          }
+        }
+      }
+    }
+
+    if (keptLines.length > 0) {
+      const block = `${headerPrefix}${keptLines.join('\n')}`;
+      outBlocks.push(block);
+      used += sepCost + block.length;
+    }
+  }
+
+  const body = outBlocks.join('\n\n');
+  return body ? `${body}${tipSuffix}` : safeSliceUtf16Prefix(INJECT_TRUNCATION_TIP, maxChars);
+}
+
 async function runSessionStart(inputObj = {}, options = {}) {
   try {
     const cwd =
@@ -418,8 +602,29 @@ async function runSessionStart(inputObj = {}, options = {}) {
     }
 
     const data = await res.json().catch(() => ({}));
+    const maxChars = resolveMaxInjectChars(options);
+    let itemTruncated = false;
 
-    let dueActionsText = '';
+    const clipWithFlag = (text, maxLen) => {
+      const full = compactText(text);
+      if (!full) return '';
+      const capped = compactText(full, maxLen);
+      if (capped.length < full.length) {
+        itemTruncated = true;
+      }
+      return capped;
+    };
+
+    const makeSection = (header, lines) => {
+      if (!Array.isArray(lines) || lines.length === 0) return null;
+      return {
+        header,
+        lines,
+        rawBlock: header ? `${header}\n${lines.join('\n')}` : lines.join('\n'),
+      };
+    };
+
+    let dueActionsSection = null;
     if (Array.isArray(data.due_actions) && data.due_actions.length > 0) {
       const lines = data.due_actions.map((a) => {
         const overdueTag = a.overdue ? '[OVERDUE] ' : '';
@@ -440,13 +645,49 @@ async function runSessionStart(inputObj = {}, options = {}) {
               ? ' [global]'
               : '';
         const timePart = timeLabel ? ` (${timeLabel})` : '';
-        const desc = a.description ? `: ${a.description}` : '';
-        return `- ${overdueTag}${prio}${a.title}${timePart}${tierTag}${desc}`;
+        const descBody = a.description
+          ? clipWithFlag(neutralizePromptDelimiters(a.description), MAX_ACTION_DESC_CHARS)
+          : '';
+        const desc = descBody ? `: ${descBody}` : '';
+        return `- ${overdueTag}${prio}${compactText(neutralizePromptDelimiters(a.title || ''))}${timePart}${tierTag}${desc}`;
       });
-      dueActionsText = `DUE / OVERDUE ACTIONS:\n${lines.join('\n')}`;
+      dueActionsSection = makeSection('DUE / OVERDUE ACTIONS:', lines);
     }
 
-    let readyActionsText = '';
+    const warningsRaw = neutralizePromptDelimiters(
+      String(
+        data.formatted_warnings ||
+          data.prompt_injection ||
+          data.critical_warnings ||
+          ''
+      )
+    ).trim();
+    let warningsSection = null;
+    if (warningsRaw) {
+      const wLines = warningsRaw.split('\n').map((l) => l.trim()).filter(Boolean);
+      const wHeader = wLines.length > 1 ? wLines[0] : null;
+      const wBodyLines = wLines.length > 1 ? wLines.slice(1) : wLines;
+      const clippedWLines = wBodyLines
+        .map((line) => clipWithFlag(line, MAX_WARNING_LINE_CHARS))
+        .filter(Boolean);
+      warningsSection = makeSection(wHeader, clippedWLines);
+    }
+
+    const consolidationWarning =
+      typeof data.consolidation_warning === 'string' && data.consolidation_warning.trim()
+        ? neutralizePromptDelimiters(data.consolidation_warning).trim()
+        : '';
+    let consolidationSection = null;
+    if (consolidationWarning) {
+      const cLines = consolidationWarning.split('\n').map((l) => l.trim()).filter(Boolean);
+      consolidationSection = {
+        header: null,
+        lines: cLines,
+        rawBlock: consolidationWarning,
+      };
+    }
+
+    let readyActionsSection = null;
     if (Array.isArray(data.ready_actions) && data.ready_actions.length > 0) {
       const lines = data.ready_actions.map((a) => {
         const prio =
@@ -454,91 +695,134 @@ async function runSessionStart(inputObj = {}, options = {}) {
             ? `[${String(a.priority).toUpperCase()}] `
             : '';
         const status = a.status ? ` (${a.status})` : '';
-        const desc = a.description ? `: ${a.description}` : '';
-        return `- ${prio}${a.title}${status}${desc}`;
+        const descBody = a.description
+          ? clipWithFlag(neutralizePromptDelimiters(a.description), MAX_ACTION_DESC_CHARS)
+          : '';
+        const desc = descBody ? `: ${descBody}` : '';
+        return `- ${prio}${compactText(neutralizePromptDelimiters(a.title || ''))}${status}${desc}`;
       });
-      readyActionsText = `READY NEXT ACTIONS:\n${lines.join('\n')}`;
+      readyActionsSection = makeSection('READY NEXT ACTIONS:', lines);
     }
 
-    const warnings =
-      data.formatted_warnings ||
-      data.prompt_injection ||
-      data.critical_warnings ||
-      '';
-
-    let lessonsText = '';
-    if (Array.isArray(data.lessons) && data.lessons.length > 0) {
-      const lines = data.lessons.map((l) => {
-        if (typeof l === 'string') return `- ${l}`;
-        const label = l.title ? `${l.title}: ` : '';
-        const body = l.content || l.text || l.description || '';
-        return `- ${label}${body}`.trim();
-      });
-      lessonsText = `LESSONS:\n${lines.join('\n')}`;
-    } else if (typeof data.lessons === 'string' && data.lessons.trim()) {
-      lessonsText = `LESSONS:\n${data.lessons.trim()}`;
-    }
-
-    let lastSessionText = '';
+    let lastSessionSection = null;
     if (data.latest_session_summary) {
+      let summarySource = '';
       if (typeof data.latest_session_summary === 'string' && data.latest_session_summary.trim()) {
-        lastSessionText = `LAST SESSION SUMMARY:\n${data.latest_session_summary.trim()}`;
+        summarySource = data.latest_session_summary.trim();
       } else if (typeof data.latest_session_summary === 'object') {
         const s = data.latest_session_summary;
-        const summaryBody =
+        summarySource =
           s.summary ||
           s.description ||
           s.content ||
           (Array.isArray(s.claims) ? s.claims.map((c) => `- ${c.text}`).join('\n') : '') ||
           '';
-        if (summaryBody && String(summaryBody).trim()) {
-          lastSessionText = `LAST SESSION SUMMARY:\n${String(summaryBody).trim()}`;
-        }
+      }
+      const summaryCapped = clipWithFlag(
+        neutralizePromptDelimiters(summarySource),
+        MAX_SESSION_SUMMARY_CHARS
+      );
+      if (summaryCapped) {
+        lastSessionSection = makeSection('LAST SESSION SUMMARY:', [summaryCapped]);
       }
     }
 
-    let notesText = '';
-    if (Array.isArray(data.notes) && data.notes.length > 0) {
-      const lines = data.notes.map(
-        (n) => `- [${n.type || 'note'}] ${n.title}: ${n.content}`
+    let lessonsSection = null;
+    if (Array.isArray(data.lessons) && data.lessons.length > 0) {
+      const lines = [];
+      for (const l of data.lessons) {
+        if (typeof l === 'string') {
+          const capped = clipWithFlag(neutralizePromptDelimiters(l), MAX_MEMORY_BODY_CHARS);
+          if (capped) lines.push(`- ${capped}`);
+        } else if (l && typeof l === 'object') {
+          const title = l.title ? compactText(neutralizePromptDelimiters(l.title)) : '';
+          const body = clipWithFlag(
+            neutralizePromptDelimiters(l.content || l.text || l.description || ''),
+            MAX_MEMORY_BODY_CHARS
+          );
+          const line =
+            title && body
+              ? `- ${title}: ${body}`
+              : title
+                ? `- ${title}`
+                : body
+                  ? `- ${body}`
+                  : '';
+          if (line) lines.push(line);
+        }
+      }
+      lessonsSection = makeSection('LESSONS:', lines);
+    } else if (typeof data.lessons === 'string' && data.lessons.trim()) {
+      const capped = clipWithFlag(
+        neutralizePromptDelimiters(data.lessons),
+        MAX_MEMORY_BODY_CHARS
       );
-      notesText = `CURATED MEMORIES:\n${lines.join('\n')}`;
+      if (capped) {
+        lessonsSection = makeSection('LESSONS:', [capped]);
+      }
     }
 
-    const consolidationWarning =
-      typeof data.consolidation_warning === 'string' && data.consolidation_warning.trim()
-        ? data.consolidation_warning.trim()
-        : '';
+    let notesSection = null;
+    if (Array.isArray(data.notes) && data.notes.length > 0) {
+      const lines = [];
+      for (const n of data.notes) {
+        if (!n || typeof n !== 'object') continue;
+        const typeTag = compactText(n.type || 'note') || 'note';
+        const title = n.title ? compactText(neutralizePromptDelimiters(n.title)) : '';
+        const body = clipWithFlag(
+          neutralizePromptDelimiters(n.content || ''),
+          MAX_MEMORY_BODY_CHARS
+        );
+        const label = title ? `${title}: ` : '';
+        lines.push(`- [${typeTag}] ${label}${body}`.trim());
+      }
+      notesSection = makeSection('CURATED MEMORIES:', lines);
+    }
 
-    const parts = [
-      dueActionsText.trim(),
-      readyActionsText.trim(),
-      String(warnings).trim(),
-      consolidationWarning,
-      lessonsText.trim(),
-      lastSessionText.trim(),
-      notesText.trim(),
+    const orderedSections = [
+      dueActionsSection,
+      warningsSection,
+      consolidationSection,
+      readyActionsSection,
+      lastSessionSection,
+      lessonsSection,
+      notesSection,
     ].filter(Boolean);
-    if (parts.length === 0) {
+
+    if (orderedSections.length === 0) {
       return {};
     }
 
-    const systemMessage = parts.join('\n\n');
+    const systemMessage = assembleBudgetedSections(orderedSections, maxChars, itemTruncated);
+    if (!systemMessage) {
+      return {};
+    }
 
+    // Antigravity parses SessionStart stdout with strict protojson, which rejects
+    // unknown top-level fields (like Claude Code's systemMessage/hookSpecificOutput)
+    // and silently drops the entire injection. Emit only injectSteps for Antigravity.
+    const isAntigravity =
+      String(agentName).toLowerCase() === 'antigravity' ||
+      Boolean(inputObj?.conversationId);
+
+    if (isAntigravity) {
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage,
+            },
+          },
+        ],
+      };
+    }
+
+    // Claude Code / non-Antigravity receives single-copy additionalContext only
     return {
-      systemMessage,
       hookSpecificOutput: {
         hookEventName: 'SessionStart',
         additionalContext: systemMessage,
-        systemMessage,
       },
-      injectSteps: [
-        {
-          systemMessage: {
-            systemMessage,
-          },
-        },
-      ],
     };
   } catch {
     return {};
@@ -559,6 +843,11 @@ if (require.main === module) {
 }
 
 module.exports = {
+  DEFAULT_MAX_INJECT_CHARS,
+  MAX_WARNING_LINE_CHARS,
+  compactText,
+  neutralizePromptDelimiters,
+  resolveMaxInjectChars,
   runSessionStart,
   readDotEnvValue,
   resolveApiKey,

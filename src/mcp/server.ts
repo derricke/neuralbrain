@@ -83,7 +83,6 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
   const brainSearch = async (args: {
     q: string;
     record_types?: string[];
-    grains?: string[];
     project_id?: string;
     include_ancestors?: boolean;
     include_children?: boolean;
@@ -97,6 +96,7 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
     temporal_bias?: 'none' | 'recent' | 'upcoming';
     snippet_mode?: 'query_focused' | 'condensed' | 'raw';
     max_record_chars?: number;
+    include_full_record?: boolean;
     kind_weights?: Partial<Record<'prompt' | 'response' | 'tool_call', number>>;
     max_kind_share?: Partial<Record<'prompt' | 'response' | 'tool_call', number>>;
     entity_type?: string;
@@ -107,15 +107,19 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
     include_sources?: boolean;
     sources_limit?: number;
     sources_offset?: number;
+    min_score?: number;
+    score_cliff_ratio?: number;
+    min_results?: number;
+    max_tokens?: number;
+    expand_session_neighbors?: boolean;
+    dedupe_pairs?: boolean;
     limit?: number;
   }) => {
     const targetProjectId = args.project_id || defaultProjectId;
-    const requestedTypes =
-      args.record_types && args.record_types.length > 0 ? args.record_types : args.grains;
     const body: Record<string, any> = {
       q: args.q,
       record_types:
-        requestedTypes && requestedTypes.length > 0 ? requestedTypes : ['note', 'trajectory'],
+        args.record_types && args.record_types.length > 0 ? args.record_types : ['note', 'trajectory'],
       include_ancestors: args.include_ancestors !== false,
       include_children: Boolean(args.include_children),
       include_global: args.include_global !== false,
@@ -129,10 +133,19 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
       ...(args.temporal_bias !== undefined ? { temporal_bias: args.temporal_bias } : {}),
       ...(args.snippet_mode !== undefined ? { snippet_mode: args.snippet_mode } : {}),
       ...(args.max_record_chars !== undefined ? { max_record_chars: args.max_record_chars } : {}),
+      ...(args.include_full_record !== undefined ? { include_full_record: args.include_full_record } : {}),
       ...(args.kind_weights !== undefined ? { kind_weights: args.kind_weights } : {}),
       ...(args.max_kind_share !== undefined ? { max_kind_share: args.max_kind_share } : {}),
       ...(args.sources_limit !== undefined ? { sources_limit: args.sources_limit } : {}),
       ...(args.sources_offset !== undefined ? { sources_offset: args.sources_offset } : {}),
+      ...(args.min_score !== undefined ? { min_score: args.min_score } : {}),
+      ...(args.score_cliff_ratio !== undefined ? { score_cliff_ratio: args.score_cliff_ratio } : {}),
+      ...(args.min_results !== undefined ? { min_results: args.min_results } : {}),
+      ...(args.max_tokens !== undefined ? { max_tokens: args.max_tokens } : {}),
+      ...(args.expand_session_neighbors !== undefined
+        ? { expand_session_neighbors: args.expand_session_neighbors }
+        : {}),
+      ...(args.dedupe_pairs !== undefined ? { dedupe_pairs: args.dedupe_pairs } : {}),
       limit: args.limit ?? 10,
     };
     if (targetProjectId) {
@@ -859,6 +872,24 @@ export function createBrainMcpServer(options: BrainMcpServerOptions = {}): McpSe
         .max(100000)
         .optional()
         .describe('Optional character budget cap for returned observation fields and snippet'),
+      include_full_record: z
+        .boolean()
+        .optional()
+        .describe(
+          'Include redundant observation payload fields (input, output, condensed_text, resolved_dates_json) alongside snippet when snippet_mode is not raw (default false)'
+        ),
+      expand_session_neighbors: z
+        .boolean()
+        .optional()
+        .describe(
+          'Expand top-K observation hits to include relevant ±3-turn sibling observations from the same session (default false)'
+        ),
+      dedupe_pairs: z
+        .boolean()
+        .optional()
+        .describe(
+          'Collapse prompt/response observation pairs sharing (scope, project_id, session_id, pair_id) into 1 result with partner_preview (default false; ignored in raw mode)'
+        ),
       kind_weights: z
         .object({
           prompt: z.number().min(0.1).max(5).optional(),
@@ -908,6 +939,30 @@ export function createBrainMcpServer(options: BrainMcpServerOptions = {}): McpSe
         .min(0)
         .default(0)
         .describe('Offset into summary sources for pagination when include_sources is true (default 0)'),
+      min_score: z
+        .number()
+        .min(0)
+        .optional()
+        .describe('Optional minimum fused RRF relevance score threshold (>= 0, typical scale ~0.01–0.05, e.g. 0.015; do not pass cosine-scale thresholds like 0.5)'),
+      score_cliff_ratio: z
+        .number()
+        .gt(0)
+        .max(1)
+        .optional()
+        .describe('Optional relative cutoff ratio in (0, 1] against top-1 hit score (effectiveFloor = max(min_score ?? 0, top1 * score_cliff_ratio))'),
+      min_results: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe('Optional integer floor (>= 0, default 0, clamped to limit) preserving top-N results under min_score / score_cliff_ratio when candidates exist'),
+      max_tokens: z
+        .number()
+        .int()
+        .min(1)
+        .max(1_000_000)
+        .optional()
+        .describe('Optional positive integer token budget (>= 1) for greedy descending packing; returns tokens_used and truncated_by_budget'),
       limit: z.number().int().min(1).max(100).default(10).describe('Maximum number of results to return'),
     },
     async (args) => {

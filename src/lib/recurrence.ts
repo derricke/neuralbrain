@@ -21,6 +21,25 @@ const FIXED_ISO_DURATION_RE =
 
 const SHORT_DURATION_RE = /^(\d+)([smhdw])$/i;
 
+const SQLITE_UTC_DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+const ISO_DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const NUMERIC_TIMESTAMP_RE = /^\d+(?:\.\d+)?$/;
+const EPOCH_ZERO_ISO = new Date(0).toISOString();
+
+export interface ParseTimestampOptions {
+  /**
+   * How to interpret finite numeric inputs:
+   * - `'seconds'` (default): Unix epoch seconds (multiplied by 1000), matching SQLite integer timestamps.
+   * - `'auto'`: values with `1e8 <= |n| < 1e11` are Unix epoch seconds (1973..5138); other finite values are milliseconds.
+   */
+  numericUnit?: 'seconds' | 'auto';
+  /**
+   * When true, date-only `YYYY-MM-DD` strings parse as `YYYY-MM-DDT12:00:00.000Z` (noon UTC)
+   * instead of midnight UTC.
+   */
+  dateOnlyNoonUtc?: boolean;
+}
+
 function makeSchemaError(message: string): Error {
   const err = new Error(message);
   (err as any).code = 'SCHEMA_INVALID';
@@ -54,6 +73,111 @@ export function normalizeUtcIso(raw: unknown, field: string): string | null {
   }
 
   return parsed.toISOString();
+}
+
+/**
+ * Canonical non-throwing UTC timestamp parser returning Unix epoch milliseconds (or `null`).
+ * Handles ISO-8601 strings, SQLite `YYYY-MM-DD HH:MM:SS` UTC strings, `Date` instances,
+ * and finite numeric timestamps.
+ */
+export function parseTimestampMs(raw: unknown, options?: ParseTimestampOptions): number | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+
+  if (raw instanceof Date) {
+    const ms = raw.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) {
+      return null;
+    }
+    const ms =
+      options?.numericUnit === 'auto'
+        ? Math.abs(raw) >= 1e8 && Math.abs(raw) < 1e11
+          ? raw * 1000
+          : raw
+        : raw * 1000;
+    return Number.isFinite(ms) && !Number.isNaN(new Date(ms).getTime()) ? ms : null;
+  }
+
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return null;
+    }
+    if (options?.dateOnlyNoonUtc && ISO_DATE_ONLY_RE.test(trimmed)) {
+      const ms = Date.parse(`${trimmed}T12:00:00.000Z`);
+      return Number.isFinite(ms) ? ms : null;
+    }
+    const normalized = SQLITE_UTC_DATETIME_RE.test(trimmed)
+      ? `${trimmed.replace(' ', 'T')}Z`
+      : trimmed;
+    const ms = Date.parse(normalized);
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  return null;
+}
+
+/**
+ * Canonical non-throwing UTC timestamp parser returning a fresh `Date` instance (or `null`).
+ */
+export function parseTimestampUtc(raw: unknown, options?: ParseTimestampOptions): Date | null {
+  const ms = parseTimestampMs(raw, options);
+  if (ms === null) {
+    return null;
+  }
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/**
+ * Formats a timestamp string/Date/number as a UTC `YYYY-MM-DD` date prefix (or `null` if invalid).
+ */
+export function formatUtcDatePrefix(raw: unknown, options?: ParseTimestampOptions): string | null {
+  const d = parseTimestampUtc(raw, options);
+  return d ? d.toISOString().slice(0, 10) : null;
+}
+
+export interface ToIsoTimestampOptions {
+  /**
+   * Value returned when `raw` cannot be parsed as a valid timestamp:
+   * - `'epoch'` (default): `'1970-01-01T00:00:00.000Z'`
+   * - `'raw'`: returns `raw` unchanged if it is a string, otherwise `'1970-01-01T00:00:00.000Z'`
+   */
+  fallback?: 'epoch' | 'raw';
+}
+
+/**
+ * Canonical non-throwing converter from Unix epoch (seconds or ms), SQLite UTC datetime,
+ * ISO-8601 string, or `Date` to a normalized UTC ISO-8601 string.
+ */
+export function toIsoTimestamp(raw: unknown, options?: ToIsoTimestampOptions): string {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const ms = raw > 1e12 ? raw : raw * 1000;
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  } else if (raw instanceof Date) {
+    if (!Number.isNaN(raw.getTime())) return raw.toISOString();
+  } else if (typeof raw === 'string' && raw.trim() !== '') {
+    const trimmed = raw.trim();
+    if (NUMERIC_TIMESTAMP_RE.test(trimmed)) {
+      const n = Number(trimmed);
+      const ms = n > 1e12 ? n : n * 1000;
+      const d = new Date(ms);
+      if (!Number.isNaN(d.getTime())) return d.toISOString();
+    } else {
+      const parsed = parseTimestampUtc(trimmed);
+      if (parsed) return parsed.toISOString();
+    }
+  }
+  if (options?.fallback === 'raw' && typeof raw === 'string') {
+    return raw;
+  }
+  return EPOCH_ZERO_ISO;
 }
 
 interface ParsedCron {

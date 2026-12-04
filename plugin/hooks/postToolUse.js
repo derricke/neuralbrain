@@ -556,6 +556,9 @@ async function runPostToolUse(inputObj = {}, options = {}) {
       session_id: sessionId,
       scope,
       project_id: projectId || undefined,
+      // Stamped here, not by the service: a payload that waits in the spool while the
+      // service is down would otherwise be dated at flush time (up to 168h later).
+      event_at: (options.now ? options.now() : new Date()).toISOString(),
     };
 
     const apiUrl = resolveApiUrl(options);

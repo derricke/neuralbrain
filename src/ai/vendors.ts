@@ -22,6 +22,8 @@ export interface ChatRequest {
   model: string;
   maxTokens: number;
   signal?: AbortSignal;
+  /** Request provider-enforced JSON output when supported (`response_format` / `responseMimeType`). */
+  responseFormatJson?: boolean;
 }
 
 export interface ChatReply {
@@ -171,6 +173,7 @@ export function createRemoteAdapter(endpoint: string): GenerativeAdapter {
           ],
           max_tokens: req.maxTokens,
           temperature: 0,
+          ...(req.responseFormatJson ? { response_format: { type: 'json_object' } } : {}),
         },
         req.signal
       );
@@ -194,6 +197,7 @@ export function createOpenAiAdapter(): GenerativeAdapter {
           ],
           max_tokens: req.maxTokens,
           temperature: 0,
+          ...(req.responseFormatJson ? { response_format: { type: 'json_object' } } : {}),
         },
         req.signal
       );
@@ -256,7 +260,11 @@ export function createGoogleAdapter(): GenerativeAdapter {
         {
           systemInstruction: { parts: [{ text: req.system }] },
           contents: [{ role: 'user', parts: [{ text: req.user }] }],
-          generationConfig: { maxOutputTokens: req.maxTokens, temperature: 0 },
+          generationConfig: {
+            maxOutputTokens: req.maxTokens,
+            temperature: 0,
+            ...(req.responseFormatJson ? { responseMimeType: 'application/json' } : {}),
+          },
         },
         req.signal
       );

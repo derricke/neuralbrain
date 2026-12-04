@@ -29,7 +29,10 @@ graphify-out/
 .agents/rules/graphify.md
 .agents/workflows/graphify.md
 
+.agents
+
 # Local agent constitution (not published)
 /CLAUDE.md
 /AGENTS.md
 /IMPROVEMENTS.md
+/tests.md

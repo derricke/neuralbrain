@@ -43,10 +43,8 @@ export type SnippetMode = 'query_focused' | 'condensed' | 'raw';
 
 export interface SearchRequest {
   q: string;
-  /** Record types to search (replaces legacy `grains`). Defaults to ['note', 'trajectory']. */
+  /** Model types to search. Defaults to ['note', 'trajectory']. */
   record_types?: MemoryRecordType[];
-  /** @deprecated Use `record_types` instead. */
-  grains?: MemoryRecordType[];
   scope?: 'project' | 'global' | 'unknown';
   project_id?: string;
   include_global?: boolean;
@@ -64,6 +62,8 @@ export interface SearchRequest {
   snippet_mode?: SnippetMode;
   /** Optional character budget cap for observation fields and snippet. */
   max_record_chars?: number;
+  /** Include redundant observation payload fields (input, output, condensed_text, resolved_dates_json) in non-raw modes (default false). */
+  include_full_record?: boolean;
   /** Optional per-kind score multipliers overriding intent-aware defaults for observations. */
   kind_weights?: Partial<Record<ObservationSearchKind, number>>;
   /** Optional per-kind result-set diversity cap in (0, 1] with score-ordered backfill. */
@@ -88,6 +88,18 @@ export interface SearchRequest {
   sources_limit?: number;
   /** Offset into summary sources for pagination when include_sources is true (default 0). */
   sources_offset?: number;
+  /** Minimum final relevance score threshold (>= 0). Candidates below this floor are pruned before slicing. */
+  min_score?: number;
+  /** Relative cutoff ratio in (0, 1] against top-1 score (`effectiveFloor = max(min_score ?? 0, top1 * score_cliff_ratio)`). */
+  score_cliff_ratio?: number;
+  /** Minimum number of results (>= 0, default 0, clamped to limit) preserved under floor/cliff pruning when candidates exist. */
+  min_results?: number;
+  /** Positive integer token budget (>= 1) for greedy descending packing over formatted results. */
+  max_tokens?: number;
+  /** Expand top-K observation hits to include relevant ±3-turn sibling observations from the same session (default false). */
+  expand_session_neighbors?: boolean;
+  /** Collapse prompt/response observation pairs sharing a (scope, project_id, session_id, pair_id) into 1 result with partner_preview (default false; ignored in raw mode). */
+  dedupe_pairs?: boolean;
   limit?: number;
 }
 
@@ -104,6 +116,22 @@ export interface SearchSummarySource {
   preview?: string | null;
 }
 
+export interface TimelineGroupMeta {
+  entity: string;
+  position: number;
+  total: number;
+  is_latest_mention: boolean;
+}
+
+export interface TimelineCluster {
+  entity: string;
+  entity_type?: string;
+  record_ids: string[];
+  /** Distinct UTC calendar dates (`YYYY-MM-DD`) spanned by this cluster, sorted chronologically ASC. */
+  dates: string[];
+  latest_record_id: string;
+}
+
 export interface SearchResultItem {
   id: string;
   record_type: MemoryRecordType;
@@ -112,6 +140,10 @@ export interface SearchResultItem {
   match_tier?: MatchTier;
   matched_entities?: string[];
   snippet?: string;
+  /** Condensed 1-line preview of the deduplicated prompt/response partner sharing the same pair_id. */
+  partner_preview?: string;
+  /** Deterministic chronological position within the most specific multi-date observation timeline cluster. */
+  timeline_group?: TimelineGroupMeta;
   record: Record<string, any>;
   sources?: SearchSummarySource[];
   sources_total?: number;
@@ -124,15 +156,46 @@ export interface SearchResultItem {
   }>;
 }
 
+/**
+ * Per-stage wall-clock latency breakdown in milliseconds for a single search request.
+ * Because `embed` overlaps concurrently with `fts` and `temporal`, individual stage
+ * durations can sum to more than `total`.
+ */
+export interface SearchStageTimingsMs {
+  total: number;
+  parse: number;
+  fts: number;
+  temporal: number;
+  embed: number;
+  qdrant: number;
+  dense_hydrate: number;
+  dense_fallback: number;
+  entity_graph: number;
+  cosine_backfill: number;
+  fusion: number;
+  rerank: number;
+  post_process: number;
+}
+
 export interface SearchResponse {
   results: SearchResultItem[];
   mode: 'hybrid' | 'bm25';
+  /** True when cross-encoder reranking succeeded and reordered candidates; false when skipped or failed open. */
+  reranked?: boolean;
   degraded?: string;
   temporal_window?: {
     start: string;
     end: string;
     expressions: string[];
   };
+  /** Estimated tokens consumed by returned results (present whenever `max_tokens` is active). */
+  tokens_used?: number;
+  /** True when at least one formatted result was skipped due to `max_tokens` (present whenever `max_tokens` is active). */
+  truncated_by_budget?: boolean;
+  /** Chronological timeline clusters of observations sharing a high-IDF entity (or file_path) across >=2 distinct dates. */
+  timeline_clusters?: TimelineCluster[];
+  /** Per-stage latency breakdown in milliseconds. */
+  timings_ms?: SearchStageTimingsMs;
 }
 
 export type AgentProvider = string;

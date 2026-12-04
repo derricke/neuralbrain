@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { getDb } from '../lib/db';
+import { emitBrainEvent } from '../lib/eventBus';
 import { redactOptional, redactSecrets } from '../lib/redactSecrets';
 import {
   buildHierarchicalScopeSql,
@@ -10,6 +11,7 @@ import {
   ScopeValue,
 } from '../lib/scope';
 import { Database, transaction } from '../lib/sqlite';
+import { clampLimit, optionalString } from '../lib/validation';
 import { enqueueForEmbedding } from './embedQueueStore';
 
 export const STANDARD_ENTITY_TYPES = [
@@ -205,15 +207,6 @@ function makeError(code: string, message: string): Error {
   return err;
 }
 
-function optionalString(value: unknown, field: string): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== 'string') {
-    throw makeError('SCHEMA_INVALID', `${field} must be a string`);
-  }
-  const trimmed = value.trim();
-  return trimmed === '' ? null : trimmed;
-}
-
 function serializeMetadata(input: {
   metadata?: Record<string, unknown> | string | null;
   metadata_json?: string | null;
@@ -246,13 +239,6 @@ function tryParseJson(raw: string | null | undefined): Record<string, unknown> |
   } catch {
     return { raw };
   }
-}
-
-function clampLimit(raw?: number, defaultLimit = 80, maxLimit = 200): number {
-  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
-    return defaultLimit;
-  }
-  return Math.min(Math.floor(raw), maxLimit);
 }
 
 function clampDepth(raw: unknown): number {
@@ -313,7 +299,7 @@ export function upsertEntity(input: UpsertEntityInput): EntityRecord {
   const db = getDb();
   const dedupScopeKey = scoped.projectId ?? `__SCOPE__:${scoped.scope}`;
 
-  return transaction(db, () => {
+  const entity = transaction(db, () => {
     let existing: EntityRecord | undefined;
     if (providedId) {
       existing = db
@@ -393,6 +379,20 @@ export function upsertEntity(input: UpsertEntityInput): EntityRecord {
       .prepare(`SELECT ${ENTITY_COLUMNS} FROM entities WHERE id = ?`)
       .get(entityId) as EntityRecord;
   })();
+
+  try {
+    emitBrainEvent({
+      category: 'GRAPH',
+      variant: 'neutral',
+      domain: 'graph',
+      message: `Entity [${entity.entity_type}]: ${entity.name}`,
+      project_id: entity.project_id,
+      record_id: entity.id,
+    });
+  } catch {
+    // Never disrupt entity upsert
+  }
+  return entity;
 }
 
 /**
@@ -550,7 +550,7 @@ export function linkEntities(input: LinkEntitiesInput): EntityEdgeRecord {
   const metadataJson = serializeMetadata(input);
 
   const db = getDb();
-  return transaction(db, () => {
+  const edge = transaction(db, () => {
     const sourceType = resolveAndValidateEndpoint(db, explicitSourceType, sourceId, 'source');
     const targetType = resolveAndValidateEndpoint(db, explicitTargetType, targetId, 'target');
     const id = `edge_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
@@ -575,6 +575,20 @@ export function linkEntities(input: LinkEntitiesInput): EntityEdgeRecord {
       )
       .get(sourceType, sourceId, targetType, targetId, relation) as EntityEdgeRecord;
   })();
+
+  try {
+    emitBrainEvent({
+      category: 'GRAPH',
+      variant: 'neutral',
+      domain: 'graph',
+      message: `Linked ${edge.source_type} -> ${edge.target_type} (${edge.relation})`,
+      project_id: null,
+      record_id: edge.id,
+    });
+  } catch {
+    // Never disrupt edge linking
+  }
+  return edge;
 }
 
 /**

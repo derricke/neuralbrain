@@ -208,7 +208,7 @@ flowchart TD
 1. **Create Target Collection**:
    A new Qdrant collection is provisioned with a timestamped name (e.g., `trajectories_20261111_094000`), configured with the new target dimension and distance metric (Cosine).
 2. **Apply Payload Indexes**:
-   Create indexes on all query filters (`project_id`, `scope`, `type`, `concepts`, `files`, `grain`).
+   Create indexes on all query filters (`project_id`, `scope`, `type`, `concepts`, `files`, `record_type`).
 3. **Queue SQLite Records**:
    Read all primary records from SQLite (`notes`, `trajectories`, `observations`) and populate `embed_queue` with target collection metadata.
 4. **Batch Processing**:
@@ -232,3 +232,50 @@ flowchart TD
    Update `store_meta` in SQLite inside a transaction.
 8. **Rollback Safety**:
    The previous Qdrant collection remains intact until manually dropped. If validation fails post-cutover, moving the alias back restores the previous vector space in milliseconds.
+
+---
+
+## 7. Observation Embed Text & Passage-Level Multi-Vector Chunking
+
+Long observations can dilute single-vector cosine similarity when a short relevant answer sits inside thousands of characters of unrelated preamble or tool logs. `src/learning/embedWorker.ts` and `src/learning/search.ts` handle observations with clean text formatting and overlapping passage vectors in Qdrant:
+
+1. **Clean Observation Embed Text (`buildObservationEmbedText`)**:
+   - Joins trimmed non-empty `[input, output]` without synthetic wrapper labels (`prompt: `, `input: `, `response: `, `output: `, `tool: `).
+   - Prepends `[tool_name file_path]` (or `[tool_name]` / `[file_path]`) only when present, and `[YYYY-MM-DD] ` from `event_at` when valid and not already present at the start of the text.
+   - SQLite `observations` rows remain **100% verbatim and single-row (Rule 2)** — multi-chunk splitting happens only in memory when building derived Qdrant points.
+
+2. **Overlapping Passage Chunking (`chunkObservationText`) & Rule 2 Centroid Persistence**:
+   - Observations `<= 280` characters emit a single Qdrant point (`toQdrantPointId(obs.id)`, `chunk_idx: 0`, `chunk_count: 1`).
+   - Observations `> 280` characters are split into sentence/line spans (`150–300` characters per chunk with 1-sentence overlap, capped at `16` chunks preserving chunks `0..14` plus the final tail chunk) and indexed in Qdrant with deterministic point IDs `toQdrantPointId(obs.id + '#c' + chunk.idx)` and payload fields `record_id`, `chunk_idx`, `chunk_start`, `chunk_end`, `chunk_count`, and `text`.
+   - `observations` intentionally stores verbatim source text (plus deterministic additive columns) in SQLite **without** an `embedding` BLOB column ([docs/SCHEMA.md](SCHEMA.md); `EMBEDDING_TABLE_BY_TYPE` omits `observation`). **Rule 2 holds in full:** Qdrant multi-chunk passage points are purely derived projections; `POST /maintenance/reembed` (`startReembed`) reads verbatim `observations` rows from SQLite, deterministically re-chunks them via `buildObservationEmbedText` + `chunkObservationText`, and rebuilds every multi-chunk point in Qdrant without collapsing chunks.
+   - Any `blobTable` record type (`note`, `trajectory`, `summary`, `entity`, `action`) collects vectors in `drainEmbedQueue()` and writes its SQLite `embedding` BLOB once upon record settlement using `computeL2NormalizedMeanVector` (with fallback to chunk `0` when sum norm `<= 1e-12`), rather than overwriting per chunk, while clearing partial chunk state on mid-chunk failure.
+
+3. **Indexed Cleanup & Search Aggregation**:
+   - `createQdrantCollectionWithIndexes()` creates a `keyword` payload index on `record_id`.
+   - `deleteQdrantPoints()` batches record IDs in slices of `500` and deletes by payload filter `{ filter: { must: [{ key: 'record_id', match: { any: batch } }] } }`, removing single-point and multi-chunk points uniformly.
+   - `hybridSearch()` queries Qdrant with plain `qdrant.search` (`limit: Math.max(limit * 4, 150)`), deduplicates multi-chunk hits per `(record_type, record_id)` by `max(score)` in `hydrateQdrantDenseHits()`, and anchors `query_focused` snippet extraction (`formatObservationResult`) onto the highest-scoring chunk's passage via `preferredSpan`.
+
+### Upgrading Existing Stores (Pre-0.2.0 Data)
+
+- Existing pre-0.2.0 Qdrant points remain single-point vectors embedded with legacy wrapper text until re-embedded; running `POST /maintenance/reembed` (or **Run Atomic Re-embed** in the Dashboard) reads verbatim SQLite rows, rebuilds all multi-chunk Qdrant points for `observations` without collapsing chunks, and refreshes SQLite `embedding` BLOBs for all `blobTable` record types before swapping the collection alias atomically.
+
+---
+
+## 8. `BRAIN_EMBED`-Coupled Cross-Encoder Reranker
+
+Second-stage reranking (`src/learning/rerank.ts`) is coupled directly to `BRAIN_EMBED` with **zero new configuration flags** (no `BRAIN_RERANK` or `BRAIN_RERANK_MODEL`). Whenever embeddings are enabled, `POST /search` scores the top RRF candidates against the query using a pinned model for the active tier:
+
+| `BRAIN_EMBED` Tier | Reranker Runtime | Pinned Model | Timeout | Notes |
+|---|---|---|---|---|
+| `none` | Disabled | None | — | 0 MB model RAM, pure SQL/BM25 (`reranked: false`). |
+| `local` | In-process CPU ONNX (`@huggingface/transformers`, quantized `q8`) | `Xenova/ms-marco-MiniLM-L-6-v2` | `3000 ms` | Lazy-loaded on first search into `~/.neuralbrain/data/models`. |
+| `local-gpu` | Same `embedder-gpu` (`michaelf34/infinity`) sidecar via `/rerank` | `BAAI/bge-reranker-v2-m3` | `1500 ms` | Served alongside the embedding model on `BRAIN_GPU_ENDPOINT`. |
+| `remote` | `/rerank` on `BRAIN_EMBED_ENDPOINT` / `BRAIN_ENDPOINT` | `BAAI/bge-reranker-v2-m3` | `1500 ms` | `neuralbrain install` prompts users to load this secondary model on their remote endpoint. |
+| `vendor` | Structured-output ranking call via existing vendor adapters (`src/ai/vendors.ts`) | `gpt-4o-mini` (`openai`) · `gemini-2.5-flash-lite` (`google`) | `3000 ms` | Scores up to 50 concise passages, returning only `{ index, score }` pairs (0 MB local RAM; never rewrites records). |
+
+### Fail-Open & Cooldown Behavior
+
+- **Strict fail-open:** Any network error, timeout, HTTP `4xx`/`5xx`, or malformed response returns `null` so `hybridSearch()` preserves exact RRF order and sets `reranked: false` on `SearchResponse`.
+- **Cooldown cache:** To avoid adding repeated timeout latency on every search when a remote/GPU/vendor endpoint does not serve `/rerank` or is transiently unreachable, `rerank.ts` tracks per-`(tier, target, model)` cooldowns (`60 s` for unsupported HTTP statuses `400/404/405/422/501`; `30 s` for transient network/timeout/5xx failures).
+- **Pre-check fast path:** `hybridSearch()` checks `isRerankerAvailable()` synchronously before preparing rerank passages so disabled or cooling-down tiers incur zero overhead (`timings_ms.rerank = 0`).
+- **Score scale & `min_score`:** When `reranked: true`, candidate scores are calibrated to a `0..1` scale blended with tier/temporal/observation multipliers. When `reranked: false` during a fail-open/cooldown event, RRF scores remain on their `~0.01–0.05` scale and `min_score` pruning fails open so transient outages never drop all results.

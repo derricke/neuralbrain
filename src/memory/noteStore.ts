@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { getDb } from '../lib/db';
+import { emitBrainEvent } from '../lib/eventBus';
 import { normalizeUtcIso } from '../lib/recurrence';
 import {
   buildHierarchicalScopeSql,
@@ -10,6 +11,7 @@ import {
 import { redactSecrets } from '../lib/redactSecrets';
 import { enqueueForEmbedding } from './embedQueueStore';
 import { transaction } from '../lib/sqlite';
+import { clampLimit, optionalString } from '../lib/validation';
 
 export type NoteScope = 'project' | 'global' | 'unknown';
 export type NoteType = 'fact' | 'architecture' | 'pattern' | 'workflow' | 'bug' | 'preference' | 'lesson';
@@ -87,16 +89,6 @@ const VALID_TYPES = new Set<NoteType>([
   'preference',
   'lesson',
 ]);
-
-function optionalString(value: unknown, field: string): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== 'string') {
-    const err = new Error(`${field} must be a string`);
-    (err as any).code = 'SCHEMA_INVALID';
-    throw err;
-  }
-  return value.trim() || null;
-}
 
 export function createNote(input: CreateNoteInput): NoteWithRelations {
   if (!input.scope) {
@@ -267,6 +259,19 @@ export function createNote(input: CreateNoteInput): NoteWithRelations {
     };
   })();
 
+  try {
+    emitBrainEvent({
+      category: 'NOTE',
+      variant: 'emerald',
+      domain: 'notes',
+      message: `[${result.type}] ${result.title}`,
+      project_id: result.project_id,
+      record_id: result.id,
+    });
+  } catch {
+    // Never disrupt note persistence
+  }
+
   return result;
 }
 
@@ -352,7 +357,7 @@ export function getNotesByFile(
 ): NoteWithRelations[] {
   const db = getDb();
   const cleanPath = filePath.trim();
-  const boundedLimit = Math.min(Math.max(1, Number.isFinite(limit) ? Math.floor(limit) : 50), 200);
+  const boundedLimit = clampLimit(limit, 50, 200, { nonPositiveFallback: 'min' });
   const cleanProjectId = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined;
 
   let query = `
@@ -404,6 +409,7 @@ export function listNotes(filters?: {
   concept?: string;
   filePath?: string;
   onlyLatest?: boolean;
+  prioritizeExact?: boolean;
   limit?: number;
   offset?: number;
 }): NoteWithRelations[] {
@@ -467,6 +473,13 @@ export function listNotes(filters?: {
   }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const prioritizeExact = Boolean(filters?.prioritizeExact && normalizedQueryProjectId);
+  const orderByClause = prioritizeExact
+    ? `ORDER BY CASE WHEN n.scope = 'project' AND n.project_id = ? THEN 0 WHEN n.scope = 'project' THEN 1 ELSE 2 END ASC, n.updated_at DESC`
+    : 'ORDER BY n.updated_at DESC';
+  if (prioritizeExact) {
+    params.push(normalizedQueryProjectId);
+  }
   const limit = filters?.limit ?? 50;
   const offset = filters?.offset ?? 0;
   params.push(limit, offset);
@@ -476,7 +489,7 @@ export function listNotes(filters?: {
       SELECT ${NOTE_COLUMNS_ALIASED}
       FROM notes n
       ${whereClause}
-      ORDER BY n.updated_at DESC
+      ${orderByClause}
       LIMIT ? OFFSET ?
     `)
     .all(...params) as NoteRecord[];
@@ -520,5 +533,18 @@ export function updateNoteScope(
     enqueueForEmbedding(id, 'note');
   })();
 
-  return getNote(id)!;
+  const updated = getNote(id)!;
+  try {
+    emitBrainEvent({
+      category: 'NOTE',
+      variant: 'amber',
+      domain: 'notes',
+      message: `Updated scope (${updated.scope}): ${updated.title}`,
+      project_id: updated.project_id,
+      record_id: updated.id,
+    });
+  } catch {
+    // Never disrupt note scope updates
+  }
+  return updated;
 }

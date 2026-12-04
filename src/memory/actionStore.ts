@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { getDb } from '../lib/db';
+import { emitBrainEvent } from '../lib/eventBus';
 import { redactOptional, redactSecrets } from '../lib/redactSecrets';
 import { computeNextOccurrence, normalizeUtcIso, validateRecurrence } from '../lib/recurrence';
 import {
@@ -10,6 +11,7 @@ import {
   ScopeValue,
 } from '../lib/scope';
 import { transaction } from '../lib/sqlite';
+import { optionalString } from '../lib/validation';
 import { enqueueForEmbedding } from './embedQueueStore';
 
 export type ActionStatus = 'ready' | 'blocked' | 'in_progress' | 'done' | 'dismissed';
@@ -128,14 +130,6 @@ function makeSchemaError(message: string): Error {
   const err = new Error(message);
   (err as any).code = 'SCHEMA_INVALID';
   return err;
-}
-
-function optionalString(value: unknown, field: string): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== 'string') {
-    throw makeSchemaError(`${field} must be a string`);
-  }
-  return value.trim() || null;
 }
 
 function pickField<T>(camel: T | undefined, snake: T | undefined): T | undefined {
@@ -268,7 +262,7 @@ export function createAction(input: CreateActionInput): ActionRecord {
   const isResolved = status === 'done' || status === 'dismissed';
   const db = getDb();
 
-  return transaction(db, () => {
+  const created = transaction(db, () => {
     db.prepare(
       `
       INSERT INTO actions (
@@ -308,6 +302,21 @@ export function createAction(input: CreateActionInput): ActionRecord {
     enqueueForEmbedding(id, 'action');
     return getAction(id)!;
   })();
+
+  try {
+    emitBrainEvent({
+      category: 'ACTION',
+      variant: 'emerald',
+      domain: 'actions',
+      message: `[${created.priority}] ${created.title}`,
+      project_id: created.project_id,
+      record_id: created.id,
+    });
+  } catch {
+    // Never disrupt action persistence
+  }
+
+  return created;
 }
 
 export function getAction(id: string): ActionRecord | undefined {
@@ -494,7 +503,7 @@ export function updateAction(
 ): ActionRecord | undefined {
   const db = getDb();
 
-  return transaction(db, () => {
+  const updatedResult = transaction(db, () => {
     const existing = getAction(id);
     if (!existing) return undefined;
 
@@ -739,6 +748,22 @@ export function updateAction(
     const updated = getAction(id)!;
     return nextOccurrence ? { ...updated, next_occurrence: nextOccurrence } : updated;
   })();
+
+  if (updatedResult) {
+    try {
+      emitBrainEvent({
+        category: 'ACTION',
+        variant: 'amber',
+        domain: 'actions',
+        message: `Action ${updatedResult.status}: ${updatedResult.title}`,
+        project_id: updatedResult.project_id,
+        record_id: updatedResult.id,
+      });
+    } catch {
+      // Never disrupt action update
+    }
+  }
+  return updatedResult;
 }
 
 /**

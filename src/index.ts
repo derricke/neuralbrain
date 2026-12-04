@@ -13,6 +13,7 @@ import { drainEmbedQueue, ensureInitialEmbeddingsSync } from './learning/embedWo
 import { probeReasoningTokens } from './consolidation/fixtures';
 import { sweepIdleSessions } from './memory/rollupSweeper';
 import { ensureBootstrapApiKey } from './middleware/auth';
+import { closeAllSseClients } from './routes/dashboard';
 
 const PORT = parseInt(process.env.PORT || '3737', 10);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -118,11 +119,13 @@ async function startServer() {
       isShuttingDown = true;
       if (workerTimer) clearTimeout(workerTimer);
       if (sweepInterval) clearInterval(sweepInterval);
+      closeAllSseClients();
       server.close(() => {
         resetDb();
         logger.info('neuralbrain shutdown complete');
         process.exit(0);
       });
+      (server as any).closeAllConnections?.();
     };
 
     process.on('SIGTERM', shutdown);

@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { getDb, isDatabaseUnavailableError } from './lib/db';
 import { logger } from './lib/logger';
 import { parseDurationMs } from './lib/recurrence';
+import { parseBoundedLimit } from './lib/validation';
 import { getAppVersion } from './lib/version';
 import { getCorrelationId, requestTracing } from './middleware/tracing';
 import { createRateLimiter } from './middleware/rateLimiter';
@@ -44,6 +45,7 @@ import {
   upsertEntity,
 } from './memory/graphStore';
 import { renameProject } from './memory/projectRename';
+import { rederiveObservations } from './memory/rederiveStore';
 import {
   ackReminders,
   checkReminders,
@@ -54,7 +56,7 @@ import {
   updateAction,
 } from './memory/actionStore';
 import { verifyOrCreateStoreMeta } from './learning/storeMeta';
-import { hybridSearch } from './learning/search';
+import { hybridSearch, MAX_TOKEN_BUDGET } from './learning/search';
 import {
   drainEmbedQueue,
   probeQdrant,
@@ -78,13 +80,6 @@ import { mcpRouter } from './routes/mcp';
 
 const SUMMARY_PUBLIC_COLUMNS =
   'id, scope, project_id, kind, window_from, window_to, outcome, producer_tier, producer_model, prompt_version, verified, version, supersedes, is_latest, sources_expired, created_at';
-
-function parseBoundedLimit(raw: unknown, defaultLimit = 50, maxLimit = 200): number {
-  if (raw === undefined || raw === null || raw === '') return defaultLimit;
-  const parsed = parseInt(String(raw), 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) return defaultLimit;
-  return Math.min(parsed, maxLimit);
-}
 
 function parseBoundedOffset(raw: unknown, defaultOffset = 0): number {
   if (raw === undefined || raw === null || raw === '') return defaultOffset;
@@ -221,6 +216,46 @@ export function createApp(): express.Application {
   // -------------------------------------------------------------------------
   // Retrieval & Search
   // -------------------------------------------------------------------------
+  function validateSearchRequestParams(body: Record<string, unknown>): string | null {
+    if (body.include_full_record !== undefined && typeof body.include_full_record !== 'boolean') {
+      return 'include_full_record must be a boolean';
+    }
+    if (
+      body.expand_session_neighbors !== undefined &&
+      typeof body.expand_session_neighbors !== 'boolean'
+    ) {
+      return 'expand_session_neighbors must be a boolean';
+    }
+    if (body.dedupe_pairs !== undefined && typeof body.dedupe_pairs !== 'boolean') {
+      return 'dedupe_pairs must be a boolean';
+    }
+    if (body.min_score !== undefined) {
+      const v = body.min_score;
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+        return 'min_score must be a finite number >= 0';
+      }
+    }
+    if (body.score_cliff_ratio !== undefined) {
+      const v = body.score_cliff_ratio;
+      if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || v > 1) {
+        return 'score_cliff_ratio must be a finite number in (0, 1]';
+      }
+    }
+    if (body.min_results !== undefined) {
+      const v = body.min_results;
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+        return 'min_results must be a finite integer >= 0';
+      }
+    }
+    if (body.max_tokens !== undefined) {
+      const v = body.max_tokens;
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > MAX_TOKEN_BUDGET) {
+        return `max_tokens must be a finite integer between 1 and ${MAX_TOKEN_BUDGET}`;
+      }
+    }
+    return null;
+  }
+
   app.post('/search', async (req: Request, res: Response, next: NextFunction) => {
     try {
       if (!req.body || typeof req.body.q !== 'string') {
@@ -228,6 +263,17 @@ export function createApp(): express.Application {
           error: {
             code: 'INVALID_QUERY',
             message: "Missing or invalid query parameter 'q'",
+            trace_id: getCorrelationId(req),
+          },
+        });
+        return;
+      }
+      const validationErr = validateSearchRequestParams(req.body as Record<string, unknown>);
+      if (validationErr) {
+        res.status(400).json({
+          error: {
+            code: 'SCHEMA_INVALID',
+            message: validationErr,
             trace_id: getCorrelationId(req),
           },
         });
@@ -1054,6 +1100,7 @@ export function createApp(): express.Application {
       includeGlobal: true,
       userId,
       type: ['lesson', 'bug', 'pattern'],
+      prioritizeExact: true,
       limit,
     });
 
@@ -1063,6 +1110,7 @@ export function createApp(): express.Application {
       includeGlobal: true,
       userId,
       type: ['architecture', 'workflow', 'preference', 'fact'],
+      prioritizeExact: true,
       limit,
     });
 
@@ -1249,6 +1297,84 @@ export function createApp(): express.Application {
           error: {
             code: 'SCHEMA_INVALID',
             message: err.message,
+            trace_id: getCorrelationId(req),
+          },
+        });
+        return;
+      }
+      next(err);
+    }
+  });
+
+  /**
+   * Batched, resumable, idempotent recomputation of derived observation fields
+   * (`condensed_text`, `resolved_dates_json`, `signal_tags`, `pair_id`, `turn_index`)
+   * across live and archived observations, plus stale entity-edge cleanup and
+   * deterministic entity re-linking on live observations only.
+   */
+  app.post('/maintenance/rederive', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const body =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : {};
+
+      const rawBatchSize = body.batch_size ?? body.batchSize;
+      let batchSize: number | undefined;
+      if (rawBatchSize !== undefined && rawBatchSize !== null) {
+        if (typeof rawBatchSize !== 'number' || !Number.isFinite(rawBatchSize)) {
+          res.status(400).json({
+            error: {
+              code: 'SCHEMA_INVALID',
+              message: 'batch_size must be a finite number',
+              trace_id: getCorrelationId(req),
+            },
+          });
+          return;
+        }
+        batchSize = rawBatchSize;
+      }
+
+      const rawIncludeArchive = body.include_archive ?? body.includeArchive;
+      if (rawIncludeArchive !== undefined && typeof rawIncludeArchive !== 'boolean') {
+        res.status(400).json({
+          error: {
+            code: 'SCHEMA_INVALID',
+            message: 'include_archive must be a boolean',
+            trace_id: getCorrelationId(req),
+          },
+        });
+        return;
+      }
+
+      const rawDryRun = body.dry_run ?? body.dryRun;
+      if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+        res.status(400).json({
+          error: {
+            code: 'SCHEMA_INVALID',
+            message: 'dry_run must be a boolean',
+            trace_id: getCorrelationId(req),
+          },
+        });
+        return;
+      }
+
+      const result = rederiveObservations({
+        batchSize,
+        cursor: body.cursor as string | null | undefined,
+        includeArchive: rawIncludeArchive as boolean | undefined,
+        scope: body.scope as string | null | undefined,
+        projectId: (body.project_id ?? body.projectId) as string | null | undefined,
+        dryRun: rawDryRun as boolean | undefined,
+      });
+
+      res.json(result);
+    } catch (err: any) {
+      if (err && typeof err === 'object' && err.code === 'SCHEMA_INVALID') {
+        res.status(400).json({
+          error: {
+            code: 'SCHEMA_INVALID',
+            message: err instanceof Error ? err.message : String(err),
             trace_id: getCorrelationId(req),
           },
         });

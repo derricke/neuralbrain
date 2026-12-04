@@ -8,7 +8,8 @@
  * groups) and bounded by `MAX_TEMPORAL_SCAN_CHARS` with UTF-16 surrogate-safe slicing.
  */
 
-import { alignUtf16End, safeUtf16Slice } from './condenser';
+import { parseTimestampUtc } from './recurrence';
+import { alignUtf16End, safeUtf16Slice } from './textTokens';
 
 export const MAX_TEMPORAL_SCAN_CHARS = 16_000;
 const MAX_QUERY_TEMPORAL_SCAN_CHARS = 4_000;
@@ -94,64 +95,41 @@ const WEEKDAY_INDEX: Record<string, number> = {
 
 const AMBIGUOUS_LOWERCASE_WEEKDAY_ABBREVS = new Set(['wed', 'sat', 'sun']);
 
-const MONTH_INDEX: Record<string, number> = {
-  january: 0,
-  jan: 0,
-  february: 1,
-  feb: 1,
-  march: 2,
-  mar: 2,
-  april: 3,
-  apr: 3,
-  may: 4,
-  june: 5,
-  jun: 5,
-  july: 6,
-  jul: 6,
-  august: 7,
-  aug: 7,
-  september: 8,
-  sep: 8,
-  sept: 8,
-  october: 9,
-  oct: 9,
-  november: 10,
-  nov: 10,
-  december: 11,
-  dec: 11,
-};
+const MONTH_SPECS: readonly (readonly [string, ...string[]])[] = [
+  ['january', 'jan'],
+  ['february', 'feb'],
+  ['march', 'mar'],
+  ['april', 'apr'],
+  ['may'],
+  ['june', 'jun'],
+  ['july', 'jul'],
+  ['august', 'aug'],
+  ['september', 'sep', 'sept'],
+  ['october', 'oct'],
+  ['november', 'nov'],
+  ['december', 'dec'],
+];
 
-function parseAnchorUtc(anchor: string | number | Date | null | undefined): Date | null {
-  if (anchor === null || anchor === undefined) return null;
+/** Canonical lowercase full English month names (January..December). */
+export const MONTH_NAMES: readonly string[] = MONTH_SPECS.map(([full]) => full);
 
-  if (anchor instanceof Date) {
-    return Number.isNaN(anchor.getTime()) ? null : new Date(anchor.getTime());
-  }
+/** Canonical lowercase abbreviated English month names (excluding full names like "may"). */
+export const MONTH_ABBREVS: readonly string[] = MONTH_SPECS.flatMap(([, ...abbrevs]) => abbrevs);
 
-  if (typeof anchor === 'number') {
-    if (!Number.isFinite(anchor)) return null;
-    // Values in [1e8, 1e11) are Unix epoch seconds (1973..5138); >= 1e11 are epoch milliseconds.
-    const ms = Math.abs(anchor) >= 1e8 && Math.abs(anchor) < 1e11 ? anchor * 1000 : anchor;
-    const d = new Date(ms);
-    return Number.isNaN(d.getTime()) ? null : d;
-  }
+/** Canonical map from lowercase English month name or abbreviation to 0-based month index. */
+export const MONTH_INDEX: Readonly<Record<string, number>> = Object.fromEntries(
+  MONTH_SPECS.flatMap((names, idx) => names.map((name) => [name, idx] as const))
+);
 
-  if (typeof anchor === 'string') {
-    const trimmed = anchor.trim();
-    if (!trimmed) return null;
-    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-      const d = new Date(`${trimmed}T12:00:00.000Z`);
-      return Number.isNaN(d.getTime()) ? null : d;
-    }
-    const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
-      ? `${trimmed.replace(' ', 'T')}Z`
-      : trimmed;
-    const d = new Date(normalized);
-    return Number.isNaN(d.getTime()) ? null : d;
-  }
+/**
+ * Canonical regex alternation of all English month names and abbreviations,
+ * sorted longest-first so full names match before prefixes (e.g. `september` before `sept` before `sep`).
+ */
+export const MONTH_NAME_PATTERN: string = Object.keys(MONTH_INDEX)
+  .sort((a, b) => b.length - a.length)
+  .join('|');
 
-  return null;
-}
+const ANCHOR_PARSE_OPTIONS = { numericUnit: 'auto', dateOnlyNoonUtc: true } as const;
 
 function toUtcYmd(date: Date): UtcYmd {
   return {
@@ -227,6 +205,11 @@ const NUM_TOKEN_SRC =
 const NUM_TOKEN_NO_ARTICLE_SRC =
   'a\\s{1,4}couple(?:\\s{1,4}of)?|a\\s{1,4}few|twenty|nineteen|eighteen|seventeen|sixteen|fifteen|fourteen|thirteen|twelve|eleven|ten|nine|eight|seven|six|five|four|three|two|one|\\d{1,3}';
 
+// Fast single-pass superset cue check: if none of these temporal tokens appear,
+// none of the 6 relative-date regexes below can match.
+export const RELATIVE_DATE_QUICK_CUE_RE =
+  /\b(?:yesterday|tomorrow|tonight|today|morning|afternoon|evening|days?|weeks?|months?|years?|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b/i;
+
 const DAY_ANCHOR_RE =
   /\b(the\s{1,4}day\s{1,4}before\s{1,4}yesterday|the\s{1,4}day\s{1,4}after\s{1,4}tomorrow|this\s{1,4}morning|this\s{1,4}afternoon|this\s{1,4}evening|yesterday|tomorrow|tonight|today)\b/gi;
 
@@ -251,11 +234,44 @@ const REL_IN_OFFSET_RE = new RegExp(
 const PERIOD_SPAN_RE =
   /\b(earlier\s{1,4}this|this\s{1,4}past|previous|last|this|next)\s{1,4}(week|month|year)\b(?![’']s\b)/gi;
 
-const EXPLICIT_DATE_AFTER_WEEKDAY_RE =
-  /^\.?,?\s{1,4}(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{1,4}\b|the\s{1,4}\d{1,2}(?:st|nd|rd|th)\b)/i;
+const EXPLICIT_DATE_AFTER_WEEKDAY_RE = new RegExp(
+  `^\\.?,?\\s{1,4}(?:${MONTH_NAME_PATTERN}|\\d{1,4}\\b|the\\s{1,4}\\d{1,2}(?:st|nd|rd|th)\\b)`,
+  'i'
+);
 
 const FUTURE_CONTEXT_BEFORE_ON_RE =
   /\b(?:will|won't|going\s{1,3}to|gonna|plan(?:ning)?\s{1,3}to|scheduled(?:\s{1,3}for)?|due|deploying|launching|releasing|meet(?:ing)?|let'?s|can\s{1,3}we|see\s{1,3}you)\s{1,4}[a-z0-9_,'"-]{0,20}$/i;
+
+// "in <N> weeks" is a future offset only with a prospective cue; otherwise it is usually a
+// duration ("440 pages in 5 weeks", "finished it in 3 days"), which must not become a date.
+const IN_OFFSET_FUTURE_CUE_RE =
+  /\b(?:will|won't|shall|gonna|going\s{1,3}to|let's|plan(?:s|ning)?|scheduled|due|deadline|starts?|starting|begins?|beginning|leaves?|leaving|arriv(?:e|es|ing)|expires?|launch(?:es|ing)?|deploying|releasing|upcoming|coming\s{1,3}up|meet|(?:need|have|want|hope|expect|intend|about|got)\s{1,3}to|(?:have|has|got)\s{1,3}(?:a|an|my|the|another)\s)|(?:\b(?:am|is|are)|['’](?:m|s|re))\s{1,3}[a-z]{2,20}ing\b|['’]ll\b/i;
+
+const IN_OFFSET_COPULA_BEFORE_RE = /(?:\b(?:am|is|are|be)|['’](?:m|s|re))\s{1,4}$/i;
+
+const IN_OFFSET_QUANTITY_BEFORE_RE = /\b\d[\d,.]{0,10}(?:\s{1,3}|-)[a-z]{1,20}(?:\s{1,3}[a-z]{1,20})?\s{1,4}$/i;
+
+const IN_OFFSET_FOLLOWING_FUTURE_RE =
+  /\b(?:will|won't|shall|gonna|going\s{1,3}to)\b|['’]ll\b|(?:\b(?:am|is|are)|['’](?:m|re))\s{1,3}[a-z]{2,20}ing\b/i;
+
+const IN_OFFSET_CONTEXT_CHARS = 80;
+
+function isFutureInOffset(text: string, start: number, end: number): boolean {
+  const before = text.slice(Math.max(0, start - IN_OFFSET_CONTEXT_CHARS), start);
+  const after = text.slice(end, Math.min(text.length, end + IN_OFFSET_CONTEXT_CHARS));
+  if (/^\s{1,4}of\b/i.test(after)) return false;
+  if (/^['’]?\s{1,4}time\b/i.test(after)) return true;
+
+  const beforeSentence = before.slice(before.search(/[^.!?;\n]*$/));
+  const afterSentence = after.split(/[.!?;\n]/, 1)[0];
+  if (beforeSentence.trim() === '') {
+    return afterSentence.trim() === '' || IN_OFFSET_FOLLOWING_FUTURE_RE.test(afterSentence);
+  }
+  if (IN_OFFSET_QUANTITY_BEFORE_RE.test(beforeSentence)) return false;
+  return (
+    IN_OFFSET_COPULA_BEFORE_RE.test(beforeSentence) || IN_OFFSET_FUTURE_CUE_RE.test(beforeSentence)
+  );
+}
 
 const ALREADY_ANNOTATED_AFTER_RE = /^\s*\[\d{4}-\d{2}-\d{2}/;
 
@@ -359,13 +375,17 @@ export function resolveRelativeDates(
     return { resolved: [], annotatedText: text ?? '' };
   }
 
-  const anchorDate = parseAnchorUtc(anchor);
+  const scanEnd = alignUtf16End(text, Math.min(text.length, MAX_TEMPORAL_SCAN_CHARS), 0);
+  const scanText = scanEnd === text.length ? text : text.slice(0, scanEnd);
+  if (!RELATIVE_DATE_QUICK_CUE_RE.test(scanText)) {
+    return { resolved: [], annotatedText: text };
+  }
+
+  const anchorDate = parseTimestampUtc(anchor, ANCHOR_PARSE_OPTIONS);
   if (!anchorDate) {
     return { resolved: [], annotatedText: text };
   }
 
-  const scanEnd = alignUtf16End(text, Math.min(text.length, MAX_TEMPORAL_SCAN_CHARS), 0);
-  const scanText = scanEnd === text.length ? text : text.slice(0, scanEnd);
   const base = toUtcYmd(anchorDate);
   const candidates: ResolvedDateAnnotation[] = [];
 
@@ -472,6 +492,7 @@ export function resolveRelativeDates(
       const phrase = m[0];
       const start = m.index;
       const end = start + phrase.length;
+      if (futureRe === REL_IN_OFFSET_RE && !isFutureInOffset(scanText, start, end)) continue;
       const targetYmd = resolveShiftedDay(base, n, unit);
       candidates.push({
         phrase,
@@ -617,21 +638,18 @@ const QUERY_FUTURE_OFFSET_RE = new RegExp(
 const QUERY_ISO_DATE_RE =
   /(?<![0-9a-fA-F-])(?:(?:on|in|around|from|since|at)\s{1,4})?(\d{4})-(\d{2})-(\d{2})(?![0-9a-fA-F-])/gi;
 
-const MONTH_NAMES_SRC =
-  'January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec';
-
 const QUERY_MONTH_DAY_YEAR_RE = new RegExp(
-  `\\b(?:(on|around|in|from|since)\\s{1,4})?(${MONTH_NAMES_SRC})(\\.?)\\s{1,4}(\\d{1,2})(st|nd|rd|th)?(?:,?\\s{1,4}(\\d{4}))?\\b`,
+  `\\b(?:(on|around|in|from|since)\\s{1,4})?(${MONTH_NAME_PATTERN})(\\.?)\\s{1,4}(\\d{1,2})(st|nd|rd|th)?(?:,?\\s{1,4}(\\d{4}))?\\b`,
   'gi'
 );
 
 const QUERY_DAY_MONTH_YEAR_RE = new RegExp(
-  `\\b(?:(on|around|from|since)\\s{1,4})?(\\d{1,2})(st|nd|rd|th)?\\s{1,4}(of\\s{1,4})?(${MONTH_NAMES_SRC})(\\.?)(?:,?\\s{1,4}(\\d{4}))?\\b`,
+  `\\b(?:(on|around|from|since)\\s{1,4})?(\\d{1,2})(st|nd|rd|th)?\\s{1,4}(of\\s{1,4})?(${MONTH_NAME_PATTERN})(\\.?)(?:,?\\s{1,4}(\\d{4}))?\\b`,
   'gi'
 );
 
 const QUERY_MONTH_YEAR_OR_PREP_RE = new RegExp(
-  `\\b(?:(in|during|of|from|around|since)\\s{1,4})?(${MONTH_NAMES_SRC})(\\.?)(?:,?\\s{1,4}(\\d{4}))?\\b`,
+  `\\b(?:(in|during|of|from|around|since)\\s{1,4})?(${MONTH_NAME_PATTERN})(\\.?)(?:,?\\s{1,4}(\\d{4}))?\\b`,
   'gi'
 );
 
@@ -727,7 +745,7 @@ export function parseTemporalQueryWindow(
   const refDate =
     referenceDate === undefined || referenceDate === null
       ? new Date()
-      : parseAnchorUtc(referenceDate);
+      : parseTimestampUtc(referenceDate, ANCHOR_PARSE_OPTIONS);
   if (!refDate) return null;
 
   const scanText =

@@ -139,7 +139,7 @@ The LLM is restricted to extracting verbatim identifiers, error messages, and fi
 Any derived row written to `summaries`, `summary_claims`, or `failure_patterns` must satisfy these seven rules:
 
 1. **Relational Join Table for Sources**:
-   Sources are recorded in `summary_sources(summary_id, record_id, grain)`. JSON arrays of IDs are forbidden because they prevent SQL index joins and reverse lookups ("which summaries cite this observation?").
+   Sources are recorded in `summary_sources(summary_id, record_id, record_type)`. JSON arrays of IDs are forbidden because they prevent SQL index joins and reverse lookups ("which summaries cite this observation?").
 2. **Complete Attribution**:
    Every summary records `producer_agent`, `producer_model`, and `prompt_version`. If a prompt or model is found to be flawed, bad summaries can be targeted and regenerated without deleting unrelated data.
 3. **Supersede, Never Mutate**:
@@ -147,7 +147,7 @@ Any derived row written to `summaries`, `summary_claims`, or `failure_patterns` 
 4. **Sources Never Outlived by Summaries**:
    Setting `BRAIN_KEEP_SUMMARIZED_SOURCES=1` (the default) ensures `POST /maintenance/cleanup` moves cited observations into `observations_archive` rather than hard-deleting them. A summary never becomes the sole copy.
 5. **Marked in the Search Index**:
-   Derived records carry `grain: 'summary'` in SQLite and Qdrant payloads, allowing queries to filter or exclude AI prose from raw empirical facts.
+   Derived records carry `record_type: 'summary'` in SQLite and Qdrant payloads, allowing queries to filter or exclude AI prose from raw empirical facts.
 6. **Raw Rows Only as Inputs**:
    Consolidation operates exclusively on raw `observations` and `trajectories`. Summarising existing summaries is strictly forbidden to prevent error amplification.
 7. **Strict Mechanical Verification Gate**:
