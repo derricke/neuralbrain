@@ -127,6 +127,8 @@ and temporal bias/validity adjustments.
   "score_cliff_ratio": 0.4,
   "min_results": 0,
   "max_tokens": 2000,
+  "expand_session_neighbors": false,
+  "dedupe_pairs": false,
   "limit": 10
 }
 ```
@@ -134,12 +136,20 @@ and temporal bias/validity adjustments.
 `200` → results carrying `record_type`, `score`, `project_id`, `match_tier`
 (`exact | ancestor | child | global | unknown`), optional `matched_entities`
 (when matched/boosted via `entity_edges`), optional `snippet` (populated on
-`observation` results), `record`, and `claims` / `sources`
-for derived rows. When `q` expresses a natural-language or calendar temporal
-window, the response also includes `temporal_window: { start, end, expressions }`.
-When `max_tokens` is provided, the response also includes `tokens_used` and
-`truncated_by_budget`. Every response includes an additive `timings_ms`
-(`SearchStageTimingsMs`) breakdown in milliseconds.
+`observation` results), optional `partner_preview` (when `dedupe_pairs: true`
+collapses a prompt/response pair), optional `timeline_group` (`{ entity, position,
+total, is_latest_mention }` for observations in a multi-date timeline cluster,
+where `is_latest_mention` denotes the latest mention among the returned results),
+`record`, and `claims` / `sources` for derived rows. Top-level response metadata
+includes `mode` (`'hybrid' | 'bm25'`), `reranked` (boolean: `true` when
+cross-encoder reranking succeeded and reordered candidates, `false` when skipped
+or failed open), optional `temporal_window: { start, end, expressions }` (when
+`q` expresses a natural-language or calendar temporal window), optional
+`timeline_clusters` (`Array<{ entity, entity_type?, record_ids, dates,
+latest_record_id }>` grouping returned observations that share a high-IDF entity
+or `file_path` across `>= 2` distinct UTC dates), optional `tokens_used` and
+`truncated_by_budget` (when `max_tokens` is provided), and an additive
+`timings_ms` (`SearchStageTimingsMs`) breakdown in milliseconds.
 
 - `record_types` supports `'note' | 'trajectory' | 'observation' | 'summary' | 'entity' | 'action'` (default `['note', 'trajectory']`).
 - `reference_date` (optional UTC ISO-8601 timestamp; defaults to server `now`) anchors natural-language temporal query parsing (`"four weeks ago"`, `"in the past two weeks"`, `"last Saturday"`, `"in March"`, `"May 20, 2023"`, `"Q2 2024"`, `"between March and May 2023"`) and `temporal_bias`. When a temporal window is detected, search performs auxiliary SQLite recall over in-window notes/observations and `resolved_dates_json` overlaps, applies a soft cosine temporal boost (`1.22x..1.40x` inside the window, tapering to `1.0x` across a 1x half-width grace zone without hard-dropping out-of-window context), and returns `temporal_window`.
@@ -156,9 +166,12 @@ When `max_tokens` is provided, the response also includes `tokens_used` and
   never includes `scope='unknown'` — those are surfaced only by an explicit
   `scope: "unknown"` query, which doubles as the repair list.
 - `as_of` filters notes by validity window (`valid_from <= as_of <= valid_until`). Invalid ISO timestamps on `after`/`before`/`as_of`/`reference_date` return `400 SCHEMA_INVALID`.
-- `min_score` (optional finite number `>= 0`), `score_cliff_ratio` (optional finite number in `(0, 1]`), and `min_results` (optional integer `>= 0`, default `0`, clamped to `limit`) control abstention and tail pruning before `max_kind_share` and `limit` slicing. Note that fused RRF scores are typically on a `~0.01–0.05` scale (e.g., `0.015`), not raw cosine similarity (`0.5`). When `min_score` or `score_cliff_ratio` is set and candidates exist, `effectiveFloor = Math.max(min_score ?? 0, score_cliff_ratio ? top1_score * score_cliff_ratio : 0)` and candidate `i` is kept iff `i < min_results || score >= effectiveFloor` (returning `results: []` when nothing qualifies and `min_results === 0`, or when zero candidates exist).
-- `max_tokens` (optional integer in `[1, 1000000]`) greedily packs formatted results in descending relevance order and populates `tokens_used` and `truncated_by_budget` on the response. `tokens_used` is an approximate rendered content-text token estimate (`Math.max(1, Math.ceil(chars / 4))` summed over snippets, returned payload fields, summary claims, and attached `include_sources` metadata/previews, excluding JSON envelope syntax and record metadata keys), ensuring `tokens_used <= max_tokens` always holds. Invalid types or out-of-range values on `min_score`, `score_cliff_ratio`, `min_results`, `max_tokens`, or `include_full_record` return `400 SCHEMA_INVALID`.
-- `timings_ms` (`SearchStageTimingsMs`, always present): per-stage wall-clock latency breakdown in milliseconds with 12 keys: `total`, `parse`, `fts`, `temporal`, `embed`, `qdrant`, `dense_hydrate`, `dense_fallback`, `entity_graph`, `cosine_backfill`, `fusion`, and `post_process`. Because `embed` runs concurrently with `fts` and `temporal`, individual stage wall times can sum to more than `total`. For repeatable profiling, run `npx ts-node src/scripts/searchLatencyCheck.ts` (default isolated `:memory:` mode profiles BM25-only; pass `--url <baseUrl>` to profile the full hybrid dense path against a running service).
+- `min_score` (optional finite number `>= 0`), `score_cliff_ratio` (optional finite number in `(0, 1]`), and `min_results` (optional integer `>= 0`, default `0`, clamped to `limit`) control abstention and tail pruning before `max_kind_share` and `limit` slicing. **Score scale:** when `reranked: true`, candidate scores are calibrated cross-encoder scores on a `0..1` scale blended with tier/temporal/observation multipliers; when `reranked: false` (e.g., `BRAIN_EMBED=none` or when the reranker failed open / is in cooldown), fused RRF scores are on a `~0.01–0.05` scale (e.g., `0.015`). During reranker fail-open or cooldown (`reranked: false`), a `min_score` calibrated for the `0..1` reranker scale is skipped (fail-open) so transient reranker outages do not wipe out RRF results. When `min_score` or `score_cliff_ratio` is active and candidates exist, `effectiveFloor = Math.max(min_score ?? 0, score_cliff_ratio ? top1_score * score_cliff_ratio : 0)` and candidate `i` is kept iff `i < min_results || score >= effectiveFloor` (returning `results: []` when nothing qualifies and `min_results === 0`, or when zero candidates exist).
+- `expand_session_neighbors` (optional boolean, default `false`): when `true`, expands top-K observation seed hits to fetch sibling observations in the same `(scope, project_id, session_id)` within `±3` turns (`turn_index`), scores them against the query, and promotes qualifying siblings into the candidate pool before reranking.
+- `dedupe_pairs` (optional boolean, default `false`; ignored in `snippet_mode: 'raw'`): when `true`, collapses `prompt`/`response` observation pairs sharing `(scope, project_id, session_id, pair_id)` into the higher-scoring primary slot and attaches a condensed 1-line `partner_preview` from its partner.
+- `timeline_group` & `timeline_clusters`: after final ranking, observations sharing a high-IDF extracted entity (or `file_path`) across `>= 2` distinct UTC `event_at` dates are grouped chronologically into top-level `timeline_clusters` (`{ entity, entity_type?, record_ids, dates, latest_record_id }`), and each participating observation receives `timeline_group: { entity, position, total, is_latest_mention }` (where `is_latest_mention` indicates the latest mention among the **returned** results, not necessarily the entire store). Notes are excluded and keep their explicit `supersedes` / `is_latest` chain.
+- `max_tokens` (optional integer in `[1, 1000000]`) greedily packs formatted results in descending relevance order and populates `tokens_used` and `truncated_by_budget` on the response. `tokens_used` is an approximate rendered content-text token estimate (`Math.max(1, Math.ceil(chars / 4))` summed over snippets, returned payload fields, summary claims, and attached `include_sources` metadata/previews, excluding JSON envelope syntax and record metadata keys), ensuring `tokens_used <= max_tokens` always holds. Invalid types or out-of-range values on `min_score`, `score_cliff_ratio`, `min_results`, `max_tokens`, `include_full_record`, `expand_session_neighbors`, or `dedupe_pairs` return `400 SCHEMA_INVALID`.
+- `timings_ms` (`SearchStageTimingsMs`, always present): per-stage wall-clock latency breakdown in milliseconds with 13 keys: `total`, `parse`, `fts`, `temporal`, `embed`, `qdrant`, `dense_hydrate`, `dense_fallback`, `entity_graph`, `cosine_backfill`, `fusion`, `rerank`, and `post_process`. Because `embed` runs concurrently with `fts` and `temporal`, individual stage wall times can sum to more than `total`. For repeatable profiling, run `npx ts-node src/scripts/searchLatencyCheck.ts` (default isolated `:memory:` mode profiles BM25-only; pass `--url <baseUrl>` to profile the full hybrid dense path against a running service).
 - If `store_meta` mismatches config, this returns `200` with
   `"degraded": "vector search unavailable: <what differs>"` and BM25 + Entity-Graph
   results. **It does not pretend to be healthy and does not silently drop the
@@ -493,6 +506,52 @@ Starts or resumes a re-embed. Builds a new collection, drains `embed_queue` with
 `target` set to it, moves the Qdrant alias on completion, updates `store_meta`
 last. `GET` the same path for progress. Resumable: a crash continues from the
 queue. The old collection is kept until explicitly dropped.
+
+### `POST /maintenance/rederive`
+
+Batched, cursor-resumable, idempotent maintenance endpoint that recomputes
+additive derived columns (`condensed_text`, `resolved_dates_json`, `signal_tags`,
+`pair_id`, `turn_index`) on existing `observations` and (when `include_archive`
+is `true`) `observations_archive`, and refreshes deterministic entity links on
+live `observations` only (cleaning stale auto-extracted edges while preserving
+manually created edges). Never mutates raw `input` or `output` (Rules 2 & 6).
+
+```json
+{
+  "batch_size": 200,
+  "cursor": null,
+  "include_archive": true,
+  "scope": "project",
+  "project_id": "neuralbrain",
+  "dry_run": false
+}
+```
+
+- `batch_size`: optional finite number (`1..1000`, default `200`).
+- `cursor`: optional opaque pagination cursor (`"live:<id>"` or `"archive:<id>"`); omit or `null` to start from the beginning.
+- `include_archive`: optional boolean (default `true`); when `true`, processes `observations_archive` stored columns after the live phase finishes (no entity extraction on archived rows).
+- `scope` / `project_id`: optional scope filters to restrict re-derivation.
+- `dry_run`: optional boolean (default `false`); computes counts without writing to SQLite.
+
+`200` →
+
+```json
+{
+  "processed_live": 200,
+  "updated_live": 142,
+  "processed_archive": 0,
+  "updated_archive": 0,
+  "pairs_assigned": 64,
+  "entities_relinked": 38,
+  "stale_edges_removed": 5,
+  "next_cursor": "live:obs_...",
+  "done": false,
+  "dry_run": false
+}
+```
+
+- `updated_live` and `updated_archive` are **per-page** counters for rows modified in the current batch call (repeat with `next_cursor` until `done: true`).
+- Session turn-pair assignment runs atomically per session; in mixed pre/post-upgrade sessions, existing non-null `turn_index` values are preserved and only rows with `turn_index IS NULL` receive new sequential indexes appended after the session's max existing `turn_index` (rows without a `session_id` remain `NULL`).
 
 ### `POST /maintenance/rename-project`
 

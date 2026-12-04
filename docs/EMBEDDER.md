@@ -258,3 +258,24 @@ Long observations can dilute single-vector cosine similarity when a short releva
 ### Upgrading Existing Stores (Pre-0.2.0 Data)
 
 - Existing pre-0.2.0 Qdrant points remain single-point vectors embedded with legacy wrapper text until re-embedded; running `POST /maintenance/reembed` (or **Run Atomic Re-embed** in the Dashboard) reads verbatim SQLite rows, rebuilds all multi-chunk Qdrant points for `observations` without collapsing chunks, and refreshes SQLite `embedding` BLOBs for all `blobTable` record types before swapping the collection alias atomically.
+
+---
+
+## 8. `BRAIN_EMBED`-Coupled Cross-Encoder Reranker
+
+Second-stage reranking (`src/learning/rerank.ts`) is coupled directly to `BRAIN_EMBED` with **zero new configuration flags** (no `BRAIN_RERANK` or `BRAIN_RERANK_MODEL`). Whenever embeddings are enabled, `POST /search` scores the top RRF candidates against the query using a pinned model for the active tier:
+
+| `BRAIN_EMBED` Tier | Reranker Runtime | Pinned Model | Timeout | Notes |
+|---|---|---|---|---|
+| `none` | Disabled | None | — | 0 MB model RAM, pure SQL/BM25 (`reranked: false`). |
+| `local` | In-process CPU ONNX (`@huggingface/transformers`, quantized `q8`) | `Xenova/ms-marco-MiniLM-L-6-v2` | `3000 ms` | Lazy-loaded on first search into `~/.neuralbrain/data/models`. |
+| `local-gpu` | Same `embedder-gpu` (`michaelf34/infinity`) sidecar via `/rerank` | `BAAI/bge-reranker-v2-m3` | `1500 ms` | Served alongside the embedding model on `BRAIN_GPU_ENDPOINT`. |
+| `remote` | `/rerank` on `BRAIN_EMBED_ENDPOINT` / `BRAIN_ENDPOINT` | `BAAI/bge-reranker-v2-m3` | `1500 ms` | `neuralbrain install` prompts users to load this secondary model on their remote endpoint. |
+| `vendor` | Structured-output ranking call via existing vendor adapters (`src/ai/vendors.ts`) | `gpt-4o-mini` (`openai`) · `gemini-2.5-flash-lite` (`google`) | `3000 ms` | Scores up to 50 concise passages, returning only `{ index, score }` pairs (0 MB local RAM; never rewrites records). |
+
+### Fail-Open & Cooldown Behavior
+
+- **Strict fail-open:** Any network error, timeout, HTTP `4xx`/`5xx`, or malformed response returns `null` so `hybridSearch()` preserves exact RRF order and sets `reranked: false` on `SearchResponse`.
+- **Cooldown cache:** To avoid adding repeated timeout latency on every search when a remote/GPU/vendor endpoint does not serve `/rerank` or is transiently unreachable, `rerank.ts` tracks per-`(tier, target, model)` cooldowns (`60 s` for unsupported HTTP statuses `400/404/405/422/501`; `30 s` for transient network/timeout/5xx failures).
+- **Pre-check fast path:** `hybridSearch()` checks `isRerankerAvailable()` synchronously before preparing rerank passages so disabled or cooling-down tiers incur zero overhead (`timings_ms.rerank = 0`).
+- **Score scale & `min_score`:** When `reranked: true`, candidate scores are calibrated to a `0..1` scale blended with tier/temporal/observation multipliers. When `reranked: false` during a fail-open/cooldown event, RRF scores remain on their `~0.01–0.05` scale and `min_score` pruning fails open so transient outages never drop all results.

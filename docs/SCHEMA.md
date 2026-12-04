@@ -98,6 +98,8 @@ CREATE TABLE IF NOT EXISTS observations (
   condensed_text      TEXT,                    -- deterministic extractive condensation (additive)
   resolved_dates_json TEXT,                    -- deterministic UTC relative-date annotations (additive)
   signal_tags         TEXT,                    -- deterministic JSON array of linguistic signal tags (additive)
+  pair_id             TEXT,                    -- links adjacent prompt + response turns in a session (additive)
+  turn_index          INTEGER,                 -- 0-based per-session sequence number (additive)
   duration_ms    INTEGER NOT NULL DEFAULT 0,
   failed       INTEGER NOT NULL DEFAULT 0,     -- set by the failure hook, never inferred
   event_at     TEXT,                           -- optional UTC ISO-8601 when event occurred
@@ -106,16 +108,18 @@ CREATE TABLE IF NOT EXISTS observations (
   CHECK ((scope = 'project') = (project_id IS NOT NULL))
 );
 
-CREATE INDEX IF NOT EXISTS idx_obs_project    ON observations(project_id);
-CREATE INDEX IF NOT EXISTS idx_obs_scope      ON observations(scope);
-CREATE INDEX IF NOT EXISTS idx_obs_scope_proj ON observations(scope, project_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_obs_event_at   ON observations(scope, project_id, event_at);
-CREATE INDEX IF NOT EXISTS idx_obs_session    ON observations(session_id);
-CREATE INDEX IF NOT EXISTS idx_obs_created    ON observations(created_at);
-CREATE INDEX IF NOT EXISTS idx_obs_note       ON observations(note_ref);
-CREATE INDEX IF NOT EXISTS idx_obs_task       ON observations(task_ref);
-CREATE INDEX IF NOT EXISTS idx_obs_file       ON observations(file_path);
-CREATE INDEX IF NOT EXISTS idx_obs_failed     ON observations(failed, created_at);
+CREATE INDEX IF NOT EXISTS idx_obs_project      ON observations(project_id);
+CREATE INDEX IF NOT EXISTS idx_obs_scope        ON observations(scope);
+CREATE INDEX IF NOT EXISTS idx_obs_scope_proj   ON observations(scope, project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_obs_event_at     ON observations(scope, project_id, event_at);
+CREATE INDEX IF NOT EXISTS idx_obs_session      ON observations(session_id);
+CREATE INDEX IF NOT EXISTS idx_obs_session_turn ON observations(scope, project_id, session_id, turn_index);
+CREATE INDEX IF NOT EXISTS idx_obs_pair         ON observations(pair_id);
+CREATE INDEX IF NOT EXISTS idx_obs_created      ON observations(created_at);
+CREATE INDEX IF NOT EXISTS idx_obs_note         ON observations(note_ref);
+CREATE INDEX IF NOT EXISTS idx_obs_task         ON observations(task_ref);
+CREATE INDEX IF NOT EXISTS idx_obs_file         ON observations(file_path);
+CREATE INDEX IF NOT EXISTS idx_obs_failed       ON observations(failed, created_at);
 ```
 
 `input`/`output` are stored **whole**. Do not truncate on the write path —
@@ -140,11 +144,14 @@ non-FTS columns (`resolved_dates_json`, `signal_tags`, `archived_at`, etc.) neve
 mentioned in command output does not count. (Testing showed two producers
 disagreeing on this exact point with nothing to flag it.)
 
-`observations_archive` mirrors this table (including `condensed_text`, `resolved_dates_json`, and `signal_tags`) with `archived_at INTEGER NOT NULL`,
+`observations_archive` mirrors this table (including `condensed_text`, `resolved_dates_json`, `signal_tags`, `pair_id`, and `turn_index`) with `archived_at INTEGER NOT NULL`,
 and **every column nullable that is nullable here** — in particular
 `project_id`. The inherited `trajectory_archive` had `swarm_id NOT NULL`, which
 would have made null-scope records unarchivable and broken retention for exactly
-the rows rule 4 requires.
+the rows rule 4 requires. `pair_id` and `turn_index` are auto-assigned on batch
+capture for observations with a `session_id` (and can be backfilled on existing
+rows via `POST /maintenance/rederive`), powering `expand_session_neighbors`
+(`idx_obs_session_turn`) and `dedupe_pairs` (`idx_obs_pair`).
 
 ---
 

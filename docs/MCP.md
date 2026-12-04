@@ -48,32 +48,41 @@ file_path         string   "what do we know about this file?"
 include_sources   boolean  default false (summary source provenance)
 sources_limit     integer  default 20 (1..100)
 sources_offset    integer  default 0
-min_score         number   optional minimum fused RRF relevance score (>= 0, typical scale ~0.01-0.05 e.g. 0.015; do not pass cosine-scale thresholds like 0.5)
+min_score         number   optional minimum relevance score (>= 0); 0..1 blended scale when reranked=true, ~0.01-0.05 RRF scale when reranked=false (fails open during reranker cooldown)
 score_cliff_ratio number   optional relative cutoff in (0, 1] against top-1 score
 min_results       integer  optional floor count (>= 0, default 0) preserved under floor/cliff pruning when candidates exist
 max_tokens        integer  optional token budget (1..1000000) for greedy packing; tokens_used is an approximate content-text estimate (~chars/4 over snippets/fields/claims/sources, excluding JSON envelope/metadata keys)
+expand_session_neighbors boolean default false; expand top-K observation hits with relevant ±3-turn sibling observations from the same session
+dedupe_pairs      boolean  default false (ignored in raw mode); collapse prompt/response pairs sharing pair_id into 1 result with partner_preview
 limit             integer  default 10 (1..100)
 ```
 
 Returns records with `record_type`, `score`, `project_id`, `match_tier`, optional
 `matched_entities` (for Entity-Graph hits), optional `snippet` (query-focused or
 condensed passage preview with inline `[YYYY-MM-DD]` relative-date annotations on
-`observation` hits), optional top-level `temporal_window` (`{ start, end, expressions }`
-when `q` contains a temporal constraint), optional `tokens_used` and
-`truncated_by_budget` (whenever `max_tokens` is set), and for derived rows `claims` /
-`sources` so the agent can verify a claim against what it cites. By default
-(`include_full_record: false`, `snippet_mode !== 'raw'`), `observation` results return
-compact `record` metadata without duplicating `input`, `output`, `condensed_text`, or
-`resolved_dates_json` alongside `snippet`; pass `include_full_record: true` to restore
-the bounded `record.input`/`record.output` fields or `snippet_mode: "raw"` for verbatim fields.
+`observation` hits), optional `partner_preview` (1-line condensed partner text
+when `dedupe_pairs: true`), optional `timeline_group` (`{ entity, position, total,
+is_latest_mention }` for observations in a multi-date cluster, where
+`is_latest_mention` is latest among returned results), top-level `reranked`
+(boolean indicating whether cross-encoder reranking succeeded), optional top-level
+`temporal_window` (`{ start, end, expressions }` when `q` contains a temporal
+constraint), optional top-level `timeline_clusters` (chronological observation
+clusters sharing a high-IDF entity or `file_path` across `>= 2` distinct dates),
+optional `tokens_used` and `truncated_by_budget` (whenever `max_tokens` is set),
+and for derived rows `claims` / `sources` so the agent can verify a claim against
+what it cites. By default (`include_full_record: false`, `snippet_mode !== 'raw'`),
+`observation` results return compact `record` metadata without duplicating `input`,
+`output`, `condensed_text`, or `resolved_dates_json` alongside `snippet`; pass
+`include_full_record: true` to restore the bounded `record.input`/`record.output`
+fields or `snippet_mode: "raw"` for verbatim fields.
 
 Surfaces `"degraded"` verbatim when vector search is unavailable. An agent must
 be able to tell BM25-only results from hybrid ones.
 
-Also returns additive `timings_ms` (`SearchStageTimingsMs`) with 12 per-stage
+Also returns additive `timings_ms` (`SearchStageTimingsMs`) with 13 per-stage
 wall-clock millisecond keys (`total`, `parse`, `fts`, `temporal`, `embed`,
 `qdrant`, `dense_hydrate`, `dense_fallback`, `entity_graph`, `cosine_backfill`,
-`fusion`, `post_process`). Because `embed` overlaps concurrently with `fts` +
+`fusion`, `rerank`, `post_process`). Because `embed` overlaps concurrently with `fts` +
 `temporal`, the stage wall times can sum to more than `total`. Use
 `src/scripts/searchLatencyCheck.ts` to profile latency (default `:memory:` runs
 BM25-only; `--url <baseUrl>` profiles the full hybrid dense path).
