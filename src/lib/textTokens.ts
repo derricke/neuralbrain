@@ -384,6 +384,10 @@ const APOSTROPHE_CLITICS = new Set(['s', 't', 'm', 'd', 're', 've', 'll']);
 
 export const DEFAULT_MAX_FTS_QUERY_CHARS = 4_000;
 
+/** Linear-time double- and single-quoted phrase matchers shared by FTS5 and query decomposition. */
+export const FTS_DOUBLE_QUOTED_RE = /"([^"\r\n]*)"/g;
+export const FTS_SINGLE_QUOTED_RE = /(?:^|[^\p{L}\p{N}_])'([^'\r\n]*)'(?=$|[^\p{L}\p{N}_])/gu;
+
 export interface ScannedFtsToken {
   tok: string;
   firstIndex: number;

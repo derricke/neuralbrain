@@ -8,10 +8,13 @@ import {
   type ParsedQuerySignals,
 } from '../lib/condenser';
 import { logger } from '../lib/logger';
+import { decomposeQuery } from '../lib/queryDecompose';
 import { normalizeUtcIso, parseTimestampMs } from '../lib/recurrence';
 import { detectQuerySignalIntent } from '../lib/signalTags';
 import {
   DEFAULT_MAX_FTS_QUERY_CHARS,
+  FTS_DOUBLE_QUOTED_RE,
+  FTS_SINGLE_QUOTED_RE,
   FTS_STOPWORDS,
   PURE_CJK_RE,
   STRICT_QUERY_META_VERBS,
@@ -98,6 +101,15 @@ export const QDRANT_SEARCH_PAYLOAD_FIELDS = [
 ] as const;
 const TEMPORAL_WINDOW_ROW_LIMIT = 150;
 const TEMPORAL_RESOLVED_OVERLAP_LIMIT = 100;
+
+// -- Multi-clause / multi-entity query decomposition fan-out (A7) -------------
+const SUBQUERY_FTS_LIMIT_MULT = 2; // Lean per-subquery FTS5 limit multiplier
+const SUBQUERY_FTS_MIN_LIMIT = 30;
+const SUBQUERY_FTS_MAX_LIMIT = 60;
+const SUBQUERY_DENSE_LIMIT_MULT = 2; // Lean per-subquery Qdrant limit multiplier
+const SUBQUERY_DENSE_MIN_LIMIT = 30;
+const SUBQUERY_DENSE_MAX_LIMIT = 60;
+const SUBQUERY_SCORE_WEIGHT = 0.85; // Slight discount so exact full-query matches stay ahead of single-clause hits
 
 // -- FTS5 column BM25 weights (negative SQLite bm25() flipped positive) -------
 const FTS_BM25_WEIGHTS = {
@@ -896,9 +908,6 @@ function cosineSimilarity(
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
   return denom === 0 ? 0 : dot / denom;
 }
-
-const FTS_DOUBLE_QUOTED_RE = /"([^"\r\n]*)"/g;
-const FTS_SINGLE_QUOTED_RE = /(?:^|[^\p{L}\p{N}_])'([^'\r\n]*)'(?=$|[^\p{L}\p{N}_])/gu;
 
 function quoteFtsToken(tok: string): string {
   return `"${tok.replace(/"/g, '""')}"`;
@@ -2314,6 +2323,7 @@ interface GatheredCandidates {
   mode: 'hybrid' | 'bm25';
   degradedMessage: string | undefined;
   queryVec: number[];
+  qdrantAlias: string;
   denseScoresMap: Map<string, number>;
   winningChunks: Map<string, WinningChunkMeta>;
 }
@@ -2604,7 +2614,8 @@ async function queryQdrantDenseHits(
   db: ReturnType<typeof getDb>,
   parsed: ParsedSearchQuery,
   queryVec: number[],
-  alias: string
+  alias: string,
+  limitOverride?: number
 ): Promise<QdrantSearchHit[]> {
   const qdrant = getQdrantClient();
   if (!qdrant) return [];
@@ -2624,10 +2635,12 @@ async function queryQdrantDenseHits(
   );
   return qdrant.search(alias, {
     vector: queryVec,
-    limit: Math.max(
-      parsed.limit * QDRANT_DEFAULT_LIMIT_MULT,
-      QDRANT_DEFAULT_MIN_LIMIT
-    ),
+    limit:
+      limitOverride ??
+      Math.max(
+        parsed.limit * QDRANT_DEFAULT_LIMIT_MULT,
+        QDRANT_DEFAULT_MIN_LIMIT
+      ),
     with_payload: [...QDRANT_SEARCH_PAYLOAD_FIELDS],
     ...(filter ? { filter } : {}),
   });
@@ -2732,6 +2745,7 @@ async function gatherDenseCandidates(
   mode: 'hybrid' | 'bm25';
   degradedMessage: string | undefined;
   queryVec: number[];
+  qdrantAlias: string;
   denseScoresMap: Map<string, number>;
   winningChunks: Map<string, WinningChunkMeta>;
 }> {
@@ -2793,7 +2807,7 @@ async function gatherDenseCandidates(
     }
   }
 
-  return { mode, degradedMessage, queryVec, denseScoresMap, winningChunks };
+  return { mode, degradedMessage, queryVec, qdrantAlias, denseScoresMap, winningChunks };
 }
 
 function gatherEntityGraphCandidates(
@@ -2928,7 +2942,7 @@ async function gatherSearchCandidates(
   }
 
   // Signal 2: Dense vector retrieval (Qdrant + bounded SQLite scan fallback)
-  const { mode, degradedMessage, queryVec, denseScoresMap, winningChunks } =
+  const { mode, degradedMessage, queryVec, qdrantAlias, denseScoresMap, winningChunks } =
     await gatherDenseCandidates(db, parsed, embedPromise, candidateMap, timings);
 
   // Signal 3: Entity-Graph 1-hop discovery & boosting
@@ -2941,9 +2955,157 @@ async function gatherSearchCandidates(
     mode,
     degradedMessage,
     queryVec,
+    qdrantAlias,
     denseScoresMap,
     winningChunks,
   };
+}
+
+/**
+ * Stage 2a (A7): Multi-clause / multi-entity query decomposition fan-out.
+ * Immediate no-op for single-clause queries (0 extra SQLite / embed / Qdrant calls).
+ * For clear multi-clause or multi-entity queries (2..3 sub-queries), runs lightweight
+ * FTS5 and (when in hybrid mode with Qdrant) parallel dense retrieval, merging into
+ * `gathered` via `max(existing, subScore * SUBQUERY_SCORE_WEIGHT)` so both halves
+ * enter RRF fusion and the cross-encoder reranker pool.
+ */
+async function gatherSubQueryCandidates(
+  db: ReturnType<typeof getDb>,
+  parsed: ParsedSearchQuery,
+  gathered: GatheredCandidates,
+  timings: SearchStageTimingsMs
+): Promise<void> {
+  const subQueries = decomposeQuery(parsed.q);
+  if (subQueries.length === 0) return;
+
+  const candidateMap = new Map<string, CandidateDoc>();
+  for (const c of gathered.candidates) {
+    candidateMap.set(docKey(c.record_type, c.id), c);
+  }
+
+  const qdrant = gathered.mode === 'hybrid' ? getQdrantClient() : null;
+  let subEmbedPromise: Promise<Array<number[] | null>> | null = null;
+  let tSubEmbed = 0;
+
+  if (qdrant) {
+    tSubEmbed = performance.now();
+    subEmbedPromise = Promise.all(
+      subQueries.map(async (sq) => {
+        try {
+          const vec = await embedQuery(sq);
+          return vec && vec.length > 0 ? vec : null;
+        } catch (err) {
+          logger.warn(
+            { subQuery: sq, error: err instanceof Error ? err.message : String(err) },
+            'sub-query dense embedding failed, skipping dense fan-out for sub-query'
+          );
+          return null;
+        }
+      })
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+
+  try {
+    const tSubFts = performance.now();
+    const subFtsLimit = Math.min(
+      Math.max(parsed.limit * SUBQUERY_FTS_LIMIT_MULT, SUBQUERY_FTS_MIN_LIMIT),
+      SUBQUERY_FTS_MAX_LIMIT
+    );
+    for (const sq of subQueries) {
+      const sqSafeFts = buildSafeFtsQuery(sq);
+      if (!sqSafeFts) continue;
+      const sqStrictFts = buildStrictFtsQuery(sq);
+      for (const recordType of parsed.recordTypes) {
+        for (const doc of queryTypeFts(
+          db,
+          recordType,
+          parsed.ctx,
+          sqSafeFts,
+          sqStrictFts,
+          subFtsLimit
+        )) {
+          if (doc.bm25Score !== undefined) {
+            doc.bm25Score = doc.bm25Score * SUBQUERY_SCORE_WEIGHT;
+          }
+          addCandidateDoc(candidateMap, doc);
+        }
+      }
+    }
+    timings.fts = roundMs(timings.fts + (performance.now() - tSubFts));
+  } catch (err) {
+    subEmbedPromise?.catch(() => {});
+    throw err;
+  }
+
+  if (subEmbedPromise) {
+    const subVecs = await subEmbedPromise;
+    timings.embed = roundMs(timings.embed + (performance.now() - tSubEmbed));
+
+    const validVecs = subVecs.filter((v): v is number[] => Array.isArray(v) && v.length > 0);
+    if (validVecs.length > 0) {
+      const subDenseLimit = Math.min(
+        Math.max(parsed.limit * SUBQUERY_DENSE_LIMIT_MULT, SUBQUERY_DENSE_MIN_LIMIT),
+        SUBQUERY_DENSE_MAX_LIMIT
+      );
+      const tSubQdrant = performance.now();
+      const hitBatches = await Promise.all(
+        validVecs.map(async (vec) => {
+          try {
+            return await queryQdrantDenseHits(
+              db,
+              parsed,
+              vec,
+              gathered.qdrantAlias,
+              subDenseLimit
+            );
+          } catch (err) {
+            logger.warn(
+              { error: err instanceof Error ? err.message : String(err) },
+              'sub-query Qdrant dense search failed, continuing fail-open'
+            );
+            return [] as QdrantSearchHit[];
+          }
+        })
+      );
+      timings.qdrant = roundMs(timings.qdrant + (performance.now() - tSubQdrant));
+
+      const scaledHits: QdrantSearchHit[] = [];
+      for (const batch of hitBatches) {
+        for (const pt of batch) {
+          scaledHits.push({
+            ...pt,
+            score:
+              typeof pt.score === 'number' && Number.isFinite(pt.score)
+                ? pt.score * SUBQUERY_SCORE_WEIGHT
+                : pt.score,
+          });
+        }
+      }
+
+      if (scaledHits.length > 0) {
+        const tSubHydrate = performance.now();
+        try {
+          hydrateQdrantDenseHits(
+            db,
+            parsed,
+            scaledHits,
+            gathered.denseScoresMap,
+            gathered.winningChunks,
+            candidateMap
+          );
+        } catch (err) {
+          logger.warn(
+            { error: err instanceof Error ? err.message : String(err) },
+            'sub-query Qdrant dense hydration failed, continuing fail-open'
+          );
+        }
+        timings.dense_hydrate = roundMs(timings.dense_hydrate + (performance.now() - tSubHydrate));
+      }
+    }
+  }
+
+  gathered.candidates = Array.from(candidateMap.values());
 }
 
 /**
@@ -3828,6 +3990,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
   }
 
   const gathered = await gatherSearchCandidates(db, parsed, timings);
+  await gatherSubQueryCandidates(db, parsed, gathered, timings);
   if (gathered.candidates.length === 0) {
     timings.total = roundMs(performance.now() - tTotal);
     return {
