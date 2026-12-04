@@ -9,6 +9,7 @@ import {
   REMOTE_RERANK_MODEL_ID,
   VENDOR_RERANK_MODELS,
   calibrateRerankScore,
+  isRerankerAvailable,
   rerankPassages,
   resetRerankerState,
   resolveRerankerConfig,
@@ -17,6 +18,7 @@ import {
 } from '../../learning/rerank';
 import { hybridSearch } from '../../learning/search';
 import { verifyOrCreateStoreMeta } from '../../learning/storeMeta';
+import * as condenser from '../../lib/condenser';
 import { getDb, resetDb } from '../../lib/db';
 import { logger } from '../../lib/logger';
 import { createNote } from '../../memory/noteStore';
@@ -364,6 +366,97 @@ describe('Cross-Encoder Reranker (A4)', () => {
       resetRerankerState();
       expect(await rerankPassages('query 3', ['e', 'f'])).toBeNull();
       expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('isRerankerAvailable() returns false while on 404/422 cooldown and skips passage building in hybridSearch()', async () => {
+      process.env.BRAIN_EMBED = 'none';
+      expect(isRerankerAvailable()).toBe(false);
+
+      process.env.BRAIN_EMBED = 'local';
+      expect(isRerankerAvailable()).toBe(true);
+      embedding.setCustomEmbedder(async () => [1, 0, 0, 0]);
+      expect(isRerankerAvailable()).toBe(false);
+      setCustomReranker(async () => [{ index: 0, score: 0.9 }]);
+      expect(isRerankerAvailable()).toBe(true);
+      setCustomReranker(null);
+
+      // local-gpu tier: available initially, false during 422 / 404 cooldown
+      process.env.BRAIN_EMBED = 'local-gpu';
+      process.env.BRAIN_GPU_ENDPOINT = 'http://127.0.0.1:7997';
+      process.env.BRAIN_EMBED_MODEL = 'nomic';
+      process.env.BRAIN_EMBED_DIM = '4';
+      resetDb();
+      verifyOrCreateStoreMeta();
+      expect(isRerankerAvailable()).toBe(true);
+
+      const projectId = 'rerank-cooldown-skip';
+      const longFiller = 'background context details '.repeat(40);
+      const noteA = createNote({
+        scope: 'project',
+        projectId,
+        type: 'fact',
+        title: 'Alpha cooldown note',
+        content: `Alpha cache policy details. ${longFiller}`,
+      });
+      const noteB = createNote({
+        scope: 'project',
+        projectId,
+        type: 'fact',
+        title: 'Beta cooldown note',
+        content: `Beta cache policy details. ${longFiller}`,
+      });
+
+      jest.spyOn(embedWorker, 'getQdrantClient').mockReturnValue({
+        search: jest.fn().mockResolvedValue([
+          { id: 'ca', score: 0.9, payload: { record_id: noteA.id, record_type: 'note' } },
+          { id: 'cb', score: 0.8, payload: { record_id: noteB.id, record_type: 'note' } },
+        ]),
+      } as any);
+      jest.spyOn(logger, 'warn').mockImplementation((() => {}) as any);
+
+      const fetchMock = jest.fn().mockResolvedValue({
+        ok: false,
+        status: 422,
+        statusText: 'Unprocessable Entity',
+      });
+      global.fetch = fetchMock as any;
+
+      const snippetSpy = jest.spyOn(condenser, 'extractQueryFocusedSnippet');
+
+      // First hybridSearch builds passages and triggers 422 cooldown
+      const first = await hybridSearch({
+        q: 'cache policy',
+        project_id: projectId,
+        record_types: ['note'],
+        limit: 10,
+      });
+      expect(first.mode).toBe('hybrid');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(snippetSpy).toHaveBeenCalled();
+      expect(isRerankerAvailable()).toBe(false);
+
+      // Second hybridSearch while on cooldown skips buildRerankPassage and fetch entirely
+      snippetSpy.mockClear();
+      const second = await hybridSearch({
+        q: 'cache policy',
+        project_id: projectId,
+        record_types: ['note'],
+        limit: 10,
+      });
+      expect(second.mode).toBe('hybrid');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(snippetSpy).not.toHaveBeenCalled();
+
+      // Also verify 404 triggers cooldown and flips isRerankerAvailable() to false
+      resetRerankerState();
+      expect(isRerankerAvailable()).toBe(true);
+      fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+        statusText: 'Not Found',
+      });
+      expect(await rerankPassages('query 404', ['a', 'b'])).toBeNull();
+      expect(isRerankerAvailable()).toBe(false);
     });
   });
 

@@ -45,7 +45,7 @@ export const RERANK_UNSUPPORTED_COOLDOWN_MS = 60_000;
 const VENDOR_MAX_PASSAGES = 50;
 const MAX_PASSAGE_CHARS = 512;
 const VENDOR_MAX_TOKENS = 1000;
-const UNSUPPORTED_HTTP_STATUSES = new Set([400, 404, 405, 501]);
+const UNSUPPORTED_HTTP_STATUSES = new Set([400, 404, 405, 422, 501]);
 
 export type RerankVendor = keyof typeof VENDOR_RERANK_MODELS;
 
@@ -91,6 +91,56 @@ export function resetRerankerState(): void {
   customRerankerFn = null;
   localRerankerPromise = null;
   unsupportedEndpointCooldown.clear();
+}
+
+function buildCooldownKey(endpoint: string, model: string): string {
+  return `${endpoint}::${model}`;
+}
+
+function isEndpointOnCooldown(endpoint: string, model: string): boolean {
+  const cooldownKey = buildCooldownKey(endpoint, model);
+  const expiresAt = unsupportedEndpointCooldown.get(cooldownKey);
+  if (expiresAt === undefined) return false;
+  if (Date.now() < expiresAt) return true;
+  unsupportedEndpointCooldown.delete(cooldownKey);
+  return false;
+}
+
+/**
+ * Fast synchronous check for whether the reranker can run right now.
+ * Avoids building candidate passages when reranking is disabled, mocked out,
+ * or cooling down after an unsupported-endpoint response (e.g. HTTP 404/422).
+ */
+export function isRerankerAvailable(): boolean {
+  if (customRerankerFn !== null) {
+    return true;
+  }
+
+  let config: ResolvedRerankerConfig;
+  try {
+    config = resolveRerankerConfig();
+  } catch {
+    return false;
+  }
+
+  if (config.tier === 'none') {
+    return false;
+  }
+
+  if (config.tier === 'local' && hasCustomEmbedder()) {
+    return false;
+  }
+
+  if (config.tier === 'local-gpu' || config.tier === 'remote') {
+    if (!config.endpoint || !config.model) {
+      return false;
+    }
+    if (isEndpointOnCooldown(config.endpoint, config.model)) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 // =============================================================================
@@ -251,13 +301,9 @@ async function runHttpRerank(
   passages: string[],
   timeoutMs: number
 ): Promise<RerankScore[] | null> {
-  const cooldownKey = `${endpoint}::${model}`;
-  const expiresAt = unsupportedEndpointCooldown.get(cooldownKey);
-  if (expiresAt !== undefined) {
-    if (Date.now() < expiresAt) {
-      return null;
-    }
-    unsupportedEndpointCooldown.delete(cooldownKey);
+  const cooldownKey = buildCooldownKey(endpoint, model);
+  if (isEndpointOnCooldown(endpoint, model)) {
+    return null;
   }
 
   const url = `${endpoint}/rerank`;
@@ -282,7 +328,22 @@ async function runHttpRerank(
   });
 
   if (!response.ok) {
-    if (UNSUPPORTED_HTTP_STATUSES.has(response.status)) {
+    let isUnsupported = UNSUPPORTED_HTTP_STATUSES.has(response.status);
+    if (!isUnsupported && response.status === 500 && typeof response.text === 'function') {
+      try {
+        const errBody = await response.text();
+        if (
+          /model[^\n]{0,80}(?:not\s+found|not\s+loaded|not\s+supported)|unknown\s+model/i.test(
+            errBody
+          )
+        ) {
+          isUnsupported = true;
+        }
+      } catch {
+        // Ignore body read failures; fall through to standard error handling.
+      }
+    }
+    if (isUnsupported) {
       unsupportedEndpointCooldown.set(cooldownKey, Date.now() + RERANK_UNSUPPORTED_COOLDOWN_MS);
       logger.warn(
         {

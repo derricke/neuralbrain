@@ -37,7 +37,7 @@ import {
   type MatchTier,
 } from '../lib/scope';
 import { deserializeEmbeddingFloat32, embedQuery, resolveEmbedderRecipe } from './embedding';
-import { rerankPassages } from './rerank';
+import { isRerankerAvailable, rerankPassages } from './rerank';
 import { verifyOrCreateStoreMeta } from './storeMeta';
 import { buildObservationEmbedText, getQdrantClient } from './embedWorker';
 import type {
@@ -3154,7 +3154,8 @@ function fuseAndScoreCandidates(
 function buildRerankPassage(
   c: CandidateDoc,
   parsed: ParsedSearchQuery,
-  winningChunks: Map<string, WinningChunkMeta>
+  winningChunks: Map<string, WinningChunkMeta>,
+  precomputedSignals: ParsedQuerySignals
 ): string {
   const maxChars = RERANK_PASSAGE_MAX_CHARS;
 
@@ -3185,7 +3186,7 @@ function buildRerankPassage(
       const focused = extractQueryFocusedSnippet(sourceText, parsed.q, {
         maxChars,
         preferredSpan: resolvePreferredSpanForTarget(sourceText, resolvedChunk, true),
-        precomputedSignals: parsed.querySignals,
+        precomputedSignals,
       });
       if (focused) return focused;
 
@@ -3206,14 +3207,14 @@ function buildRerankPassage(
         const bodySnippet =
           extractQueryFocusedSnippet(content, parsed.q, {
             maxChars: bodyBudget,
-            precomputedSignals: parsed.querySignals,
+            precomputedSignals,
           }) || condenseText(content, { maxChars: bodyBudget });
         return `${title}: ${bodySnippet}`;
       }
       return (
         extractQueryFocusedSnippet(combined, parsed.q, {
           maxChars,
-          precomputedSignals: parsed.querySignals,
+          precomputedSignals,
         }) || condenseText(combined, { maxChars })
       );
     }
@@ -3228,7 +3229,7 @@ function buildRerankPassage(
       return (
         extractQueryFocusedSnippet(sourceText, parsed.q, {
           maxChars,
-          precomputedSignals: parsed.querySignals,
+          precomputedSignals,
         }) || condenseText(sourceText, { maxChars })
       );
     }
@@ -3242,7 +3243,7 @@ function buildRerankPassage(
       return (
         extractQueryFocusedSnippet(claimsText, parsed.q, {
           maxChars,
-          precomputedSignals: parsed.querySignals,
+          precomputedSignals,
         }) || condenseText(claimsText, { maxChars })
       );
     }
@@ -3253,7 +3254,7 @@ function buildRerankPassage(
       return (
         extractQueryFocusedSnippet(sourceText, parsed.q, {
           maxChars,
-          precomputedSignals: parsed.querySignals,
+          precomputedSignals,
         }) || condenseText(sourceText, { maxChars })
       );
     }
@@ -3270,7 +3271,7 @@ async function rerankSearchCandidates(
   gathered: GatheredCandidates,
   ranked: CandidateDoc[]
 ): Promise<CandidateDoc[]> {
-  if (gathered.mode !== 'hybrid' || ranked.length <= 1) {
+  if (gathered.mode !== 'hybrid' || ranked.length <= 1 || !isRerankerAvailable()) {
     return ranked;
   }
 
@@ -3281,7 +3282,10 @@ async function rerankSearchCandidates(
   const pool = ranked.slice(0, poolSize);
   const tail = ranked.slice(poolSize);
 
-  const passages = pool.map((c) => buildRerankPassage(c, parsed, gathered.winningChunks));
+  const precomputedSignals = parsed.querySignals ?? parseQuerySignals(parsed.q);
+  const passages = pool.map((c) =>
+    buildRerankPassage(c, parsed, gathered.winningChunks, precomputedSignals)
+  );
   const scores = await rerankPassages(parsed.q, passages);
   if (!scores || scores.length === 0) {
     return ranked;
