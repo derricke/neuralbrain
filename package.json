@@ -105,6 +105,6 @@
     "url": "https://github.com/derricke/neuralbrain/issues"
   },
   "optionalDependencies": {
-    "@huggingface/transformers": "3.3.3"
+    "@huggingface/transformers": "4.3.2"
   }
 }
