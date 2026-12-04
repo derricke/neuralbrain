@@ -113,42 +113,52 @@ function setConfigCooldown(config: ResolvedRerankerConfig, durationMs: number): 
   rerankerCooldown.set(buildCooldownKey(config), Date.now() + durationMs);
 }
 
+export type RerankerAvailability = 'available' | 'disabled' | 'cooldown';
+
 /**
- * Fast synchronous check for whether the reranker can run right now.
- * Avoids building candidate passages when reranking is disabled, mocked out,
+ * Fast synchronous check for whether the reranker is available, disabled by config,
  * or cooling down after an unsupported-endpoint or transient failure.
  */
-export function isRerankerAvailable(): boolean {
+export function getRerankerAvailability(): RerankerAvailability {
   if (customRerankerFn !== null) {
-    return true;
+    return 'available';
   }
 
   let config: ResolvedRerankerConfig;
   try {
     config = resolveRerankerConfig();
   } catch {
-    return false;
+    return 'disabled';
   }
 
   if (config.tier === 'none') {
-    return false;
+    return 'disabled';
   }
 
   if (config.tier === 'local' && hasCustomEmbedder()) {
-    return false;
+    return 'disabled';
   }
 
   if (config.tier === 'local-gpu' || config.tier === 'remote') {
     if (!config.endpoint || !config.model) {
-      return false;
+      return 'disabled';
     }
   }
 
   if (isConfigOnCooldown(config)) {
-    return false;
+    return 'cooldown';
   }
 
-  return true;
+  return 'available';
+}
+
+/**
+ * Fast synchronous check for whether the reranker can run right now.
+ * Avoids building candidate passages when reranking is disabled, mocked out,
+ * or cooling down after an unsupported-endpoint or transient failure.
+ */
+export function isRerankerAvailable(): boolean {
+  return getRerankerAvailability() === 'available';
 }
 
 // =============================================================================

@@ -611,6 +611,70 @@ describe('Rederive Derived Observation Fields (rederiveObservations + POST /main
     expect(snapshotAfter).toEqual(snapshotBefore);
   });
 
+  test('persists whole-session turn_index and pair_id atomically across pages with out-of-order IDs', () => {
+    const db = getDb();
+    const sameSecond = 1746200000;
+    const insertionOrder: Array<{ id: string; kind: 'prompt' | 'response' | 'tool_call' }> = [
+      { id: 'obs_5', kind: 'prompt' },
+      { id: 'obs_2', kind: 'response' },
+      { id: 'obs_7', kind: 'prompt' },
+      { id: 'obs_0', kind: 'response' },
+      { id: 'obs_6', kind: 'tool_call' },
+      { id: 'obs_1', kind: 'prompt' },
+      { id: 'obs_4', kind: 'response' },
+      { id: 'obs_3', kind: 'tool_call' },
+    ];
+
+    for (let i = 0; i < insertionOrder.length; i++) {
+      const item = insertionOrder[i];
+      insertLegacyObservation({
+        id: item.id,
+        sessionId: 'sess_out_of_order',
+        kind: item.kind,
+        toolName: item.kind === 'tool_call' ? 'bash' : null,
+        input: item.kind === 'response' ? null : `Turn ${i} input for ${item.id}`,
+        output: item.kind === 'prompt' ? null : `Turn ${i} output for ${item.id}`,
+        eventAt: null,
+        createdAt: sameSecond,
+      });
+    }
+
+    let cursor: string | null = null;
+    let pages = 0;
+    let done = false;
+    while (!done) {
+      const page = rederiveObservations({ batchSize: 2, cursor });
+      pages++;
+      done = page.done;
+      cursor = page.next_cursor;
+      if (pages > 10) throw new Error('Pagination did not terminate');
+    }
+
+    expect(pages).toBe(4);
+
+    const rows = db
+      .prepare(
+        'SELECT id, kind, turn_index, pair_id FROM observations WHERE session_id = ? ORDER BY turn_index ASC'
+      )
+      .all('sess_out_of_order') as Array<{
+      id: string;
+      kind: string;
+      turn_index: number;
+      pair_id: string | null;
+    }>;
+
+    expect(rows).toEqual([
+      { id: 'obs_5', kind: 'prompt', turn_index: 0, pair_id: 'pair_sess_out_of_order_0' },
+      { id: 'obs_2', kind: 'response', turn_index: 1, pair_id: 'pair_sess_out_of_order_0' },
+      { id: 'obs_7', kind: 'prompt', turn_index: 2, pair_id: 'pair_sess_out_of_order_2' },
+      { id: 'obs_0', kind: 'response', turn_index: 3, pair_id: 'pair_sess_out_of_order_2' },
+      { id: 'obs_6', kind: 'tool_call', turn_index: 4, pair_id: null },
+      { id: 'obs_1', kind: 'prompt', turn_index: 5, pair_id: 'pair_sess_out_of_order_5' },
+      { id: 'obs_4', kind: 'response', turn_index: 6, pair_id: 'pair_sess_out_of_order_5' },
+      { id: 'obs_3', kind: 'tool_call', turn_index: 7, pair_id: null },
+    ]);
+  });
+
   test('POST /maintenance/rederive enforces auth, validates inputs, and returns 200 progress payload', async () => {
     const db = getDb();
     db.prepare(

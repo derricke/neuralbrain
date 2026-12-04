@@ -233,10 +233,17 @@ export function initializeBrainHome(options: InitializeBrainHomeOptions): Initia
         updates.BRAIN_ENDPOINT = ep.replace(/\/+$/, '');
       }
     } else if (embedTier === 'vendor') {
-      if (prevEmbedTier !== 'vendor' || prevEmbedModel === 'nomic' || prevEmbedModel === 'minilm') {
+      const prevVendorRaw = (parsed.BRAIN_VENDOR?.trim() || '').toLowerCase();
+      const prevVendor: RerankVendor = prevVendorRaw === 'openai' ? 'openai' : 'google';
+      const vendor = options.vendor || prevVendor;
+      if (
+        prevEmbedTier !== 'vendor' ||
+        prevVendor !== vendor ||
+        prevEmbedModel === 'nomic' ||
+        prevEmbedModel === 'minilm'
+      ) {
         removals.push('BRAIN_EMBED_MODEL', 'BRAIN_EMBED_DIM');
       }
-      const vendor = options.vendor || (parsed.BRAIN_VENDOR?.trim().toLowerCase() === 'openai' ? 'openai' : 'google');
       updates.BRAIN_VENDOR = vendor;
       const keyVal = options.vendorApiKey?.trim();
       if (keyVal) {

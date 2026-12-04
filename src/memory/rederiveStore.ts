@@ -342,6 +342,7 @@ export function rederiveObservations(options?: RederiveOptions): RederiveResult 
   const assignedPairs = new Set<string>();
 
   const sessionCache = new Map<string, Map<string, { turnIndex: number; pairId: string | null }>>();
+  const updatedSessions = new Set<string>();
 
   const selectSessionLiveStmt = db.prepare(
     `SELECT rowid, id, kind, pair_id, turn_index, event_at, created_at
@@ -352,6 +353,19 @@ export function rederiveObservations(options?: RederiveOptions): RederiveResult 
     `SELECT rowid, id, kind, pair_id, turn_index, event_at, created_at
      FROM observations_archive
      WHERE session_id = ? AND scope = ? AND project_id IS ?`
+  );
+
+  const updateLiveSessionOrderStmt = db.prepare(
+    `UPDATE observations
+     SET pair_id = ?,
+         turn_index = ?
+     WHERE id = ?`
+  );
+  const updateArchiveSessionOrderStmt = db.prepare(
+    `UPDATE observations_archive
+     SET pair_id = ?,
+         turn_index = ?
+     WHERE id = ?`
   );
 
   const getSessionAssignment = (
@@ -372,6 +386,27 @@ export function rederiveObservations(options?: RederiveOptions): RederiveResult 
       ) as SessionOrderRow[];
       assignments = computeSessionTurnAssignments(row.session_id, sessionRows);
       sessionCache.set(cacheKey, assignments);
+
+      // Persist whole-session turn_index / pair_id atomically inside the current transaction
+      // so subsequent batch pages never observe a partially-assigned session and scramble order.
+      if (!updatedSessions.has(cacheKey)) {
+        updatedSessions.add(cacheKey);
+        const orderStmt =
+          table === 'observations' ? updateLiveSessionOrderStmt : updateArchiveSessionOrderStmt;
+        const pairPrefix = table === 'observations' ? 'live' : 'archive';
+        for (const sRow of sessionRows) {
+          const target = assignments.get(sRow.id);
+          if (!target) continue;
+          if (sRow.turn_index !== target.turnIndex || sRow.pair_id !== target.pairId) {
+            if (target.pairId !== null && sRow.pair_id !== target.pairId) {
+              assignedPairs.add(`${pairPrefix}:${target.pairId}`);
+            }
+            if (!dryRun) {
+              orderStmt.run(target.pairId, target.turnIndex, sRow.id);
+            }
+          }
+        }
+      }
     }
     return assignments.get(row.id) ?? { turnIndex: null, pairId: null };
   };

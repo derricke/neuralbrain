@@ -9,6 +9,7 @@ import {
   REMOTE_RERANK_MODEL_ID,
   VENDOR_RERANK_MODELS,
   calibrateRerankScore,
+  getRerankerAvailability,
   isRerankerAvailable,
   rerankPassages,
   resetRerankerState,
@@ -708,6 +709,70 @@ describe('Cross-Encoder Reranker (A4)', () => {
       expect(spyReranker).not.toHaveBeenCalled();
       expect(bm25Res.timings_ms!.rerank).toBe(0);
     });
+
+    it('keeps failing open on min_score across consecutive searches during reranker cooldown', async () => {
+      process.env.BRAIN_EMBED = 'local-gpu';
+      process.env.BRAIN_GPU_ENDPOINT = 'http://127.0.0.1:7997';
+      process.env.BRAIN_EMBED_MODEL = 'nomic';
+      process.env.BRAIN_EMBED_DIM = '4';
+      resetDb();
+      verifyOrCreateStoreMeta();
+
+      const projectId = 'rerank-cooldown-min-score';
+      const noteA = createNote({
+        scope: 'project',
+        projectId,
+        type: 'fact',
+        title: 'Alpha cache policy',
+        content: 'Alpha cache uses LRU eviction.',
+      });
+      const noteB = createNote({
+        scope: 'project',
+        projectId,
+        type: 'fact',
+        title: 'Beta cache policy',
+        content: 'Beta cache uses FIFO eviction.',
+      });
+
+      embedding.setCustomEmbedder(async () => [1, 0, 0, 0]);
+      jest.spyOn(embedWorker, 'getQdrantClient').mockReturnValue({
+        search: jest.fn().mockResolvedValue([
+          { id: 'qa', score: 0.95, payload: { record_id: noteA.id, record_type: 'note' } },
+          { id: 'qb', score: 0.50, payload: { record_id: noteB.id, record_type: 'note' } },
+        ]),
+      } as any);
+      jest.spyOn(logger, 'warn').mockImplementation((() => {}) as any);
+
+      const fetchMock = jest.fn().mockRejectedValue(new Error('ECONNREFUSED'));
+      global.fetch = fetchMock as any;
+
+      expect(getRerankerAvailability()).toBe('available');
+
+      // Search 1: reranker fails, enters cooldown, and fails open on reranker-scale min_score
+      const first = await hybridSearch({
+        q: 'cache policy',
+        project_id: projectId,
+        record_types: ['note'],
+        min_score: 0.2,
+      });
+      expect(first.mode).toBe('hybrid');
+      expect(first.reranked).toBe(false);
+      expect(first.results.map((r) => r.id)).toEqual([noteA.id, noteB.id]);
+      expect(getRerankerAvailability()).toBe('cooldown');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Search 2: while on cooldown, short-circuits fetch AND still fails open on min_score
+      const second = await hybridSearch({
+        q: 'cache policy',
+        project_id: projectId,
+        record_types: ['note'],
+        min_score: 0.2,
+      });
+      expect(second.mode).toBe('hybrid');
+      expect(second.reranked).toBe(false);
+      expect(second.results.map((r) => r.id)).toEqual([noteA.id, noteB.id]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('initializeBrainHome embedder-tier configuration', () => {
@@ -762,6 +827,25 @@ describe('Cross-Encoder Reranker (A4)', () => {
           expect(envAfterSwitch).toContain('BRAIN_EMBED=vendor');
           expect(envAfterSwitch).not.toContain('BRAIN_EMBED_MODEL=');
           expect(envAfterSwitch).not.toContain('BRAIN_EMBED_DIM=');
+
+          // Switching between vendors (openai -> google) also clears stale vendor BRAIN_EMBED_MODEL / BRAIN_EMBED_DIM
+          fs.appendFileSync(
+            localRes.envPath,
+            'BRAIN_EMBED_MODEL=text-embedding-3-small\nBRAIN_EMBED_DIM=1536\n',
+            'utf8'
+          );
+          initializeBrainHome({
+            homeDir: tmpSwitch,
+            mode: 'qdrant-docker',
+            embedTier: 'vendor',
+            vendor: 'google',
+            vendorApiKey: 'AIza-switch-test',
+          });
+          const envAfterVendorSwitch = fs.readFileSync(localRes.envPath, 'utf8');
+          expect(envAfterVendorSwitch).toContain('BRAIN_EMBED=vendor');
+          expect(envAfterVendorSwitch).toContain('BRAIN_VENDOR=google');
+          expect(envAfterVendorSwitch).not.toContain('BRAIN_EMBED_MODEL=');
+          expect(envAfterVendorSwitch).not.toContain('BRAIN_EMBED_DIM=');
         } finally {
           fs.rmSync(tmpSwitch, { recursive: true, force: true });
         }

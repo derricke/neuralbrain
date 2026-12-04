@@ -44,7 +44,7 @@ import { extractDeterministicEntities } from './deterministicExtractor';
 import { deserializeEmbeddingFloat32, embedQuery, resolveEmbedderRecipe } from './embedding';
 import {
   VENDOR_RERANK_MAX_CANDIDATES,
-  isRerankerAvailable,
+  getRerankerAvailability,
   rerankPassages,
   resolveRerankerConfig,
 } from './rerank';
@@ -3693,8 +3693,13 @@ async function rerankSearchCandidates(
   gathered: GatheredCandidates,
   ranked: CandidateDoc[]
 ): Promise<RerankStageResult> {
-  if (gathered.mode !== 'hybrid' || ranked.length <= 1 || !isRerankerAvailable()) {
+  if (gathered.mode !== 'hybrid' || ranked.length <= 1) {
     return { candidates: ranked, reranked: false, failedOpen: false };
+  }
+
+  const availability = getRerankerAvailability();
+  if (availability !== 'available') {
+    return { candidates: ranked, reranked: false, failedOpen: availability === 'cooldown' };
   }
 
   let maxCandidates = RERANK_MAX_CANDIDATES;
