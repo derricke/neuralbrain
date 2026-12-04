@@ -270,7 +270,7 @@ describe('Cross-Encoder Reranker (A4)', () => {
       expect(body.response_format).toEqual({ type: 'json_object' });
     });
 
-    it('BRAIN_EMBED=vendor (google) uses gemini-2.0-flash-lite structured JSON', async () => {
+    it('BRAIN_EMBED=vendor (google) uses gemini-2.5-flash-lite structured JSON', async () => {
       process.env.BRAIN_EMBED = 'vendor';
       process.env.BRAIN_VENDOR = 'google';
       process.env.GOOGLE_API_KEY = 'AIza-test-key';
@@ -324,18 +324,70 @@ describe('Cross-Encoder Reranker (A4)', () => {
       expect(await rerankPassages('query', ['a', 'b'])).toBeNull();
 
       // Timeout / AbortError
+      resetRerankerState();
       const abortErr = new Error('The operation was aborted due to timeout');
       abortErr.name = 'TimeoutError';
       global.fetch = jest.fn().mockRejectedValue(abortErr) as any;
       expect(await rerankPassages('query', ['a', 'b'])).toBeNull();
 
       // Malformed JSON
+      resetRerankerState();
       global.fetch = jest.fn().mockResolvedValue({
         ok: true,
         status: 200,
         json: async () => ({ unexpected: true }),
       }) as any;
       expect(await rerankPassages('query', ['a', 'b'])).toBeNull();
+
+      expect(warnSpy).toHaveBeenCalled();
+    });
+
+    it('applies transient cooldown on timeout, HTTP 5xx, and local ONNX load failure across all tiers', async () => {
+      const warnSpy = jest.spyOn(logger, 'warn').mockImplementation((() => {}) as any);
+
+      // 1. Timeout on local-gpu -> cooldown -> isRerankerAvailable() === false & short-circuit
+      process.env.BRAIN_EMBED = 'local-gpu';
+      process.env.BRAIN_GPU_ENDPOINT = 'http://127.0.0.1:7997';
+      expect(isRerankerAvailable()).toBe(true);
+
+      const timeoutErr = new Error('The operation was aborted due to timeout');
+      timeoutErr.name = 'TimeoutError';
+      const timeoutFetch = jest.fn().mockRejectedValue(timeoutErr);
+      global.fetch = timeoutFetch as any;
+      expect(await rerankPassages('query timeout', ['a', 'b'])).toBeNull();
+      expect(isRerankerAvailable()).toBe(false);
+      expect(await rerankPassages('query timeout 2', ['a', 'b'])).toBeNull();
+      expect(timeoutFetch).toHaveBeenCalledTimes(1);
+
+      // 2. HTTP 503 on remote -> cooldown -> isRerankerAvailable() === false
+      resetRerankerState();
+      process.env.BRAIN_EMBED = 'remote';
+      process.env.BRAIN_ENDPOINT = 'https://embed.example.com/v1';
+      expect(isRerankerAvailable()).toBe(true);
+
+      const err503Fetch = jest.fn().mockResolvedValue({
+        ok: false,
+        status: 503,
+        statusText: 'Service Unavailable',
+      });
+      global.fetch = err503Fetch as any;
+      expect(await rerankPassages('query 503', ['a', 'b'])).toBeNull();
+      expect(isRerankerAvailable()).toBe(false);
+      expect(await rerankPassages('query 503 2', ['a', 'b'])).toBeNull();
+      expect(err503Fetch).toHaveBeenCalledTimes(1);
+
+      // 3. Failed local ONNX model load -> cooldown -> isRerankerAvailable() === false
+      resetRerankerState();
+      process.env.BRAIN_EMBED = 'local';
+      expect(isRerankerAvailable()).toBe(true);
+
+      const loadSpy = jest
+        .spyOn(embedding, 'loadTransformers')
+        .mockRejectedValue(new Error('ONNX runtime failed to initialize'));
+      expect(await rerankPassages('query local', ['a', 'b'])).toBeNull();
+      expect(isRerankerAvailable()).toBe(false);
+      expect(await rerankPassages('query local 2', ['a', 'b'])).toBeNull();
+      expect(loadSpy).toHaveBeenCalledTimes(1);
 
       expect(warnSpy).toHaveBeenCalled();
     });
@@ -554,6 +606,7 @@ describe('Cross-Encoder Reranker (A4)', () => {
       });
 
       expect(res.mode).toBe('hybrid');
+      expect(res.reranked).toBe(true);
       expect(res.timings_ms).toBeDefined();
       expect(res.timings_ms!.rerank).toBeGreaterThanOrEqual(0);
       expect(capturedPassages.length).toBe(5);
@@ -609,7 +662,7 @@ describe('Cross-Encoder Reranker (A4)', () => {
       });
       expect(rrfOnly.results.map((r) => r.id)).toEqual([noteA.id, noteB.id]);
 
-      // Reranker throws -> exact RRF order preserved
+      // Reranker throws -> exact RRF order preserved, reranked: false, and reranker-scale min_score fails open
       jest.spyOn(logger, 'warn').mockImplementation((() => {}) as any);
       setCustomReranker(async () => {
         throw new Error('simulated reranker outage');
@@ -618,11 +671,30 @@ describe('Cross-Encoder Reranker (A4)', () => {
         q: 'cache policy',
         project_id: projectId,
         record_types: ['note'],
+        min_score: 0.2, // Reranker-scale floor (well above raw RRF ~0.03); must fail open!
       });
       expect(failedOpen.mode).toBe('hybrid');
+      expect(failedOpen.reranked).toBe(false);
       expect(failedOpen.results.map((r) => r.id)).toEqual([noteA.id, noteB.id]);
 
-      // BM25-only mode never invokes reranker
+      // When reranking succeeds, min_score filters on calibrated reranked scores as expected
+      setCustomReranker(async (_q, passages) =>
+        passages.map((p, index) => ({
+          index,
+          score: p.includes('Alpha') ? 0.9 : 0.01,
+        }))
+      );
+      const rerankedFiltered = await hybridSearch({
+        q: 'cache policy',
+        project_id: projectId,
+        record_types: ['note'],
+        min_score: 0.5,
+      });
+      expect(rerankedFiltered.mode).toBe('hybrid');
+      expect(rerankedFiltered.reranked).toBe(true);
+      expect(rerankedFiltered.results.map((r) => r.id)).toEqual([noteA.id]);
+
+      // BM25-only mode never invokes reranker and preserves min_score behavior
       process.env.BRAIN_EMBED = 'none';
       const spyReranker = jest.fn();
       setCustomReranker(spyReranker);
@@ -632,6 +704,7 @@ describe('Cross-Encoder Reranker (A4)', () => {
         record_types: ['note'],
       });
       expect(bm25Res.mode).toBe('bm25');
+      expect(bm25Res.reranked).toBe(false);
       expect(spyReranker).not.toHaveBeenCalled();
       expect(bm25Res.timings_ms!.rerank).toBe(0);
     });
@@ -665,6 +738,33 @@ describe('Cross-Encoder Reranker (A4)', () => {
         expect(envVendor).toContain('BRAIN_VENDOR=openai');
         expect(envVendor).toContain('OPENAI_API_KEY=sk-install-test');
         expect(envVendor).not.toContain('BRAIN_RERANK');
+
+        // Switching from local (nomic/512) to vendor or remote strips stale local BRAIN_EMBED_MODEL & BRAIN_EMBED_DIM
+        const tmpSwitch = fs.mkdtempSync(path.join(os.tmpdir(), 'nb-rerank-switch-'));
+        try {
+          const localRes = initializeBrainHome({
+            homeDir: tmpSwitch,
+            mode: 'qdrant-docker',
+            embedTier: 'local',
+          });
+          const envLocal = fs.readFileSync(localRes.envPath, 'utf8');
+          expect(envLocal).toContain('BRAIN_EMBED_MODEL=nomic');
+          expect(envLocal).toContain('BRAIN_EMBED_DIM=512');
+
+          initializeBrainHome({
+            homeDir: tmpSwitch,
+            mode: 'qdrant-docker',
+            embedTier: 'vendor',
+            vendor: 'openai',
+            vendorApiKey: 'sk-switch-test',
+          });
+          const envAfterSwitch = fs.readFileSync(localRes.envPath, 'utf8');
+          expect(envAfterSwitch).toContain('BRAIN_EMBED=vendor');
+          expect(envAfterSwitch).not.toContain('BRAIN_EMBED_MODEL=');
+          expect(envAfterSwitch).not.toContain('BRAIN_EMBED_DIM=');
+        } finally {
+          fs.rmSync(tmpSwitch, { recursive: true, force: true });
+        }
       } finally {
         fs.rmSync(tmpHome1, { recursive: true, force: true });
         fs.rmSync(tmpHome2, { recursive: true, force: true });

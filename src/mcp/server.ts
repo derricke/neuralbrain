@@ -112,6 +112,7 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
     min_results?: number;
     max_tokens?: number;
     expand_session_neighbors?: boolean;
+    dedupe_pairs?: boolean;
     limit?: number;
   }) => {
     const targetProjectId = args.project_id || defaultProjectId;
@@ -144,6 +145,7 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
       ...(args.expand_session_neighbors !== undefined
         ? { expand_session_neighbors: args.expand_session_neighbors }
         : {}),
+      ...(args.dedupe_pairs !== undefined ? { dedupe_pairs: args.dedupe_pairs } : {}),
       limit: args.limit ?? 10,
     };
     if (targetProjectId) {
@@ -881,6 +883,12 @@ export function createBrainMcpServer(options: BrainMcpServerOptions = {}): McpSe
         .optional()
         .describe(
           'Expand top-K observation hits to include relevant ±3-turn sibling observations from the same session (default false)'
+        ),
+      dedupe_pairs: z
+        .boolean()
+        .optional()
+        .describe(
+          'Collapse prompt/response observation pairs sharing (scope, project_id, session_id, pair_id) into 1 result with partner_preview (default false; ignored in raw mode)'
         ),
       kind_weights: z
         .object({

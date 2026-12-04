@@ -98,6 +98,8 @@ export interface SearchRequest {
   max_tokens?: number;
   /** Expand top-K observation hits to include relevant ±3-turn sibling observations from the same session (default false). */
   expand_session_neighbors?: boolean;
+  /** Collapse prompt/response observation pairs sharing a (scope, project_id, session_id, pair_id) into 1 result with partner_preview (default false; ignored in raw mode). */
+  dedupe_pairs?: boolean;
   limit?: number;
 }
 
@@ -178,6 +180,8 @@ export interface SearchStageTimingsMs {
 export interface SearchResponse {
   results: SearchResultItem[];
   mode: 'hybrid' | 'bm25';
+  /** True when cross-encoder reranking succeeded and reordered candidates; false when skipped or failed open. */
+  reranked?: boolean;
   degraded?: string;
   temporal_window?: {
     start: string;

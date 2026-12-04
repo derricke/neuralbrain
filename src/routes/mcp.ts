@@ -123,6 +123,7 @@ export function createDirectBrainMcpHandlers(
           ...(args.expand_session_neighbors !== undefined
             ? { expand_session_neighbors: args.expand_session_neighbors }
             : {}),
+          ...(args.dedupe_pairs !== undefined ? { dedupe_pairs: args.dedupe_pairs } : {}),
           limit: clampMcpLimit(args.limit, 10, 100),
           ...(targetProjectId ? { project_id: targetProjectId, scope: 'project' as const } : {}),
           ...(Object.keys(filters).length > 0 ? { filters } : {}),

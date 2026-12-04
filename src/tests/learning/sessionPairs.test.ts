@@ -542,8 +542,8 @@ describe('A5 Dialogue-Pair & Session-Coherence Schema', () => {
     });
   });
 
-  describe('same-pair deduplication / bundling', () => {
-    it('keeps the higher-scoring turn, attaches 1-line partner_preview, frees a slot, and preserves both in raw mode', async () => {
+  describe('same-pair deduplication / bundling (opt-in dedupe_pairs)', () => {
+    it('preserves both turns by default, bundles with dedupe_pairs: true, preserves both in raw mode, and isolates identical pair_ids across sessions/projects', async () => {
       captureObservations([
         {
           id: 'pair-prompt',
@@ -572,13 +572,28 @@ describe('A5 Dialogue-Pair & Session-Coherence Schema', () => {
         },
       ]);
 
-      // Default query_focused mode with limit=2: pair collapses to 1 slot + distinct-obs fills slot 2
+      // Default (dedupe_pairs omitted / false): preserves both turns with no partner_preview
+      const defaultRes = await hybridSearch({
+        q: 'aurora failover',
+        record_types: ['observation'],
+        project_id: 'alpha',
+        scope: 'project',
+        include_global: false,
+        limit: 3,
+      });
+      const defaultIds = defaultRes.results.map((r) => r.id);
+      expect(defaultIds).toContain('pair-prompt');
+      expect(defaultIds).toContain('pair-response');
+      expect(defaultRes.results.every((r) => r.partner_preview === undefined)).toBe(true);
+
+      // Opt-in dedupe_pairs: true with limit=2: pair collapses to 1 slot + distinct-obs fills slot 2
       const bundledRes = await hybridSearch({
         q: 'aurora failover',
         record_types: ['observation'],
         project_id: 'alpha',
         scope: 'project',
         include_global: false,
+        dedupe_pairs: true,
         limit: 2,
       });
 
@@ -603,13 +618,14 @@ describe('A5 Dialogue-Pair & Session-Coherence Schema', () => {
         expect(primary.partner_preview).toContain('maintenance');
       }
 
-      // Raw mode must NEVER drop an individual turn from the pair
+      // Raw mode must NEVER drop an individual turn from the pair even when dedupe_pairs: true
       const rawRes = await hybridSearch({
         q: 'aurora failover',
         record_types: ['observation'],
         project_id: 'alpha',
         scope: 'project',
         include_global: false,
+        dedupe_pairs: true,
         snippet_mode: 'raw',
         limit: 3,
       });
@@ -617,11 +633,56 @@ describe('A5 Dialogue-Pair & Session-Coherence Schema', () => {
       expect(rawIds).toContain('pair-prompt');
       expect(rawIds).toContain('pair-response');
       expect(rawRes.results.every((r) => r.partner_preview === undefined)).toBe(true);
+
+      // Cross-session and cross-project isolation for identical client pair_id ("1")
+      captureObservations([
+        {
+          id: 'iso-s1-prompt',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-iso-1',
+          kind: 'prompt',
+          pair_id: '1',
+          input: 'Quasar telemetry exporter latency spike in session one.',
+        },
+        {
+          id: 'iso-s2-response',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-iso-2',
+          kind: 'response',
+          pair_id: '1',
+          output: 'Quasar telemetry exporter resolved in session two.',
+        },
+        {
+          id: 'iso-global-response',
+          scope: 'global',
+          session_id: 'sess-iso-1',
+          kind: 'response',
+          pair_id: '1',
+          output: 'Quasar telemetry exporter global note.',
+        },
+      ]);
+
+      const isoRes = await hybridSearch({
+        q: 'quasar telemetry exporter',
+        record_types: ['observation'],
+        project_id: 'alpha',
+        scope: 'project',
+        include_global: true,
+        dedupe_pairs: true,
+        limit: 5,
+      });
+      const isoIds = isoRes.results.map((r) => r.id);
+      expect(isoIds).toContain('iso-s1-prompt');
+      expect(isoIds).toContain('iso-s2-response');
+      expect(isoIds).toContain('iso-global-response');
+      expect(isoRes.results.every((r) => r.partner_preview === undefined)).toBe(true);
     });
   });
 
   describe('HTTP POST /search and MCP brain_search parity', () => {
-    it('validates and passes expand_session_neighbors on HTTP POST /search and MCP brain_search', async () => {
+    it('validates and passes expand_session_neighbors and dedupe_pairs on HTTP POST /search and MCP brain_search', async () => {
       captureObservations([
         {
           id: 'http-p',
@@ -647,7 +708,7 @@ describe('A5 Dialogue-Pair & Session-Coherence Schema', () => {
         .run('key-session-pairs', 'session-pairs', apiKey);
       const app = createApp();
 
-      // Invalid type rejected with 400
+      // Invalid types rejected with 400
       const badRes = await request(app)
         .post('/search')
         .set('Authorization', `Bearer ${apiKey}`)
@@ -660,7 +721,19 @@ describe('A5 Dialogue-Pair & Session-Coherence Schema', () => {
       expect(badRes.status).toBe(400);
       expect(badRes.body.error.code).toBe('SCHEMA_INVALID');
 
-      // Valid HTTP POST /search with expand_session_neighbors: true
+      const badDedupeRes = await request(app)
+        .post('/search')
+        .set('Authorization', `Bearer ${apiKey}`)
+        .send({
+          q: 'vault transit',
+          record_types: ['observation'],
+          project_id: 'alpha',
+          dedupe_pairs: 'yes',
+        });
+      expect(badDedupeRes.status).toBe(400);
+      expect(badDedupeRes.body.error.code).toBe('SCHEMA_INVALID');
+
+      // Valid HTTP POST /search with expand_session_neighbors: true and dedupe_pairs: true
       const okRes = await request(app)
         .post('/search')
         .set('Authorization', `Bearer ${apiKey}`)
@@ -671,6 +744,7 @@ describe('A5 Dialogue-Pair & Session-Coherence Schema', () => {
           scope: 'project',
           include_global: false,
           expand_session_neighbors: true,
+          dedupe_pairs: true,
           limit: 5,
         });
       expect(okRes.status).toBe(200);
@@ -685,13 +759,14 @@ describe('A5 Dialogue-Pair & Session-Coherence Schema', () => {
         project_id: 'alpha',
         include_global: false,
         expand_session_neighbors: true,
+        dedupe_pairs: true,
         limit: 5,
       });
       const directParsed = JSON.parse(directResult.content[0].text);
       expect(directParsed.results).toHaveLength(1);
       expect(directParsed.results[0].partner_preview).toBeDefined();
 
-      // Stdio MCP REST client forwards expand_session_neighbors in JSON body
+      // Stdio MCP REST client forwards expand_session_neighbors and dedupe_pairs in JSON body
       let capturedBody: Record<string, any> | null = null;
       const mockFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
         capturedBody = JSON.parse(String(init?.body || '{}'));
@@ -710,9 +785,11 @@ describe('A5 Dialogue-Pair & Session-Coherence Schema', () => {
         q: 'vault transit',
         record_types: ['observation'],
         expand_session_neighbors: true,
+        dedupe_pairs: true,
       });
       expect(capturedBody).not.toBeNull();
       expect(capturedBody!.expand_session_neighbors).toBe(true);
+      expect(capturedBody!.dedupe_pairs).toBe(true);
     });
   });
 });

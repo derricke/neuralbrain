@@ -126,20 +126,30 @@ export function readRuntimeMode(homeDir?: string): ConfiguredMode | null {
  * Updates or appends key=value pairs in an existing .env string while preserving
  * unrelated lines and comments.
  */
-export function upsertEnvContent(existing: string, updates: Record<string, string>): string {
+export function upsertEnvContent(
+  existing: string,
+  updates: Record<string, string>,
+  removals?: Iterable<string>
+): string {
   const lines = existing ? existing.split(/\r?\n/) : [];
   const remaining = new Map<string, string>(Object.entries(updates));
+  const toRemove = new Set<string>(removals ?? []);
   const out: string[] = [];
 
   for (const line of lines) {
     const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/);
-    if (match && remaining.has(match[1])) {
+    if (match) {
       const key = match[1];
-      out.push(`${key}=${remaining.get(key)}`);
-      remaining.delete(key);
-    } else {
-      out.push(line);
+      if (remaining.has(key)) {
+        out.push(`${key}=${remaining.get(key)}`);
+        remaining.delete(key);
+        continue;
+      }
+      if (toRemove.has(key)) {
+        continue;
+      }
     }
+    out.push(line);
   }
 
   // Trim trailing empty lines before appending new keys
@@ -202,20 +212,30 @@ export function initializeBrainHome(options: InitializeBrainHomeOptions): Initia
     throw new Error('--gpu requires --mode docker or --mode qdrant-docker (spawns the Docker Compose gpu profile).');
   }
 
+  const removals: string[] = [];
+
   if (options.mode === 'local-only') {
     updates.BRAIN_EMBED = 'none';
   } else {
     const embedTier: InteractiveEmbedTier = options.embedTier ?? (options.gpu ? 'local-gpu' : 'local');
+    const prevEmbedTier = (parsed.BRAIN_EMBED?.trim() || '').toLowerCase();
+    const prevEmbedModel = (parsed.BRAIN_EMBED_MODEL?.trim() || '').toLowerCase();
     updates.BRAIN_EMBED = embedTier;
     if (embedTier === 'local' || embedTier === 'local-gpu') {
       updates.BRAIN_EMBED_MODEL = parsed.BRAIN_EMBED_MODEL?.trim() || 'nomic';
       updates.BRAIN_EMBED_DIM = parsed.BRAIN_EMBED_DIM?.trim() || '512';
     } else if (embedTier === 'remote') {
+      if (prevEmbedTier !== 'remote' || prevEmbedModel === 'nomic' || prevEmbedModel === 'minilm') {
+        removals.push('BRAIN_EMBED_MODEL', 'BRAIN_EMBED_DIM');
+      }
       const ep = options.endpoint?.trim() || parsed.BRAIN_ENDPOINT?.trim();
       if (ep) {
         updates.BRAIN_ENDPOINT = ep.replace(/\/+$/, '');
       }
     } else if (embedTier === 'vendor') {
+      if (prevEmbedTier !== 'vendor' || prevEmbedModel === 'nomic' || prevEmbedModel === 'minilm') {
+        removals.push('BRAIN_EMBED_MODEL', 'BRAIN_EMBED_DIM');
+      }
       const vendor = options.vendor || (parsed.BRAIN_VENDOR?.trim().toLowerCase() === 'openai' ? 'openai' : 'google');
       updates.BRAIN_VENDOR = vendor;
       const keyVal = options.vendorApiKey?.trim();
@@ -232,10 +252,10 @@ export function initializeBrainHome(options: InitializeBrainHomeOptions): Initia
   const nextContent = createdEnv
     ? [
         '# neuralbrain user configuration (~/.neuralbrain/.env)',
-        upsertEnvContent('', updates).trimEnd(),
+        upsertEnvContent('', updates, removals).trimEnd(),
         '',
       ].join('\n')
-    : upsertEnvContent(existingRaw, updates);
+    : upsertEnvContent(existingRaw, updates, removals);
 
   fs.writeFileSync(envPath, nextContent, { mode: 0o600, encoding: 'utf8' });
 

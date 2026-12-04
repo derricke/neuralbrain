@@ -42,7 +42,12 @@ import {
 } from '../lib/scope';
 import { extractDeterministicEntities } from './deterministicExtractor';
 import { deserializeEmbeddingFloat32, embedQuery, resolveEmbedderRecipe } from './embedding';
-import { isRerankerAvailable, rerankPassages } from './rerank';
+import {
+  VENDOR_RERANK_MAX_CANDIDATES,
+  isRerankerAvailable,
+  rerankPassages,
+  resolveRerankerConfig,
+} from './rerank';
 import { verifyOrCreateStoreMeta } from './storeMeta';
 import { buildObservationEmbedText, getQdrantClient } from './embedWorker';
 import type {
@@ -173,9 +178,11 @@ const RERANK_LIMIT_MULT = 2; // Score max(limit * 2, 50) capped at 100
 const RERANK_PASSAGE_MAX_CHARS = 380; // Crisp 150-400 char passage budget per candidate
 const RERANK_SCORE_WEIGHT = 0.72; // Calibrated cross-encoder score weight in blended score
 const RERANK_RRF_WEIGHT = 0.28; // Normalized RRF weight (preserves lexical/entity tie-breaks)
+const RERANK_TAIL_CEILING_FACTOR = 0.99; // Keep un-reranked tail candidates strictly below reranked pool
 
 // -- Dialogue-pair & session-sibling expansion (A5) ---------------------------
 const SESSION_NEIGHBOR_SEED_LIMIT = 10; // Top-K observation seeds expanded per query
+const SESSION_NEIGHBOR_SEED_AUX_WEIGHT = 0.5; // Auxiliary entity/temporal signal weight when selecting sibling seeds
 const SESSION_NEIGHBOR_TURN_RADIUS = 3; // Fetch sibling observations within ±3 turns of each seed
 const SESSION_NEIGHBOR_MAX_PROMOTED = 20; // Cap promoted siblings per search
 const SESSION_NEIGHBOR_MIN_OVERLAP = 0.15; // Minimum query content-token overlap ratio to promote
@@ -2323,6 +2330,7 @@ interface ParsedSearchQuery {
   explicitMaxChars: number | undefined;
   includeFullRecord: boolean;
   expandSessionNeighbors: boolean;
+  dedupePairs: boolean;
 }
 
 interface GatheredCandidates {
@@ -2464,6 +2472,7 @@ function parseSearchQuery(params: SearchRequest): ParsedSearchQuery {
       : undefined;
   const includeFullRecord = params.include_full_record === true;
   const expandSessionNeighbors = params.expand_session_neighbors === true;
+  const dedupePairs = params.dedupe_pairs === true;
 
   const safeFtsQuery = buildSafeFtsQuery(q);
   const strictFtsQuery = buildStrictFtsQuery(q);
@@ -2496,6 +2505,7 @@ function parseSearchQuery(params: SearchRequest): ParsedSearchQuery {
     explicitMaxChars,
     includeFullRecord,
     expandSessionNeighbors,
+    dedupePairs,
   };
 }
 
@@ -3156,8 +3166,8 @@ function expandSessionNeighborCandidates(
       const strength =
         (dense > 0 ? dense : 0) +
         (bm25 > 0 ? bm25 / (1 + bm25) : 0) +
-        (entity > 0 ? 0.5 : 0) +
-        (temporal > 0 ? 0.5 : 0);
+        (entity > 0 ? SESSION_NEIGHBOR_SEED_AUX_WEIGHT : 0) +
+        (temporal > 0 ? SESSION_NEIGHBOR_SEED_AUX_WEIGHT : 0);
       return { doc: c, strength };
     })
     .sort((a, b) => b.strength - a.strength)
@@ -3667,6 +3677,12 @@ function buildRerankPassage(
   }
 }
 
+interface RerankStageResult {
+  candidates: CandidateDoc[];
+  reranked: boolean;
+  failedOpen: boolean;
+}
+
 /**
  * Stage 3c: Cross-encoder reranking over top-N RRF candidates (hybrid mode only).
  * Blends calibrated cross-encoder scores (0..1) with normalized RRF + existing
@@ -3676,14 +3692,23 @@ async function rerankSearchCandidates(
   parsed: ParsedSearchQuery,
   gathered: GatheredCandidates,
   ranked: CandidateDoc[]
-): Promise<CandidateDoc[]> {
+): Promise<RerankStageResult> {
   if (gathered.mode !== 'hybrid' || ranked.length <= 1 || !isRerankerAvailable()) {
-    return ranked;
+    return { candidates: ranked, reranked: false, failedOpen: false };
+  }
+
+  let maxCandidates = RERANK_MAX_CANDIDATES;
+  try {
+    if (resolveRerankerConfig().tier === 'vendor') {
+      maxCandidates = Math.min(maxCandidates, VENDOR_RERANK_MAX_CANDIDATES);
+    }
+  } catch {
+    // Ignore config resolution errors when a custom reranker is active
   }
 
   const poolSize = Math.min(
     Math.max(parsed.limit * RERANK_LIMIT_MULT, RERANK_MIN_CANDIDATES),
-    RERANK_MAX_CANDIDATES
+    maxCandidates
   );
   const pool = ranked.slice(0, poolSize);
   const tail = ranked.slice(poolSize);
@@ -3694,7 +3719,7 @@ async function rerankSearchCandidates(
   );
   const scores = await rerankPassages(parsed.q, passages);
   if (!scores || scores.length === 0) {
-    return ranked;
+    return { candidates: ranked, reranked: false, failedOpen: true };
   }
 
   const scoreByIdx = new Map<number, number>();
@@ -3725,7 +3750,7 @@ async function rerankSearchCandidates(
   // Keep un-reranked tail candidates strictly below the reranked pool
   if (tail.length > 0 && Number.isFinite(minPoolBlended)) {
     const maxTailRrf = Math.max(tail[0]?.rrfScore ?? 0, 1e-9);
-    const tailCeiling = minPoolBlended * 0.99;
+    const tailCeiling = minPoolBlended * RERANK_TAIL_CEILING_FACTOR;
     if (maxTailRrf >= tailCeiling) {
       const scale = tailCeiling / maxTailRrf;
       for (const c of tail) {
@@ -3734,7 +3759,11 @@ async function rerankSearchCandidates(
     }
   }
 
-  return tail.length > 0 ? [...pool, ...tail] : pool;
+  return {
+    candidates: tail.length > 0 ? [...pool, ...tail] : pool,
+    reranked: true,
+    failedOpen: false,
+  };
 }
 
 /**
@@ -3772,7 +3801,7 @@ function deduplicateObservationPairs(matched: CandidateDoc[]): {
   partnerByPrimaryKey: Map<string, CandidateDoc>;
 } {
   const deduped: CandidateDoc[] = [];
-  const primaryByPairId = new Map<string, { primary: CandidateDoc; kind: string }>();
+  const primaryByPairKey = new Map<string, { primary: CandidateDoc; kind: string }>();
   const partnerByPrimaryKey = new Map<string, CandidateDoc>();
 
   for (const c of matched) {
@@ -3786,10 +3815,10 @@ function deduplicateObservationPairs(matched: CandidateDoc[]): {
       continue;
     }
 
-    const pairId = c.record.pair_id.trim();
-    const existing = primaryByPairId.get(pairId);
+    const pairKey = `${String(c.record.scope ?? '')}\0${String(c.record.project_id ?? '')}\0${String(c.record.session_id ?? '')}\0${c.record.pair_id.trim()}`;
+    const existing = primaryByPairKey.get(pairKey);
     if (!existing) {
-      primaryByPairId.set(pairId, { primary: c, kind: c.record.kind });
+      primaryByPairKey.set(pairKey, { primary: c, kind: c.record.kind });
       deduped.push(c);
     } else if (existing.kind !== c.record.kind) {
       const primaryKey = docKey(existing.primary.record_type, existing.primary.id);
@@ -3805,13 +3834,14 @@ function deduplicateObservationPairs(matched: CandidateDoc[]): {
 }
 
 /**
- * Stage 4: Apply score floor/cliff, same-pair bundling, max_kind_share diversity cap, observation snippets, summary sources, and max_tokens budget.
+ * Stage 4: Apply score floor/cliff, opt-in same-pair bundling, max_kind_share diversity cap, observation snippets, summary sources, and max_tokens budget.
  */
 function postProcessSearchResults(
   db: ReturnType<typeof getDb>,
   parsed: ParsedSearchQuery,
   gathered: GatheredCandidates,
-  matchedAll: CandidateDoc[]
+  matchedAll: CandidateDoc[],
+  rerankFailedOpen = false
 ): PostProcessedSearchResults {
   const {
     params,
@@ -3828,14 +3858,18 @@ function postProcessSearchResults(
     snippetMode,
     explicitMaxChars,
     includeFullRecord,
+    dedupePairs,
   } = parsed;
   const { winningChunks } = gathered;
 
+  // When reranking was attempted and failed open, skip the absolute min_score floor so
+  // callers using reranker-scale thresholds (e.g. 0.2) receive RRF results instead of [].
+  const effectiveMinScore = rerankFailedOpen ? undefined : minScore;
   let matched = matchedAll;
-  if ((minScore !== undefined || cliffRatio !== undefined) && matchedAll.length > 0) {
+  if ((effectiveMinScore !== undefined || cliffRatio !== undefined) && matchedAll.length > 0) {
     const top1 = matchedAll[0].rrfScore ?? 0;
     const effectiveFloor = Math.max(
-      minScore ?? 0,
+      effectiveMinScore ?? 0,
       cliffRatio !== undefined ? top1 * cliffRatio : 0
     );
     matched = matchedAll.filter(
@@ -3844,7 +3878,7 @@ function postProcessSearchResults(
   }
 
   let partnerByPrimaryKey = new Map<string, CandidateDoc>();
-  if (snippetMode !== 'raw' && matched.length > 1) {
+  if (dedupePairs && snippetMode !== 'raw' && matched.length > 1) {
     const bundled = deduplicateObservationPairs(matched);
     matched = bundled.deduped;
     partnerByPrimaryKey = bundled.partnerByPrimaryKey;
@@ -3990,7 +4024,8 @@ function timelineEntityTypeRank(entityType: string | undefined, isFilePath: bool
  */
 export function clusterResultTimelines(
   db: ReturnType<typeof getDb>,
-  results: SearchResultItem[]
+  results: SearchResultItem[],
+  scopeCtx?: FilterContext
 ): TimelineCluster[] | undefined {
   const obsItems = results.filter((r) => r.record_type === 'observation');
   if (obsItems.length < TIMELINE_MIN_DISTINCT_DATES) {
@@ -4257,10 +4292,27 @@ export function clusterResultTimelines(
 
     const minPrunableDegree = STOP_ENTITY_MIN_CORPUS * STOP_ENTITY_MAX_RATIO;
     if (maxDegree > minPrunableDegree) {
-      const obsCountRow = db.prepare(`SELECT COUNT(*) AS cnt FROM observations`).get() as
-        | { cnt: number }
-        | undefined;
-      const obsCorpusCount = obsCountRow?.cnt ?? 0;
+      let obsCorpusCount = 0;
+      if (scopeCtx) {
+        const scopeSql = buildHierarchicalScopeSql({
+          tableAlias: 'o',
+          scope: scopeCtx.params.scope,
+          projectId: cleanOptionalString(scopeCtx.params.project_id),
+          includeAncestors: scopeCtx.includeAncestors,
+          includeChildren: scopeCtx.includeChildren,
+          includeGlobal: scopeCtx.includeGlobal,
+          userId: scopeCtx.userId,
+        });
+        const obsCountRow = db
+          .prepare(`SELECT COUNT(*) AS cnt FROM observations o WHERE ${scopeSql.clause}`)
+          .get(...scopeSql.params) as { cnt: number } | undefined;
+        obsCorpusCount = obsCountRow?.cnt ?? 0;
+      } else {
+        const obsCountRow = db.prepare(`SELECT COUNT(*) AS cnt FROM observations`).get() as
+          | { cnt: number }
+          | undefined;
+        obsCorpusCount = obsCountRow?.cnt ?? 0;
+      }
       if (obsCorpusCount >= STOP_ENTITY_MIN_CORPUS) {
         const maxAllowedDegree = obsCorpusCount * STOP_ENTITY_MAX_RATIO;
         candidates = candidates.filter(
@@ -4362,6 +4414,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
     return {
       results: [],
       mode: 'bm25',
+      reranked: false,
       ...(parsed.temporalWindowMeta ? { temporal_window: parsed.temporalWindowMeta } : {}),
       ...(parsed.maxTokens !== undefined ? { tokens_used: 0, truncated_by_budget: false } : {}),
       timings_ms: timings,
@@ -4375,6 +4428,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
     return {
       results: [],
       mode: gathered.mode,
+      reranked: false,
       degraded: gathered.degradedMessage,
       ...(parsed.temporalWindowMeta ? { temporal_window: parsed.temporalWindowMeta } : {}),
       ...(parsed.maxTokens !== undefined ? { tokens_used: 0, truncated_by_budget: false } : {}),
@@ -4395,15 +4449,20 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
   timings.fusion = roundMs(performance.now() - tFusion);
 
   let reranked = ranked;
+  let wasReranked = false;
+  let rerankFailedOpen = false;
   if (gathered.mode === 'hybrid' && ranked.length > 1) {
     const tRerank = performance.now();
-    reranked = await rerankSearchCandidates(parsed, gathered, ranked);
+    const rerankStage = await rerankSearchCandidates(parsed, gathered, ranked);
+    reranked = rerankStage.candidates;
+    wasReranked = rerankStage.reranked;
+    rerankFailedOpen = rerankStage.failedOpen;
     timings.rerank = roundMs(performance.now() - tRerank);
   }
 
   const tPost = performance.now();
-  const postProcessed = postProcessSearchResults(db, parsed, gathered, reranked);
-  const timelineClusters = clusterResultTimelines(db, postProcessed.results);
+  const postProcessed = postProcessSearchResults(db, parsed, gathered, reranked, rerankFailedOpen);
+  const timelineClusters = clusterResultTimelines(db, postProcessed.results, parsed.ctx);
   timings.post_process = roundMs(performance.now() - tPost);
 
   timings.total = roundMs(performance.now() - tTotal);
@@ -4411,6 +4470,7 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
   return {
     results: postProcessed.results,
     mode: gathered.mode,
+    reranked: wasReranked,
     degraded: gathered.degradedMessage,
     ...(parsed.temporalWindowMeta ? { temporal_window: parsed.temporalWindowMeta } : {}),
     ...(postProcessed.tokensUsed !== undefined

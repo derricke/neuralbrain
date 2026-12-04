@@ -329,13 +329,13 @@ export function captureObservations(rawItems: unknown[]): CaptureResult {
     const maxTurnStmt = db.prepare(`
       SELECT MAX(turn_index) AS max_turn
       FROM observations
-      WHERE session_id = ?
+      WHERE scope = ? AND project_id IS ? AND session_id = ?
     `);
 
     const lastSessionObsStmt = db.prepare(`
       SELECT id, kind, turn_index, pair_id
       FROM observations
-      WHERE session_id = ? AND turn_index IS NOT NULL
+      WHERE scope = ? AND project_id IS ? AND session_id = ? AND turn_index IS NOT NULL
       ORDER BY turn_index DESC, rowid DESC
       LIMIT 1
     `);
@@ -364,11 +364,18 @@ export function captureObservations(rawItems: unknown[]): CaptureResult {
     }
 
     const sessionTurnStates = new Map<string, SessionTurnState>();
-    const getSessionTurnState = (sessionId: string): SessionTurnState => {
-      let state = sessionTurnStates.get(sessionId);
+    const getSessionTurnState = (
+      scope: ObservationScope,
+      projectId: string | null,
+      sessionId: string
+    ): SessionTurnState => {
+      const stateKey = `${scope}\0${projectId ?? ''}\0${sessionId}`;
+      let state = sessionTurnStates.get(stateKey);
       if (!state) {
-        const maxRow = maxTurnStmt.get(sessionId) as { max_turn: number | null } | undefined;
-        const lastRow = lastSessionObsStmt.get(sessionId) as
+        const maxRow = maxTurnStmt.get(scope, projectId, sessionId) as
+          | { max_turn: number | null }
+          | undefined;
+        const lastRow = lastSessionObsStmt.get(scope, projectId, sessionId) as
           | { id: string; kind: ObservationKind; turn_index: number; pair_id: string | null }
           | undefined;
         state = {
@@ -385,7 +392,7 @@ export function captureObservations(rawItems: unknown[]): CaptureResult {
               }
             : null,
         };
-        sessionTurnStates.set(sessionId, state);
+        sessionTurnStates.set(stateKey, state);
       }
       return state;
     };
@@ -454,7 +461,7 @@ export function captureObservations(rawItems: unknown[]): CaptureResult {
         let state: SessionTurnState | null = null;
 
         if (item.sessionId) {
-          state = getSessionTurnState(item.sessionId);
+          state = getSessionTurnState(item.scope, item.projectId, item.sessionId);
           if (assignedTurnIndex === null) {
             assignedTurnIndex = state.nextTurnIndex;
           }

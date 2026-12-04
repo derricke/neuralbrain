@@ -61,8 +61,11 @@ interface StoredObservationRow {
 }
 
 interface SessionOrderRow {
+  rowid: number;
   id: string;
   kind: ObservationKind;
+  pair_id: string | null;
+  turn_index: number | null;
   event_at: string | null;
   created_at: number;
 }
@@ -70,9 +73,10 @@ interface SessionOrderRow {
 interface ExistingMentionEdgeRow {
   edge_id: string;
   entity_id: string;
+  edge_metadata_json: string | null;
   entity_type: string | null;
   name: string | null;
-  metadata_json: string | null;
+  entity_metadata_json: string | null;
 }
 
 interface ParsedCursor {
@@ -116,22 +120,66 @@ function computeSessionTurnAssignments(
   sessionId: string,
   rows: SessionOrderRow[]
 ): Map<string, { turnIndex: number; pairId: string | null }> {
-  const sorted = [...rows].sort((a, b) => {
-    const tsDiff = normalizedRowTimestampMs(a) - normalizedRowTimestampMs(b);
-    if (tsDiff !== 0) return tsDiff;
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-  });
+  let maxExistingTurn = -1;
+  const missingTurnRows: SessionOrderRow[] = [];
 
-  const assignments = new Map<string, { turnIndex: number; pairId: string | null }>();
-  for (let i = 0; i < sorted.length; i++) {
-    assignments.set(sorted[i].id, { turnIndex: i, pairId: null });
+  for (const row of rows) {
+    if (typeof row.turn_index === 'number' && Number.isFinite(row.turn_index)) {
+      if (row.turn_index > maxExistingTurn) {
+        maxExistingTurn = row.turn_index;
+      }
+    } else {
+      missingTurnRows.push(row);
+    }
   }
 
-  for (let i = 0; i < sorted.length - 1; i++) {
-    if (sorted[i].kind === 'prompt' && sorted[i + 1].kind === 'response') {
-      const pairId = `pair_${sessionId}_${i}`;
-      assignments.set(sorted[i].id, { turnIndex: i, pairId });
-      assignments.set(sorted[i + 1].id, { turnIndex: i + 1, pairId });
+  // Only fill turn_index on rows where turn_index IS NULL, ordered by normalized
+  // timestamp with rowid ASC as tie-breaker so same-second batches preserve insertion order.
+  missingTurnRows.sort((a, b) => {
+    const tsDiff = normalizedRowTimestampMs(a) - normalizedRowTimestampMs(b);
+    if (tsDiff !== 0) return tsDiff;
+    return a.rowid - b.rowid;
+  });
+
+  const effectiveTurnById = new Map<string, number>();
+  for (const row of rows) {
+    if (typeof row.turn_index === 'number' && Number.isFinite(row.turn_index)) {
+      effectiveTurnById.set(row.id, row.turn_index);
+    }
+  }
+  let nextTurnIndex = maxExistingTurn + 1;
+  for (const row of missingTurnRows) {
+    effectiveTurnById.set(row.id, nextTurnIndex++);
+  }
+
+  const ordered = [...rows].sort((a, b) => {
+    const turnDiff = (effectiveTurnById.get(a.id) ?? 0) - (effectiveTurnById.get(b.id) ?? 0);
+    if (turnDiff !== 0) return turnDiff;
+    return a.rowid - b.rowid;
+  });
+
+  // Never overwrite or null out an existing non-null pair_id or turn_index.
+  const assignments = new Map<string, { turnIndex: number; pairId: string | null }>();
+  for (const row of ordered) {
+    assignments.set(row.id, {
+      turnIndex: effectiveTurnById.get(row.id) ?? 0,
+      pairId: row.pair_id ?? null,
+    });
+  }
+
+  // Only assign pair_id to adjacent unpaired (pair_id IS NULL) prompt + response rows,
+  // allowing an already-assigned deterministic pair_id on one half to complete across batch pages.
+  for (let i = 0; i < ordered.length - 1; i++) {
+    const cur = ordered[i];
+    const next = ordered[i + 1];
+    const curTurn = effectiveTurnById.get(cur.id) ?? i;
+    const nextTurn = effectiveTurnById.get(next.id) ?? i + 1;
+    const expectedPairId = `pair_${sessionId}_${curTurn}`;
+    const curEligible = cur.pair_id === null || cur.pair_id === expectedPairId;
+    const nextEligible = next.pair_id === null || next.pair_id === expectedPairId;
+    if (cur.kind === 'prompt' && next.kind === 'response' && curEligible && nextEligible) {
+      assignments.set(cur.id, { turnIndex: curTurn, pairId: expectedPairId });
+      assignments.set(next.id, { turnIndex: nextTurn, pairId: expectedPairId });
       i++;
     }
   }
@@ -296,12 +344,12 @@ export function rederiveObservations(options?: RederiveOptions): RederiveResult 
   const sessionCache = new Map<string, Map<string, { turnIndex: number; pairId: string | null }>>();
 
   const selectSessionLiveStmt = db.prepare(
-    `SELECT id, kind, event_at, created_at
+    `SELECT rowid, id, kind, pair_id, turn_index, event_at, created_at
      FROM observations
      WHERE session_id = ? AND scope = ? AND project_id IS ?`
   );
   const selectSessionArchiveStmt = db.prepare(
-    `SELECT id, kind, event_at, created_at
+    `SELECT rowid, id, kind, pair_id, turn_index, event_at, created_at
      FROM observations_archive
      WHERE session_id = ? AND scope = ? AND project_id IS ?`
   );
@@ -351,9 +399,10 @@ export function rederiveObservations(options?: RederiveOptions): RederiveResult 
   const existingMentionEdgesStmt = db.prepare(
     `SELECT ee.id AS edge_id,
             ee.source_id AS entity_id,
+            ee.metadata_json AS edge_metadata_json,
             e.entity_type,
             e.name,
-            e.metadata_json
+            e.metadata_json AS entity_metadata_json
      FROM entity_edges ee
      LEFT JOIN entities e ON e.id = ee.source_id
      WHERE ee.source_type = 'entity'
@@ -439,7 +488,13 @@ export function rederiveObservations(options?: RederiveOptions): RederiveResult 
             continue;
           }
         }
-        staleEdges.push(edge);
+        // Only remove stale auto-extracted 'mentions' edges; never delete manual/curated brain_graph link edges.
+        const isAutoExtractedEntity =
+          typeof edge.entity_metadata_json === 'string' &&
+          edge.entity_metadata_json.includes('"source":"deterministic_extractor"');
+        if (isAutoExtractedEntity && edge.edge_metadata_json === null) {
+          staleEdges.push(edge);
+        }
       }
 
       const missingCount = extracted.filter(
@@ -451,7 +506,7 @@ export function rederiveObservations(options?: RederiveOptions): RederiveResult 
         if (!dryRun) {
           for (const stale of staleEdges) {
             deleteEdgeStmt.run(stale.edge_id);
-            if (stale.metadata_json === AUTO_EXTRACTOR_METADATA_JSON) {
+            if (stale.entity_metadata_json === AUTO_EXTRACTOR_METADATA_JSON) {
               pruneOrphanAutoEntityStmt.run(stale.entity_id, AUTO_EXTRACTOR_METADATA_JSON);
             }
           }

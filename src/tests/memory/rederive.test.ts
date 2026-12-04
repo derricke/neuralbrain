@@ -299,6 +299,154 @@ describe('Rederive Derived Observation Fields (rederiveObservations + POST /main
     expect(db.prepare('SELECT id FROM entity_edges WHERE id = ?').get('edge_manual_obs_rel')).toBeDefined();
   });
 
+  test('preserves hand-created brain_graph link mentions edges (non-extractor entity OR edge with metadata)', () => {
+    const db = getDb();
+
+    insertLegacyObservation({
+      id: 'obs_manual_mentions',
+      sessionId: 'sess_manual_mentions',
+      kind: 'prompt',
+      input: 'Updated Redis cluster configuration.',
+      eventAt: '2025-05-12T10:00:00.000Z',
+    });
+
+    // 1. Hand-created 'mentions' edge from a non-extractor entity (metadata_json != deterministic_extractor)
+    db.prepare(
+      `INSERT INTO entities (id, scope, project_id, entity_type, name, metadata_json)
+       VALUES ('ent_curated_non_ext', 'project', 'test-proj', 'service', 'BillingGateway', '{"source":"manual"}')`
+    ).run();
+    db.prepare(
+      `INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation, metadata_json)
+       VALUES ('edge_curated_non_ext', 'entity', 'ent_curated_non_ext', 'observation', 'obs_manual_mentions', 'mentions', NULL)`
+    ).run();
+
+    // 2. Hand-created 'mentions' edge on an extractor-created entity that carries explicit edge metadata
+    db.prepare(
+      `INSERT INTO entities (id, scope, project_id, entity_type, name, metadata_json)
+       VALUES ('ent_ext_with_edge_meta', 'project', 'test-proj', 'topic', 'LegacyTag', '{"source":"deterministic_extractor"}')`
+    ).run();
+    db.prepare(
+      `INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation, metadata_json)
+       VALUES ('edge_ext_with_meta', 'entity', 'ent_ext_with_edge_meta', 'observation', 'obs_manual_mentions', 'mentions', '{"linked_by":"user"}')`
+    ).run();
+
+    // 3. Stale auto-extracted 'mentions' edge (extractor entity + NULL edge metadata) -> MUST be removed
+    db.prepare(
+      `INSERT INTO entities (id, scope, project_id, entity_type, name, metadata_json)
+       VALUES ('ent_stale_auto', 'project', 'test-proj', 'topic', 'StaleJunk', '{"source":"deterministic_extractor"}')`
+    ).run();
+    db.prepare(
+      `INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation, metadata_json)
+       VALUES ('edge_stale_auto', 'entity', 'ent_stale_auto', 'observation', 'obs_manual_mentions', 'mentions', NULL)`
+    ).run();
+
+    const res = rederiveObservations();
+    expect(res.stale_edges_removed).toBe(1);
+
+    // Stale auto edge & orphan entity removed
+    expect(db.prepare('SELECT id FROM entity_edges WHERE id = ?').get('edge_stale_auto')).toBeUndefined();
+    expect(db.prepare('SELECT id FROM entities WHERE id = ?').get('ent_stale_auto')).toBeUndefined();
+
+    // Both hand-created 'mentions' edges survive rederive untouched
+    expect(db.prepare('SELECT id FROM entity_edges WHERE id = ?').get('edge_curated_non_ext')).toBeDefined();
+    expect(db.prepare('SELECT id FROM entity_edges WHERE id = ?').get('edge_ext_with_meta')).toBeDefined();
+  });
+
+  test('preserves insertion (rowid) order on same-second batches without event_at and never overwrites client-supplied turn_index or pair_id', () => {
+    const db = getDb();
+    const sameSecond = 1746180000;
+
+    // (a) Same-second rows with NULL event_at and intentionally inverted UUID-like IDs:
+    // insertion order is prompt -> response -> tool_call, while lexicographic ID order is z -> m -> a.
+    insertLegacyObservation({
+      id: 'obs_zzz_first',
+      sessionId: 'sess_rowid_order',
+      kind: 'prompt',
+      input: 'First turn prompt in same-second batch.',
+      eventAt: null,
+      createdAt: sameSecond,
+    });
+    insertLegacyObservation({
+      id: 'obs_mmm_second',
+      sessionId: 'sess_rowid_order',
+      kind: 'response',
+      output: 'Second turn response in same-second batch.',
+      eventAt: null,
+      createdAt: sameSecond,
+    });
+    insertLegacyObservation({
+      id: 'obs_aaa_third',
+      sessionId: 'sess_rowid_order',
+      kind: 'tool_call',
+      toolName: 'bash',
+      input: 'echo ok',
+      eventAt: null,
+      createdAt: sameSecond,
+    });
+
+    // (b) Session with client-supplied turn_index & pair_id, plus one new row with NULL turn_index
+    insertLegacyObservation({
+      id: 'obs_client_p',
+      sessionId: 'sess_client_preserve',
+      kind: 'prompt',
+      input: 'Client-numbered prompt.',
+      pairId: 'client-pair-42',
+      turnIndex: 10,
+      eventAt: '2025-05-02T10:00:00.000Z',
+    });
+    insertLegacyObservation({
+      id: 'obs_client_r',
+      sessionId: 'sess_client_preserve',
+      kind: 'response',
+      output: 'Client-numbered response.',
+      pairId: 'client-pair-42',
+      turnIndex: 11,
+      eventAt: '2025-05-02T10:01:00.000Z',
+    });
+    insertLegacyObservation({
+      id: 'obs_client_solo_tool',
+      sessionId: 'sess_client_preserve',
+      kind: 'tool_call',
+      toolName: 'read_file',
+      input: 'config.json',
+      pairId: 'client-custom-tag',
+      turnIndex: 12,
+      eventAt: '2025-05-02T10:02:00.000Z',
+    });
+    insertLegacyObservation({
+      id: 'obs_client_unnumbered',
+      sessionId: 'sess_client_preserve',
+      kind: 'prompt',
+      input: 'Follow-up without turn_index.',
+      pairId: null,
+      turnIndex: null,
+      eventAt: '2025-05-02T10:03:00.000Z',
+    });
+
+    rederiveObservations();
+
+    // Verify (a): rowid order preserved (NOT shuffled by UUID)
+    const rowidRows = db
+      .prepare('SELECT id, turn_index, pair_id FROM observations WHERE session_id = ? ORDER BY turn_index ASC')
+      .all('sess_rowid_order') as Array<{ id: string; turn_index: number; pair_id: string | null }>;
+    expect(rowidRows).toEqual([
+      { id: 'obs_zzz_first', turn_index: 0, pair_id: 'pair_sess_rowid_order_0' },
+      { id: 'obs_mmm_second', turn_index: 1, pair_id: 'pair_sess_rowid_order_0' },
+      { id: 'obs_aaa_third', turn_index: 2, pair_id: null },
+    ]);
+
+    // Verify (b): client turn_index and pair_id are never overwritten or nulled; new row continues at MAX+1 = 13
+    const clientRows = db
+      .prepare('SELECT id, turn_index, pair_id FROM observations WHERE session_id = ? ORDER BY turn_index ASC')
+      .all('sess_client_preserve') as Array<{ id: string; turn_index: number; pair_id: string | null }>;
+    expect(clientRows).toEqual([
+      { id: 'obs_client_p', turn_index: 10, pair_id: 'client-pair-42' },
+      { id: 'obs_client_r', turn_index: 11, pair_id: 'client-pair-42' },
+      { id: 'obs_client_solo_tool', turn_index: 12, pair_id: 'client-custom-tag' },
+      { id: 'obs_client_unnumbered', turn_index: 13, pair_id: null },
+    ]);
+  });
+
   test('keeps pair_id and turn_index strictly null when session_id is null (Rule 4)', () => {
     insertLegacyObservation({
       id: 'obs_nosess_1',

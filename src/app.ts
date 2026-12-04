@@ -226,6 +226,9 @@ export function createApp(): express.Application {
     ) {
       return 'expand_session_neighbors must be a boolean';
     }
+    if (body.dedupe_pairs !== undefined && typeof body.dedupe_pairs !== 'boolean') {
+      return 'dedupe_pairs must be a boolean';
+    }
     if (body.min_score !== undefined) {
       const v = body.min_score;
       if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {

@@ -16,6 +16,7 @@ const MAX_DECOMPOSE_INPUT_CHARS = DEFAULT_MAX_FTS_QUERY_CHARS; // ReDoS-safe lin
 const MIN_CLAUSE_CONTENT_TOKENS = 2; // Minimum non-stopword tokens required per clause
 const MIN_SUBQUERY_CHARS = 2;
 const MAX_QUOTED_PHRASE_CHARS = 120;
+const MAX_CONJUNCTION_MATCHES = 8; // Cap conjunction regex scan iterations for strict linear bound
 
 // Linear-time (O(n)) syntactic conjunction matchers — no nested quantifiers or backtracking.
 const EXPLICIT_COMPARE_OP_RE = /\b(?:versus\b|vs\.(?=\s|$)|vs\b|compared\s+to\b)/i;
@@ -110,7 +111,8 @@ function extractConjunctionSubQueries(sample: string): string[] {
     const rest = sample.slice(betweenMatch.index + betweenMatch[0].length);
     const andRe = new RegExp(AND_WORD_RE.source, AND_WORD_RE.flags);
     let m: RegExpExecArray | null;
-    while ((m = andRe.exec(rest)) !== null) {
+    let matches = 0;
+    while ((m = andRe.exec(rest)) !== null && matches++ < MAX_CONJUNCTION_MATCHES) {
       const left = cleanClause(rest.slice(0, m.index));
       const right = cleanClause(rest.slice(m.index + m[0].length));
       if (
@@ -128,7 +130,8 @@ function extractConjunctionSubQueries(sample: string): string[] {
     const rest = sample.slice(compareMatch.index + compareMatch[0].length);
     const joinRe = new RegExp(COMPARE_JOIN_WORD_RE.source, COMPARE_JOIN_WORD_RE.flags);
     let m: RegExpExecArray | null;
-    while ((m = joinRe.exec(rest)) !== null) {
+    let matches = 0;
+    while ((m = joinRe.exec(rest)) !== null && matches++ < MAX_CONJUNCTION_MATCHES) {
       const left = cleanClause(rest.slice(0, m.index));
       const right = cleanClause(rest.slice(m.index + m[0].length));
       const leftCount = countContentTokens(left);
@@ -145,7 +148,8 @@ function extractConjunctionSubQueries(sample: string): string[] {
   // 2d. Temporal-join conjunctions: "<A> before|after|when <B>"
   const tempRe = new RegExp(TEMPORAL_JOIN_WORD_RE.source, TEMPORAL_JOIN_WORD_RE.flags);
   let tm: RegExpExecArray | null;
-  while ((tm = tempRe.exec(sample)) !== null) {
+  let tempMatches = 0;
+  while ((tm = tempRe.exec(sample)) !== null && tempMatches++ < MAX_CONJUNCTION_MATCHES) {
     const left = cleanClause(sample.slice(0, tm.index));
     const right = cleanClause(sample.slice(tm.index + tm[0].length));
     if (

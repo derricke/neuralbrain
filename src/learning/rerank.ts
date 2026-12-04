@@ -8,15 +8,16 @@
  *   - `local-gpu` → `/rerank` on `BRAIN_GPU_ENDPOINT` (`BAAI/bge-reranker-v2-m3`)
  *   - `remote`    → `/rerank` on `BRAIN_EMBED_ENDPOINT` / `BRAIN_ENDPOINT` (`BAAI/bge-reranker-v2-m3`)
  *   - `vendor`    → single structured-output ranking call on `gpt-4o-mini` (openai) or
- *                   `gemini-2.0-flash-lite` (google), returning only `{ index, score }` pairs
+ *                   `gemini-2.5-flash-lite` (google), returning only `{ index, score }` pairs
  *
  * Strictly fail-open: any network error, timeout, HTTP 4xx/5xx, or malformed payload
  * returns `null` so `hybridSearch()` preserves exact RRF order.
  */
 
 import { VENDOR_API_KEY_ENV } from '../ai/config';
-import { redactUrl } from '../ai/vendors';
+import { createVendorAdapter, redactUrl } from '../ai/vendors';
 import { logger } from '../lib/logger';
+import { safeUtf16Slice } from '../lib/textTokens';
 import {
   hasCustomEmbedder,
   loadTransformers,
@@ -34,17 +35,18 @@ export const LOCAL_RERANK_MODEL_ID = 'Xenova/ms-marco-MiniLM-L-6-v2';
 export const REMOTE_RERANK_MODEL_ID = 'BAAI/bge-reranker-v2-m3';
 export const VENDOR_RERANK_MODELS = {
   openai: 'gpt-4o-mini',
-  google: 'gemini-2.0-flash-lite',
+  google: 'gemini-2.5-flash-lite',
 } as const;
 
 export const RERANK_REMOTE_TIMEOUT_MS = 1500;
 export const RERANK_VENDOR_TIMEOUT_MS = 3000;
 export const RERANK_LOCAL_TIMEOUT_MS = 3000;
 export const RERANK_UNSUPPORTED_COOLDOWN_MS = 60_000;
+export const TRANSIENT_FAILURE_COOLDOWN_MS = 30_000;
+export const VENDOR_RERANK_MAX_CANDIDATES = 50;
 
-const VENDOR_MAX_PASSAGES = 50;
 const MAX_PASSAGE_CHARS = 512;
-const VENDOR_MAX_TOKENS = 1000;
+const VENDOR_MAX_TOKENS = 2048;
 const UNSUPPORTED_HTTP_STATUSES = new Set([400, 404, 405, 422, 501]);
 
 export type RerankVendor = keyof typeof VENDOR_RERANK_MODELS;
@@ -81,7 +83,7 @@ interface LocalRerankerBundle {
 }
 let localRerankerPromise: Promise<LocalRerankerBundle> | null = null;
 
-const unsupportedEndpointCooldown = new Map<string, number>();
+const rerankerCooldown = new Map<string, number>();
 
 export function setCustomReranker(fn: CustomRerankerFn | null): void {
   customRerankerFn = fn;
@@ -90,26 +92,31 @@ export function setCustomReranker(fn: CustomRerankerFn | null): void {
 export function resetRerankerState(): void {
   customRerankerFn = null;
   localRerankerPromise = null;
-  unsupportedEndpointCooldown.clear();
+  rerankerCooldown.clear();
 }
 
-function buildCooldownKey(endpoint: string, model: string): string {
-  return `${endpoint}::${model}`;
+function buildCooldownKey(config: ResolvedRerankerConfig): string {
+  const target = config.endpoint ?? config.vendor ?? config.tier;
+  return `${config.tier}::${target}::${config.model ?? ''}`;
 }
 
-function isEndpointOnCooldown(endpoint: string, model: string): boolean {
-  const cooldownKey = buildCooldownKey(endpoint, model);
-  const expiresAt = unsupportedEndpointCooldown.get(cooldownKey);
+function isConfigOnCooldown(config: ResolvedRerankerConfig): boolean {
+  const cooldownKey = buildCooldownKey(config);
+  const expiresAt = rerankerCooldown.get(cooldownKey);
   if (expiresAt === undefined) return false;
   if (Date.now() < expiresAt) return true;
-  unsupportedEndpointCooldown.delete(cooldownKey);
+  rerankerCooldown.delete(cooldownKey);
   return false;
+}
+
+function setConfigCooldown(config: ResolvedRerankerConfig, durationMs: number): void {
+  rerankerCooldown.set(buildCooldownKey(config), Date.now() + durationMs);
 }
 
 /**
  * Fast synchronous check for whether the reranker can run right now.
  * Avoids building candidate passages when reranking is disabled, mocked out,
- * or cooling down after an unsupported-endpoint response (e.g. HTTP 404/422).
+ * or cooling down after an unsupported-endpoint or transient failure.
  */
 export function isRerankerAvailable(): boolean {
   if (customRerankerFn !== null) {
@@ -135,9 +142,10 @@ export function isRerankerAvailable(): boolean {
     if (!config.endpoint || !config.model) {
       return false;
     }
-    if (isEndpointOnCooldown(config.endpoint, config.model)) {
-      return false;
-    }
+  }
+
+  if (isConfigOnCooldown(config)) {
+    return false;
   }
 
   return true;
@@ -199,7 +207,9 @@ export function calibrateRerankScore(rawScore: number, isLogit: boolean): number
 
 function boundPassage(text: string): string {
   const trimmed = text.trim();
-  return trimmed.length > MAX_PASSAGE_CHARS ? trimmed.slice(0, MAX_PASSAGE_CHARS) : trimmed;
+  return trimmed.length > MAX_PASSAGE_CHARS
+    ? safeUtf16Slice(trimmed, 0, MAX_PASSAGE_CHARS)
+    : trimmed;
 }
 
 function calibrateScoreList(rawScores: RerankScore[], forceLogit = false): RerankScore[] {
@@ -293,7 +303,7 @@ async function runLocalOnnxRerank(
 // Tier 2 & 3: HTTP `/rerank` (`BRAIN_EMBED=local-gpu` | `BRAIN_EMBED=remote`)
 // =============================================================================
 async function runHttpRerank(
-  tier: 'local-gpu' | 'remote',
+  config: ResolvedRerankerConfig,
   endpoint: string,
   apiKey: string | null,
   model: string,
@@ -301,8 +311,7 @@ async function runHttpRerank(
   passages: string[],
   timeoutMs: number
 ): Promise<RerankScore[] | null> {
-  const cooldownKey = buildCooldownKey(endpoint, model);
-  if (isEndpointOnCooldown(endpoint, model)) {
+  if (isConfigOnCooldown(config)) {
     return null;
   }
 
@@ -344,10 +353,10 @@ async function runHttpRerank(
       }
     }
     if (isUnsupported) {
-      unsupportedEndpointCooldown.set(cooldownKey, Date.now() + RERANK_UNSUPPORTED_COOLDOWN_MS);
+      setConfigCooldown(config, RERANK_UNSUPPORTED_COOLDOWN_MS);
       logger.warn(
         {
-          tier,
+          tier: config.tier,
           endpoint: safeUrl,
           model,
           status: response.status,
@@ -474,69 +483,31 @@ async function runVendorRerank(
     return null;
   }
 
-  const cappedPassages = passages.slice(0, VENDOR_MAX_PASSAGES);
+  const cappedPassages = passages.slice(0, VENDOR_RERANK_MAX_CANDIDATES);
   const userPrompt = buildVendorRerankUserPrompt(query, cappedPassages);
-
-  if (vendor === 'openai') {
-    const url = 'https://api.openai.com/v1/chat/completions';
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        temperature: 0,
-        max_tokens: VENDOR_MAX_TOKENS,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: VENDOR_RERANK_SYSTEM_PROMPT },
-          { role: 'user', content: userPrompt },
-        ],
-      }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-
-    if (!response.ok) {
-      throw new Error(`OpenAI rerank returned HTTP ${response.status} ${response.statusText}`);
-    }
-    const json = (await response.json()) as any;
-    const content = json?.choices?.[0]?.message?.content;
-    return parseVendorRerankJson(content, cappedPassages.length);
-  }
-
-  // Google Gemini structured JSON output
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: VENDOR_RERANK_SYSTEM_PROMPT }] },
-      contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-      generationConfig: {
-        temperature: 0,
-        maxOutputTokens: VENDOR_MAX_TOKENS,
-        responseMimeType: 'application/json',
-      },
-    }),
+  const adapter = createVendorAdapter(vendor);
+  const reply = await adapter.complete({
+    system: VENDOR_RERANK_SYSTEM_PROMPT,
+    user: userPrompt,
+    model,
+    maxTokens: VENDOR_MAX_TOKENS,
     signal: AbortSignal.timeout(timeoutMs),
+    responseFormatJson: true,
   });
 
-  if (!response.ok) {
-    throw new Error(`Google rerank returned HTTP ${response.status} ${response.statusText}`);
+  const parsed = parseVendorRerankJson(reply.content, cappedPassages.length);
+  if (!parsed) {
+    logger.warn(
+      {
+        vendor,
+        model,
+        finish_reason: reply.finish_reason,
+        content_length: reply.content.length,
+      },
+      'vendor rerank returned invalid or empty JSON; falling back to RRF'
+    );
   }
-  const json = (await response.json()) as any;
-  const parts = Array.isArray(json?.candidates?.[0]?.content?.parts)
-    ? json.candidates[0].content.parts
-    : [];
-  const content = parts
-    .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
-    .join('');
-  return parseVendorRerankJson(content, cappedPassages.length);
+  return parsed;
 }
 
 // =============================================================================
@@ -598,6 +569,10 @@ export async function rerankPassages(
     return null;
   }
 
+  if (isConfigOnCooldown(config)) {
+    return null;
+  }
+
   try {
     switch (config.tier) {
       case 'local':
@@ -609,7 +584,7 @@ export async function rerankPassages(
         );
       case 'local-gpu':
         return await runHttpRerank(
-          'local-gpu',
+          config,
           config.endpoint!,
           null,
           config.model!,
@@ -620,7 +595,7 @@ export async function rerankPassages(
       case 'remote': {
         const { endpoint, apiKey } = resolveRemoteEndpointAndKey();
         return await runHttpRerank(
-          'remote',
+          config,
           endpoint,
           apiKey,
           config.model!,
@@ -639,13 +614,15 @@ export async function rerankPassages(
         );
     }
   } catch (err) {
+    setConfigCooldown(config, TRANSIENT_FAILURE_COOLDOWN_MS);
     logger.warn(
       {
         tier: config.tier,
         model: config.model,
+        cooldown_ms: TRANSIENT_FAILURE_COOLDOWN_MS,
         error: err instanceof Error ? err.message : String(err),
       },
-      'rerank failed; falling back to RRF'
+      'rerank failed; cooling down and falling back to RRF'
     );
     return null;
   }
