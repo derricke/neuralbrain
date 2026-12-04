@@ -16,6 +16,7 @@ import {
   PURE_CJK_RE,
   STRICT_QUERY_META_VERBS,
   TEMPORAL_RECALL_META_VERBS,
+  extractNormalizedTokens,
   forEachFilteredWordToken,
   safeUtf16Slice,
   scanBoundedFtsTokens,
@@ -158,6 +159,17 @@ const RERANK_LIMIT_MULT = 2; // Score max(limit * 2, 50) capped at 100
 const RERANK_PASSAGE_MAX_CHARS = 380; // Crisp 150-400 char passage budget per candidate
 const RERANK_SCORE_WEIGHT = 0.72; // Calibrated cross-encoder score weight in blended score
 const RERANK_RRF_WEIGHT = 0.28; // Normalized RRF weight (preserves lexical/entity tie-breaks)
+
+// -- Dialogue-pair & session-sibling expansion (A5) ---------------------------
+const SESSION_NEIGHBOR_SEED_LIMIT = 10; // Top-K observation seeds expanded per query
+const SESSION_NEIGHBOR_TURN_RADIUS = 3; // Fetch sibling observations within ±3 turns of each seed
+const SESSION_NEIGHBOR_MAX_PROMOTED = 20; // Cap promoted siblings per search
+const SESSION_NEIGHBOR_MIN_OVERLAP = 0.15; // Minimum query content-token overlap ratio to promote
+const SESSION_NEIGHBOR_MIN_DENSE_SIM = 0.45; // Minimum dense similarity fallback when available
+const SESSION_NEIGHBOR_DIST_DECAY = 0.2; // Distance decay: 1 / (1 + decay * turnDist)
+const RRF_SESSION_NEIGHBOR_WEIGHT = 0.65; // Auxiliary session-sibling rank weight in hybrid RRF
+const BM25_ONLY_SESSION_NEIGHBOR_WEIGHT = 0.35; // Session-sibling boost in BM25-only mode
+const PARTNER_PREVIEW_MAX_CHARS = 160; // Condensed 1-line partner preview char cap
 
 // -- Observation information-density damping (penalizes verbose boilerplate) --
 const DENSITY_MIN_BODY_CHARS = 800; // Short observations are never damped
@@ -309,9 +321,10 @@ export function estimateSearchItemTokens(item: SearchResultItem): number {
   switch (item.record_type) {
     case 'observation': {
       const snippet = typeof item.snippet === 'string' ? item.snippet : '';
+      const partnerPreview = typeof item.partner_preview === 'string' ? item.partner_preview : '';
       const io = joinNonEmptyTextParts([rec.input, rec.output]);
       const condensed = typeof rec.condensed_text === 'string' ? rec.condensed_text : '';
-      chars = snippet.length + io.length + condensed.length;
+      chars = snippet.length + partnerPreview.length + io.length + condensed.length;
       break;
     }
     case 'note': {
@@ -1199,6 +1212,7 @@ interface CandidateDoc {
   denseScore?: number;
   entityLinkScore?: number;
   temporalRecallScore?: number;
+  sessionNeighborScore?: number;
   matchedEntities?: string[];
   matchTier?: MatchTier;
   combinedMultiplier?: number;
@@ -2292,6 +2306,7 @@ interface ParsedSearchQuery {
   snippetMode: SnippetMode;
   explicitMaxChars: number | undefined;
   includeFullRecord: boolean;
+  expandSessionNeighbors: boolean;
 }
 
 interface GatheredCandidates {
@@ -2431,6 +2446,7 @@ function parseSearchQuery(params: SearchRequest): ParsedSearchQuery {
       ? Math.max(FIELD_BUDGET_MIN_CHARS, Math.trunc(params.max_record_chars))
       : undefined;
   const includeFullRecord = params.include_full_record === true;
+  const expandSessionNeighbors = params.expand_session_neighbors === true;
 
   const safeFtsQuery = buildSafeFtsQuery(q);
   const strictFtsQuery = buildStrictFtsQuery(q);
@@ -2462,6 +2478,7 @@ function parseSearchQuery(params: SearchRequest): ParsedSearchQuery {
     snippetMode,
     explicitMaxChars,
     includeFullRecord,
+    expandSessionNeighbors,
   };
 }
 
@@ -2930,6 +2947,210 @@ async function gatherSearchCandidates(
 }
 
 /**
+ * Stage 2b (opt-in): Expand top-K observation seeds to ±3-turn sibling observations
+ * in the same (scope, project_id, session_id). Respects user_id and observation filters
+ * (never filters on agent_id per Rule 7) and promotes siblings exceeding relevance threshold.
+ */
+function expandSessionNeighborCandidates(
+  db: ReturnType<typeof getDb>,
+  parsed: ParsedSearchQuery,
+  gathered: GatheredCandidates
+): void {
+  if (!parsed.expandSessionNeighbors || !parsed.recordTypes.includes('observation')) {
+    return;
+  }
+
+  const obsSpec = RECORD_SPECS.observation;
+  const extra = obsSpec.buildExtraConditions(parsed.ctx);
+  if (extra.impossible) return;
+
+  const existingKeys = new Set<string>(
+    gathered.candidates.map((c) => docKey(c.record_type, c.id))
+  );
+
+  // Pick top-K observation seeds with valid session_id and turn_index
+  const seeds = gathered.candidates
+    .filter(
+      (c) =>
+        c.record_type === 'observation' &&
+        typeof c.record.session_id === 'string' &&
+        c.record.session_id.trim() !== '' &&
+        typeof c.record.turn_index === 'number' &&
+        Number.isFinite(c.record.turn_index)
+    )
+    .map((c) => {
+      const key = docKey(c.record_type, c.id);
+      const dense = gathered.denseScoresMap.get(key) ?? 0;
+      const bm25 = c.bm25Score ?? 0;
+      const entity = c.entityLinkScore ?? 0;
+      const temporal = c.temporalRecallScore ?? 0;
+      const strength =
+        (dense > 0 ? dense : 0) +
+        (bm25 > 0 ? bm25 / (1 + bm25) : 0) +
+        (entity > 0 ? 0.5 : 0) +
+        (temporal > 0 ? 0.5 : 0);
+      return { doc: c, strength };
+    })
+    .sort((a, b) => b.strength - a.strength)
+    .slice(0, SESSION_NEIGHBOR_SEED_LIMIT);
+
+  if (seeds.length === 0) return;
+
+  // Group seeds by (scope, project_id, session_id) and merge overlapping ±radius ranges
+  interface SessionGroup {
+    scope: string;
+    projectId: string | null;
+    sessionId: string;
+    seedTurns: number[];
+  }
+  const groups = new Map<string, SessionGroup>();
+  for (const { doc } of seeds) {
+    const scope = String(doc.record.scope);
+    const projectId =
+      typeof doc.record.project_id === 'string' ? doc.record.project_id : null;
+    const sessionId = String(doc.record.session_id);
+    const turnIndex = Math.trunc(doc.record.turn_index);
+    const groupKey = `${scope}\u0000${projectId ?? ''}\u0000${sessionId}`;
+    let grp = groups.get(groupKey);
+    if (!grp) {
+      grp = { scope, projectId, sessionId, seedTurns: [] };
+      groups.set(groupKey, grp);
+    }
+    grp.seedTurns.push(turnIndex);
+  }
+
+  // Build shared filter tail (user_id, temporal bounds, observation filters; never agent_id)
+  const tailConditions: string[] = [];
+  const tailParams: unknown[] = [];
+  if (parsed.userId) {
+    tailConditions.push('o.user_id = ?');
+    tailParams.push(parsed.userId);
+  }
+  if (parsed.ctx.afterIso) {
+    tailConditions.push(`${obsSpec.temporalExpr('o')} >= ?`);
+    tailParams.push(parsed.ctx.afterIso);
+  }
+  if (parsed.ctx.beforeIso) {
+    tailConditions.push(`${obsSpec.temporalExpr('o')} <= ?`);
+    tailParams.push(parsed.ctx.beforeIso);
+  }
+  tailConditions.push(...extra.conditions);
+  tailParams.push(...extra.queryParams);
+  const tailSql = tailConditions.length > 0 ? ` AND ${tailConditions.join(' AND ')}` : '';
+
+  // Query content tokens via canonical textTokens.ts helpers
+  const rawQueryTokens = extractNormalizedTokens(parsed.q);
+  const filteredQueryTokens = rawQueryTokens.filter(
+    (t) => t.length >= 2 && !FTS_STOPWORDS.has(t)
+  );
+  const queryTokens = Array.from(
+    new Set(filteredQueryTokens.length > 0 ? filteredQueryTokens : rawQueryTokens)
+  );
+
+  const queryNorm =
+    gathered.mode === 'hybrid' && gathered.queryVec.length > 0
+      ? vectorNorm(gathered.queryVec)
+      : undefined;
+
+  const promoted: CandidateDoc[] = [];
+
+  for (const grp of groups.values()) {
+    const intervals = grp.seedTurns
+      .map((t) => [Math.max(0, t - SESSION_NEIGHBOR_TURN_RADIUS), t + SESSION_NEIGHBOR_TURN_RADIUS] as [number, number])
+      .sort((a, b) => a[0] - b[0]);
+
+    const merged: Array<[number, number]> = [];
+    for (const [lo, hi] of intervals) {
+      const prev = merged[merged.length - 1];
+      if (!prev || lo > prev[1] + 1) {
+        merged.push([lo, hi]);
+      } else if (hi > prev[1]) {
+        prev[1] = hi;
+      }
+    }
+
+    const fetchedRows: any[] = [];
+    for (const [lo, hi] of merged) {
+      const sql =
+        grp.projectId !== null
+          ? `SELECT o.* FROM observations o WHERE o.scope = ? AND o.project_id = ? AND o.session_id = ? AND o.turn_index BETWEEN ? AND ?${tailSql}`
+          : `SELECT o.* FROM observations o WHERE o.scope = ? AND o.project_id IS NULL AND o.session_id = ? AND o.turn_index BETWEEN ? AND ?${tailSql}`;
+      const bindParams =
+        grp.projectId !== null
+          ? [grp.scope, grp.projectId, grp.sessionId, lo, hi, ...tailParams]
+          : [grp.scope, grp.sessionId, lo, hi, ...tailParams];
+      const rows = db.prepare(sql).all(...bindParams) as any[];
+      for (const r of rows) {
+        const key = docKey('observation', r.id);
+        if (!existingKeys.has(key)) {
+          existingKeys.add(key);
+          fetchedRows.push(r);
+        }
+      }
+    }
+
+    if (fetchedRows.length === 0) continue;
+
+    const hydrated = obsSpec.hydrate(db, fetchedRows);
+    for (const sib of hydrated) {
+      const sibKey = docKey(sib.record_type, sib.id);
+      let overlapRatio = 0;
+      let matchedCount = 0;
+      if (queryTokens.length > 0) {
+        const sibTokens = new Set(extractNormalizedTokens(sib.text));
+        for (const qTok of queryTokens) {
+          if (sibTokens.has(qTok)) {
+            matchedCount++;
+          }
+        }
+        overlapRatio = matchedCount / queryTokens.length;
+      }
+
+      let denseSim = gathered.denseScoresMap.get(sibKey) ?? 0;
+      if (
+        denseSim <= 0 &&
+        gathered.mode === 'hybrid' &&
+        gathered.queryVec.length > 0 &&
+        sib.embedding
+      ) {
+        const vec = deserializeEmbeddingFloat32(sib.embedding);
+        if (vec.length === gathered.queryVec.length) {
+          denseSim = cosineSimilarity(gathered.queryVec, vec, queryNorm);
+          if (denseSim > 0) {
+            gathered.denseScoresMap.set(sibKey, denseSim);
+          }
+        }
+      }
+
+      const passesLexical = matchedCount >= 1 && overlapRatio >= SESSION_NEIGHBOR_MIN_OVERLAP;
+      const passesDense = denseSim >= SESSION_NEIGHBOR_MIN_DENSE_SIM;
+      if (!passesLexical && !passesDense) {
+        continue;
+      }
+
+      const sibTurn =
+        typeof sib.record.turn_index === 'number' && Number.isFinite(sib.record.turn_index)
+          ? Math.trunc(sib.record.turn_index)
+          : grp.seedTurns[0];
+      let minDist = SESSION_NEIGHBOR_TURN_RADIUS;
+      for (const st of grp.seedTurns) {
+        const d = Math.abs(sibTurn - st);
+        if (d < minDist) minDist = d;
+      }
+      const turnProximity = 1 / (1 + SESSION_NEIGHBOR_DIST_DECAY * Math.max(1, minDist));
+      sib.sessionNeighborScore = Math.max(overlapRatio, denseSim) * turnProximity;
+      promoted.push(sib);
+    }
+  }
+
+  if (promoted.length === 0) return;
+  promoted.sort((a, b) => (b.sessionNeighborScore ?? 0) - (a.sessionNeighborScore ?? 0));
+  for (const sib of promoted.slice(0, SESSION_NEIGHBOR_MAX_PROMOTED)) {
+    gathered.candidates.push(sib);
+  }
+}
+
+/**
  * Stage 3a: Compute SQLite cosine similarity for any candidate not scored by Qdrant.
  */
 function backfillLocalCosineScores(gathered: GatheredCandidates): void {
@@ -3056,6 +3277,14 @@ function fuseAndScoreCandidates(
       )
     : new Map<string, number>();
 
+  const neighborRankMap = parsed.expandSessionNeighbors
+    ? assignCompetitionRanks(
+        candidates.filter((c) => (c.sessionNeighborScore ?? 0) > 0),
+        (c) => docKey(c.record_type, c.id),
+        (c) => c.sessionNeighborScore ?? 0
+      )
+    : new Map<string, number>();
+
   const maxBm25 = bm25Matched.reduce((m, c) => Math.max(m, c.bm25Score ?? 0), 0);
 
   for (const c of candidates) {
@@ -3064,6 +3293,7 @@ function fuseAndScoreCandidates(
     const rankBm25 = bm25RankMap.get(key);
     const rankEntity = entityRankMap.get(key);
     const rankTemporal = temporalRankMap.get(key);
+    const rankNeighbor = neighborRankMap.get(key);
     const bm25LexicalScale =
       rankBm25 !== undefined && parsedWindow && !hasSubstantiveTemporalQueryLexicalMatch(c)
         ? TEMPORAL_WEAK_LEXICAL_BM25_SCALE
@@ -3075,6 +3305,9 @@ function fuseAndScoreCandidates(
       if (rankBm25 !== undefined) baseScore += bm25LexicalScale / (RRF_K + rankBm25);
       if (rankEntity !== undefined) baseScore += 1 / (RRF_K + rankEntity);
       if (rankTemporal !== undefined) baseScore += RRF_TEMPORAL_WEIGHT / (RRF_K + rankTemporal);
+      if (rankNeighbor !== undefined) {
+        baseScore += RRF_SESSION_NEIGHBOR_WEIGHT / (RRF_K + rankNeighbor);
+      }
     } else {
       const bm25Norm =
         maxBm25 > 0 && (c.bm25Score ?? 0) > 0 ? (c.bm25Score! / maxBm25) * bm25LexicalScale : 0;
@@ -3086,7 +3319,11 @@ function fuseAndScoreCandidates(
         rankTemporal !== undefined
           ? BM25_ONLY_TEMPORAL_WEIGHT * ((RRF_K + 1) / (RRF_K + rankTemporal))
           : 0;
-      baseScore = bm25Norm + entityBoost + temporalBoost;
+      const neighborBoost =
+        rankNeighbor !== undefined
+          ? BM25_ONLY_SESSION_NEIGHBOR_WEIGHT * ((RRF_K + 1) / (RRF_K + rankNeighbor))
+          : 0;
+      baseScore = bm25Norm + entityBoost + temporalBoost + neighborBoost;
     }
 
     const tierInfo = classifyMatchTier(c.record.scope, c.record.project_id, queryProjectNorm);
@@ -3332,7 +3569,74 @@ async function rerankSearchCandidates(
 }
 
 /**
- * Stage 4: Apply score floor/cliff, max_kind_share diversity cap, observation snippets, summary sources, and max_tokens budget.
+ * Formats a condensed single-line preview of a bundled prompt/response partner
+ * using existing `condenser.ts` and `capRawField` (`safeUtf16Slice`).
+ */
+function formatPartnerPreview(partner: CandidateDoc): string | undefined {
+  const rec = partner.record;
+  const source =
+    (typeof rec.condensed_text === 'string' && rec.condensed_text.trim() !== ''
+      ? rec.condensed_text.trim()
+      : [rec.input, rec.output]
+          .filter((v): v is string => typeof v === 'string' && v.trim() !== '')
+          .join(' ')
+          .trim()) || '';
+  if (!source) return undefined;
+
+  const prefix =
+    rec.kind === 'prompt' || rec.kind === 'response' ? `[${rec.kind}] ` : '';
+  const bodyBudget = Math.max(40, PARTNER_PREVIEW_MAX_CHARS - prefix.length);
+  const condensed = condenseText(source, { kind: rec.kind, maxChars: bodyBudget });
+  const singleLine = (condensed || source).replace(/\s+/g, ' ').trim();
+  if (!singleLine) return undefined;
+
+  return capRawField(`${prefix}${singleLine}`, PARTNER_PREVIEW_MAX_CHARS) ?? undefined;
+}
+
+/**
+ * Deduplicates prompt+response pairs sharing a non-null `pair_id` in non-raw modes:
+ * keeps the higher-scoring turn as primary and maps its partner for 1-line preview bundling,
+ * freeing a result slot for another distinct memory.
+ */
+function deduplicateObservationPairs(matched: CandidateDoc[]): {
+  deduped: CandidateDoc[];
+  partnerByPrimaryKey: Map<string, CandidateDoc>;
+} {
+  const deduped: CandidateDoc[] = [];
+  const primaryByPairId = new Map<string, { primary: CandidateDoc; kind: string }>();
+  const partnerByPrimaryKey = new Map<string, CandidateDoc>();
+
+  for (const c of matched) {
+    if (
+      c.record_type !== 'observation' ||
+      typeof c.record.pair_id !== 'string' ||
+      c.record.pair_id.trim() === '' ||
+      (c.record.kind !== 'prompt' && c.record.kind !== 'response')
+    ) {
+      deduped.push(c);
+      continue;
+    }
+
+    const pairId = c.record.pair_id.trim();
+    const existing = primaryByPairId.get(pairId);
+    if (!existing) {
+      primaryByPairId.set(pairId, { primary: c, kind: c.record.kind });
+      deduped.push(c);
+    } else if (existing.kind !== c.record.kind) {
+      const primaryKey = docKey(existing.primary.record_type, existing.primary.id);
+      if (!partnerByPrimaryKey.has(primaryKey)) {
+        partnerByPrimaryKey.set(primaryKey, c);
+      }
+    } else {
+      deduped.push(c);
+    }
+  }
+
+  return { deduped, partnerByPrimaryKey };
+}
+
+/**
+ * Stage 4: Apply score floor/cliff, same-pair bundling, max_kind_share diversity cap, observation snippets, summary sources, and max_tokens budget.
  */
 function postProcessSearchResults(
   db: ReturnType<typeof getDb>,
@@ -3368,6 +3672,13 @@ function postProcessSearchResults(
     matched = matchedAll.filter(
       (c, idx) => idx < minResults || (c.rrfScore ?? 0) >= effectiveFloor
     );
+  }
+
+  let partnerByPrimaryKey = new Map<string, CandidateDoc>();
+  if (snippetMode !== 'raw' && matched.length > 1) {
+    const bundled = deduplicateObservationPairs(matched);
+    matched = bundled.deduped;
+    partnerByPrimaryKey = bundled.partnerByPrimaryKey;
   }
 
   const maxKindShare = resolveMaxKindShare(params, recordTypes, intent, limit);
@@ -3434,6 +3745,9 @@ function postProcessSearchResults(
       snippetOut = formatted.snippet;
     }
 
+    const partnerDoc = partnerByPrimaryKey.get(docKey(c.record_type, c.id));
+    const partnerPreview = partnerDoc ? formatPartnerPreview(partnerDoc) : undefined;
+
     const item: SearchResultItem = {
       id: c.id,
       record_type: c.record_type,
@@ -3444,6 +3758,7 @@ function postProcessSearchResults(
         ? { matched_entities: c.matchedEntities }
         : {}),
       ...(snippetOut !== undefined ? { snippet: snippetOut } : {}),
+      ...(partnerPreview !== undefined ? { partner_preview: partnerPreview } : {}),
       record: recordOut,
     };
     if (c.record_type === 'summary') {
@@ -3523,6 +3838,10 @@ export async function hybridSearch(params: SearchRequest): Promise<SearchRespons
       ...(parsed.maxTokens !== undefined ? { tokens_used: 0, truncated_by_budget: false } : {}),
       timings_ms: timings,
     };
+  }
+
+  if (parsed.expandSessionNeighbors) {
+    expandSessionNeighborCandidates(db, parsed, gathered);
   }
 
   const tCosine = performance.now();

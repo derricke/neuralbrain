@@ -219,6 +219,12 @@ export function createApp(): express.Application {
     if (body.include_full_record !== undefined && typeof body.include_full_record !== 'boolean') {
       return 'include_full_record must be a boolean';
     }
+    if (
+      body.expand_session_neighbors !== undefined &&
+      typeof body.expand_session_neighbors !== 'boolean'
+    ) {
+      return 'expand_session_neighbors must be a boolean';
+    }
     if (body.min_score !== undefined) {
       const v = body.min_score;
       if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {

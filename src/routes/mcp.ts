@@ -120,6 +120,9 @@ export function createDirectBrainMcpHandlers(
           ...(args.score_cliff_ratio !== undefined ? { score_cliff_ratio: args.score_cliff_ratio } : {}),
           ...(args.min_results !== undefined ? { min_results: args.min_results } : {}),
           ...(args.max_tokens !== undefined ? { max_tokens: args.max_tokens } : {}),
+          ...(args.expand_session_neighbors !== undefined
+            ? { expand_session_neighbors: args.expand_session_neighbors }
+            : {}),
           limit: clampMcpLimit(args.limit, 10, 100),
           ...(targetProjectId ? { project_id: targetProjectId, scope: 'project' as const } : {}),
           ...(Object.keys(filters).length > 0 ? { filters } : {}),

@@ -111,6 +111,7 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
     score_cliff_ratio?: number;
     min_results?: number;
     max_tokens?: number;
+    expand_session_neighbors?: boolean;
     limit?: number;
   }) => {
     const targetProjectId = args.project_id || defaultProjectId;
@@ -140,6 +141,9 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
       ...(args.score_cliff_ratio !== undefined ? { score_cliff_ratio: args.score_cliff_ratio } : {}),
       ...(args.min_results !== undefined ? { min_results: args.min_results } : {}),
       ...(args.max_tokens !== undefined ? { max_tokens: args.max_tokens } : {}),
+      ...(args.expand_session_neighbors !== undefined
+        ? { expand_session_neighbors: args.expand_session_neighbors }
+        : {}),
       limit: args.limit ?? 10,
     };
     if (targetProjectId) {
@@ -871,6 +875,12 @@ export function createBrainMcpServer(options: BrainMcpServerOptions = {}): McpSe
         .optional()
         .describe(
           'Include redundant observation payload fields (input, output, condensed_text, resolved_dates_json) alongside snippet when snippet_mode is not raw (default false)'
+        ),
+      expand_session_neighbors: z
+        .boolean()
+        .optional()
+        .describe(
+          'Expand top-K observation hits to include relevant ±3-turn sibling observations from the same session (default false)'
         ),
       kind_weights: z
         .object({

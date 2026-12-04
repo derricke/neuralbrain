@@ -218,6 +218,8 @@ const OBSERVATIONS_DDL = `
     condensed_text TEXT,
     resolved_dates_json TEXT,
     signal_tags    TEXT,
+    pair_id        TEXT,
+    turn_index     INTEGER,
     duration_ms    INTEGER NOT NULL DEFAULT 0,
     failed       INTEGER NOT NULL DEFAULT 0,     -- set by the failure hook, never inferred
     event_at     TEXT,                           -- optional UTC ISO-8601 when event occurred
@@ -233,6 +235,8 @@ const OBSERVATIONS_INDEX_DDL = `
   CREATE INDEX IF NOT EXISTS idx_obs_scope_proj ON observations(scope, project_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_obs_event_at  ON observations(scope, project_id, event_at);
   CREATE INDEX IF NOT EXISTS idx_obs_session   ON observations(session_id);
+  CREATE INDEX IF NOT EXISTS idx_obs_session_turn ON observations(scope, project_id, session_id, turn_index);
+  CREATE INDEX IF NOT EXISTS idx_obs_pair      ON observations(pair_id);
   CREATE INDEX IF NOT EXISTS idx_obs_created   ON observations(created_at);
   CREATE INDEX IF NOT EXISTS idx_obs_note      ON observations(note_ref);
   CREATE INDEX IF NOT EXISTS idx_obs_task      ON observations(task_ref);
@@ -261,6 +265,8 @@ const OBSERVATIONS_ARCHIVE_DDL = `
     condensed_text          TEXT,
     resolved_dates_json     TEXT,
     signal_tags             TEXT,
+    pair_id                 TEXT,
+    turn_index              INTEGER,
     duration_ms             INTEGER NOT NULL DEFAULT 0,
     failed                  INTEGER NOT NULL DEFAULT 0,
     event_at                TEXT,
@@ -300,6 +306,8 @@ function alignObservationsSchema(db: Database): void {
       { name: 'condensed_text', ddl: 'TEXT' },
       { name: 'resolved_dates_json', ddl: 'TEXT' },
       { name: 'signal_tags', ddl: 'TEXT' },
+      { name: 'pair_id', ddl: 'TEXT' },
+      { name: 'turn_index', ddl: 'INTEGER' },
     ]);
 
     const row = db

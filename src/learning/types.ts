@@ -96,6 +96,8 @@ export interface SearchRequest {
   min_results?: number;
   /** Positive integer token budget (>= 1) for greedy descending packing over formatted results. */
   max_tokens?: number;
+  /** Expand top-K observation hits to include relevant ±3-turn sibling observations from the same session (default false). */
+  expand_session_neighbors?: boolean;
   limit?: number;
 }
 
@@ -120,6 +122,8 @@ export interface SearchResultItem {
   match_tier?: MatchTier;
   matched_entities?: string[];
   snippet?: string;
+  /** Condensed 1-line preview of the deduplicated prompt/response partner sharing the same pair_id. */
+  partner_preview?: string;
   record: Record<string, any>;
   sources?: SearchSummarySource[];
   sources_total?: number;
