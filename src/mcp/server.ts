@@ -1298,7 +1298,7 @@ export function createBrainMcpServer(options: BrainMcpServerOptions = {}): McpSe
       source_id: z.string().optional().describe("Source node ID (required for 'link', optional for 'unlink')"),
       target_type: z.string().optional().describe("Target node type for mode='link' (auto-resolved if omitted)"),
       target_id: z.string().optional().describe("Target node ID (required for 'link', optional for 'unlink')"),
-      limit: z.number().int().min(1).max(200).optional().describe('Maximum number of seed graph nodes to return in query mode'),
+      limit: z.number().int().min(1).max(500).optional().describe('Maximum number of seed graph nodes to return in query mode'),
     },
     async (args) => {
       return handlers.brainGraph(args);

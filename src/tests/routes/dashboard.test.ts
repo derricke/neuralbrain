@@ -141,16 +141,22 @@ describe('Web Operator Dashboard & UI Route Tests', () => {
       expect(res.text).toContain('id="btnOpenAddEntityModal"');
       expect(res.text).toContain('id="btnOpenLinkNodesModal"');
 
-      // API Key generation button, semantic form, and session management
+      // Status bar holds active key badge; main nav holds Refresh, Actions, and Login/Logout
+      expect(res.text).toContain('id="authSessionBadge"');
+      expect(res.text).toContain('class="nav-bar-actions"');
+      expect(res.text).toContain('id="btnRefresh"');
+      expect(res.text).toContain('id="btnCommandMenu"');
       expect(res.text).toContain('id="formDashboardApiKey"');
       expect(res.text).toContain('id="inputDashboardApiKey"');
       expect(res.text).toContain('id="btnSubmitApiKey"');
-      expect(res.text).toContain('Apply');
+      expect(res.text).toContain('Log In');
       expect(res.text).toContain('id="authSessionCluster"');
       expect(res.text).toContain('id="btnLogoutApiKey"');
       expect(res.text).toContain('Log Out');
-      expect(res.text).toContain('id="btnGenerateApiKey"');
-      expect(res.text).toContain('+ Generate API Key');
+      // Maintenance and key-generation buttons live in the Actions menu, not the top bar
+      expect(res.text).not.toContain('id="btnGenerateApiKey"');
+      expect(res.text).not.toContain('id="btnDrainEmbed"');
+      expect(res.text).not.toContain('id="btnCleanup"');
     });
 
     it('GET /dashboard/styles.css serves CSS with security headers and consistent dimensions', async () => {
@@ -1171,6 +1177,40 @@ describe('Web Operator Dashboard & UI Route Tests', () => {
       expect(htmlRes.status).toBe(200);
       expect(htmlRes.text).toContain('id="btnInspectDeadLetters"');
       expect(htmlRes.text).toContain('id="btnClearDeadLetters"');
+    });
+
+    it('GET /dashboard/api/embed-queue lists and filters embed queue items and renders Embed Queue Inspector card', async () => {
+      const db = getDb();
+      db.prepare(`
+        INSERT INTO embed_queue (record_id, record_type, status, attempts, last_error, target, queued_at)
+        VALUES ('note_eq_1', 'note', 'pending', 0, NULL, 'live', unixepoch()),
+               ('obs_eq_2', 'observation', 'failed', 3, 'provider timeout', 'live', unixepoch())
+      `).run();
+
+      const allRes = await request(app)
+        .get('/dashboard/api/embed-queue')
+        .set('Authorization', `Bearer ${testApiKey}`);
+      expect(allRes.status).toBe(200);
+      expect(allRes.body.counts.pending).toBe(1);
+      expect(allRes.body.counts.failed).toBe(1);
+      expect(allRes.body.items).toHaveLength(2);
+      // Failed items sort first for rapid triage
+      expect(allRes.body.items[0].record_id).toBe('obs_eq_2');
+
+      const failedRes = await request(app)
+        .get('/dashboard/api/embed-queue?status=failed')
+        .set('Authorization', `Bearer ${testApiKey}`);
+      expect(failedRes.status).toBe(200);
+      expect(failedRes.body.items).toHaveLength(1);
+      expect(failedRes.body.items[0].last_error).toBe('provider timeout');
+
+      const htmlRes = await request(app)
+        .get('/dashboard')
+        .set('Authorization', `Bearer ${testApiKey}`);
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.text).toContain('id="embedQueueCard"');
+      expect(htmlRes.text).toContain('id="embedQueueStatusFilter"');
+      expect(htmlRes.text).toContain('id="btnDrainEmbedQueueInspector"');
     });
 
     it('renders Live Feed SSE markup, styles, EventSource handler, and omits timer-based stats polling', async () => {

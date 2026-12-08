@@ -65,6 +65,7 @@ export const dashboardJs = `
   const pendingLiveDomains = new Set();
   const liveFeedEvents = [];
   const liveFeedSeenSeqs = new Set();
+  let liveFeedFilterQuery = '';
 
   function formatRelativeAge(isoStr) {
     if (!isoStr) return 'now';
@@ -93,9 +94,11 @@ export const dashboardJs = `
     const catText = String(ev.category || 'EVENT').toUpperCase();
     const msgText = String(ev.message || '');
     const tsIso = String(ev.timestamp || '');
+    const glyph = safeVariant === 'rose' ? '×' : safeVariant === 'emerald' ? '›' : safeVariant === 'amber' ? '‹' : '·';
     return el(
       'div',
       { className: 'live-feed-row', 'data-seq': String(ev.seq || 0) },
+      el('span', { className: 'live-feed-glyph live-feed-glyph-' + safeVariant, 'aria-hidden': 'true' }, glyph),
       el('span', { className: 'live-feed-badge live-feed-badge-' + safeVariant }, catText),
       el('span', { className: 'live-feed-msg', title: msgText, textContent: msgText }),
       el('span', { className: 'live-feed-time', 'data-ts': tsIso, title: tsIso }, formatRelativeAge(tsIso))
@@ -112,7 +115,21 @@ export const dashboardJs = `
       );
       return;
     }
-    for (const ev of liveFeedEvents) {
+    const q = liveFeedFilterQuery.trim().toLowerCase();
+    const filtered = q
+      ? liveFeedEvents.filter((ev) => {
+          const cat = String(ev.category || '').toLowerCase();
+          const msg = String(ev.message || '').toLowerCase();
+          return cat.includes(q) || msg.includes(q);
+        })
+      : liveFeedEvents;
+    if (filtered.length === 0) {
+      listEl.appendChild(
+        el('div', { className: 'live-feed-empty' }, 'No live events match "' + liveFeedFilterQuery.trim() + '"')
+      );
+      return;
+    }
+    for (const ev of filtered) {
       listEl.appendChild(buildLiveFeedRow(ev));
     }
   }
@@ -292,6 +309,9 @@ export const dashboardJs = `
         renderLiveFeed();
         invalidateCacheForDomain(ev.domain);
         scheduleLiveDebouncedRefresh(ev.domain);
+        if (typeof triggerGraphLivePulse === 'function') {
+          triggerGraphLivePulse(ev);
+        }
       } catch {
         // ignore malformed event JSON
       }
@@ -379,6 +399,14 @@ export const dashboardJs = `
       });
     }
 
+    const filterInput = document.getElementById('liveFeedFilterInput');
+    if (filterInput) {
+      filterInput.addEventListener('input', () => {
+        liveFeedFilterQuery = filterInput.value || '';
+        renderLiveFeed();
+      });
+    }
+
     if (!liveFeedTimeTimer) {
       liveFeedTimeTimer = setInterval(updateLiveFeedTimestamps, 30000);
     }
@@ -458,68 +486,87 @@ export const dashboardJs = `
         updateAuthStatusUI();
         if (isSessionAuthenticated || !authRequiredFlag) {
           connectLiveFeed();
+          fetchStats();
+          if (activeTab !== 'overview') {
+            refreshActiveTab();
+          }
         } else if (!inMemoryApiKey) {
           disconnectLiveFeed();
         }
+      } else {
+        updateAuthStatusUI();
       }
     } catch {
-      // ignore
+      updateAuthStatusUI();
+    }
+  }
+
+  function setLoginError(msg) {
+    const errEl = document.getElementById('loginErrorText');
+    if (!errEl) return;
+    if (msg) {
+      errEl.textContent = msg;
+      errEl.classList.remove('hidden');
+    } else {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
     }
   }
 
   function updateAuthStatusUI() {
-    const apiKeyForm = document.getElementById('formDashboardApiKey');
     const apiKeyInput = document.getElementById('inputDashboardApiKey');
     const btnSubmit = document.getElementById('btnSubmitApiKey');
-    const btnGenApiKey = document.getElementById('btnGenerateApiKey');
+    const btnClaim = document.getElementById('btnLoginClaimKey');
+    const loginPrompt = document.getElementById('loginPromptText');
     const sessionCluster = document.getElementById('authSessionCluster');
+    const sessionBadge = document.getElementById('authSessionBadge');
     const sessionText = document.getElementById('authSessionText');
+
+    const isAuthed = Boolean(isSessionAuthenticated || inMemoryApiKey || !authRequiredFlag);
+    document.body.classList.remove('auth-checking');
+    document.body.classList.toggle('auth-locked', !isAuthed);
 
     if (isBootstrapRequired) {
       if (sessionCluster) sessionCluster.classList.add('hidden');
-      if (apiKeyForm) apiKeyForm.classList.remove('hidden');
+      if (sessionBadge) sessionBadge.classList.add('hidden');
+      if (loginPrompt) loginPrompt.textContent = 'No API keys exist yet. Claim the initial operator key to set up this Brain.';
       if (apiKeyInput) {
-        apiKeyInput.placeholder = 'Click "+ Claim First Key"';
+        apiKeyInput.classList.add('hidden');
         apiKeyInput.disabled = true;
       }
       if (btnSubmit) btnSubmit.classList.add('hidden');
-      if (btnGenApiKey) {
-        setButtonLabel(btnGenApiKey, '+ Claim First API Key');
-        btnGenApiKey.className = 'btn btn-primary';
-        btnGenApiKey.title = 'Initial Setup: Claim initial operator API key';
-      }
-    } else if (isSessionAuthenticated || inMemoryApiKey) {
-      // Authenticated! Hide the input field and form, clear the input, and display session cluster
-      if (apiKeyForm) apiKeyForm.classList.add('hidden');
+      if (btnClaim) btnClaim.classList.remove('hidden');
+    } else if (isAuthed) {
+      setLoginError('');
       if (apiKeyInput) {
         apiKeyInput.value = '';
         apiKeyInput.disabled = false;
+        apiKeyInput.classList.remove('hidden');
       }
-      if (sessionCluster) sessionCluster.classList.remove('hidden');
+      if (btnClaim) btnClaim.classList.add('hidden');
+      if (btnSubmit) btnSubmit.classList.remove('hidden');
+      if (sessionCluster) {
+        sessionCluster.classList.toggle('hidden', !authRequiredFlag);
+      }
+      if (sessionBadge) {
+        sessionBadge.classList.toggle('hidden', !authRequiredFlag);
+      }
       if (sessionText) {
         sessionText.textContent = 'KEY: ' + (sessionKeyName || 'Active');
       }
-      if (btnGenApiKey) {
-        setButtonLabel(btnGenApiKey, '+ Generate API Key');
-        btnGenApiKey.className = 'btn btn-primary';
-        btnGenApiKey.title = 'Generate client API key';
-      }
     } else {
-      // Unauthenticated: Show input form and Apply button, hide session cluster
       if (sessionCluster) sessionCluster.classList.add('hidden');
-      if (apiKeyForm) apiKeyForm.classList.remove('hidden');
+      if (sessionBadge) sessionBadge.classList.add('hidden');
+      if (loginPrompt) loginPrompt.textContent = 'Enter your operator API key to access the dashboard.';
       if (apiKeyInput) {
+        apiKeyInput.classList.remove('hidden');
         apiKeyInput.disabled = false;
-        apiKeyInput.placeholder = 'Paste API Key to Authenticate';
+        apiKeyInput.placeholder = 'Paste API key...';
       }
+      if (btnClaim) btnClaim.classList.add('hidden');
       if (btnSubmit) {
         btnSubmit.classList.remove('hidden');
-        setButtonLabel(btnSubmit, 'Apply');
-      }
-      if (btnGenApiKey) {
-        setButtonLabel(btnGenApiKey, '+ Generate API Key');
-        btnGenApiKey.className = 'btn';
-        btnGenApiKey.title = 'Generate client API key (requires authenticated window)';
+        setButtonLabel(btnSubmit, 'Log In');
       }
     }
   }
@@ -1170,8 +1217,22 @@ export const dashboardJs = `
   }
 
   // Tab Navigation Handling
+  function getTabFromHash() {
+    const hash = window.location.hash || '';
+    if (!hash.startsWith('#tab-')) return null;
+    const candidate = hash.slice('#tab-'.length);
+    const validTabs = ['overview', 'notes', 'shortTerm', 'trajectories', 'graph', 'search', 'conformance'];
+    return validTabs.includes(candidate) ? candidate : null;
+  }
+
   function initTabs() {
     const tabButtons = Array.from(document.querySelectorAll('.nav-tab-btn'));
+    window.addEventListener('hashchange', () => {
+      const targetTab = getTabFromHash();
+      if (targetTab && targetTab !== activeTab) {
+        switchTab(targetTab, false);
+      }
+    });
     tabButtons.forEach((btn, idx) => {
       btn.addEventListener('click', () => {
         const tabKey = btn.getAttribute('data-tab');
@@ -1265,6 +1326,11 @@ export const dashboardJs = `
         const isTarget = btn.getAttribute('data-tab') === tabKey;
         btn.classList.toggle('active', isTarget);
         btn.setAttribute('aria-selected', isTarget ? 'true' : 'false');
+        if (isTarget) {
+          btn.setAttribute('aria-current', 'page');
+        } else {
+          btn.removeAttribute('aria-current');
+        }
       });
 
       document.querySelectorAll('.tab-pane').forEach((pane) => {
@@ -1290,6 +1356,7 @@ export const dashboardJs = `
     } else if (tabKey === 'conformance') {
       renderFailurePatternsTable();
       renderDeadLettersSection();
+      renderEmbedQueueSection();
     }
   }
 
@@ -1305,6 +1372,7 @@ export const dashboardJs = `
     } else if (activeTab === 'conformance') {
       renderFailurePatternsTable();
       renderDeadLettersSection();
+      renderEmbedQueueSection();
     }
   }
 
@@ -1330,10 +1398,9 @@ export const dashboardJs = `
       statsData = swrCache.stats;
       renderHeaderAndOverview(true);
     } else if (kpiGrid && kpiGrid.children.length === 0) {
-      kpiGrid.replaceChildren();
-      for (let i = 0; i < 4; i++) {
-        kpiGrid.appendChild(el('div', { className: 'skeleton skeleton-kpi kpi-card' }));
-      }
+      kpiGrid.replaceChildren(
+        el('div', { className: 'skeleton skeleton-kpi' })
+      );
     }
 
     try {
@@ -1341,7 +1408,14 @@ export const dashboardJs = `
       if (resp.status === 401) {
         isSessionAuthenticated = false;
         updateAuthStatusUI();
-        if (kpiGrid && !swrCache.stats) kpiGrid.replaceChildren();
+        if (kpiGrid && !swrCache.stats) {
+          kpiGrid.replaceChildren(
+            el('div', { className: 'health-score-header' },
+              el('h2', { className: 'card-title overview-panel-kicker' }, 'BRAIN HEALTH')
+            ),
+            el('div', { className: 'live-feed-empty' }, 'Log in with your API key in the main bar to load Brain Health and store telemetry.')
+          );
+        }
         showToast('Authentication required: Enter Bearer API key in the top header.', 'amber', 8000);
         const apiKeyInput = document.getElementById('inputDashboardApiKey');
         if (apiKeyInput) {
@@ -1461,18 +1535,16 @@ export const dashboardJs = `
       btnShowRepairQueue.className = unknownNotesCount > 0 ? 'btn btn-amber' : 'btn';
     }
 
-    // 4. KPI Grid Cards
-    const kpiGrid = document.getElementById('overviewKpiGrid');
-    if (kpiGrid) {
-      kpiGrid.replaceChildren();
+    // 4. Brain Health Score & Compact Store Stats (Right 1/2 Column)
+    const healthCard = document.getElementById('overviewKpiGrid');
+    if (healthCard) {
+      healthCard.replaceChildren();
 
-      // Helper for type_distribution counts
       const typeDist = Array.isArray(statsData.type_distribution) ? statsData.type_distribution : [];
       const sumTypes = (types) => typeDist
         .filter((t) => types.includes(t.type))
         .reduce((acc, t) => acc + (Number(t.count) || 0), 0);
 
-      // Card 0a: Short-Term (Sessions & Next Actions)
       const activeSessions = (statsData.sessions && typeof statsData.sessions.active === 'number')
         ? statsData.sessions.active
         : (counts.sessions && typeof counts.sessions.active === 'number')
@@ -1483,18 +1555,6 @@ export const dashboardJs = `
         : (counts.actions && typeof counts.actions.ready === 'number')
           ? counts.actions.ready
           : (statsData.short_term && typeof statsData.short_term.ready_actions === 'number' ? statsData.short_term.ready_actions : 0);
-
-      kpiGrid.appendChild(createKpiCard(
-        'Short-Term (Working)',
-        activeSessions + readyActions,
-        [
-          createBadge(activeSessions + ' active sessions', activeSessions > 0 ? 'emerald' : 'subtle', true),
-          createBadge(readyActions + ' ready next actions', readyActions > 0 ? 'amber' : 'subtle', true)
-        ],
-        isStaleRevalidating
-      ));
-
-      // Card 0b: Long-Term (Memories & Lessons)
       const memoriesCount = (counts.notes && typeof counts.notes.memories === 'number')
         ? counts.notes.memories
         : (statsData.long_term && typeof statsData.long_term.memories === 'number'
@@ -1505,131 +1565,29 @@ export const dashboardJs = `
         : (statsData.long_term && typeof statsData.long_term.lessons === 'number'
           ? statsData.long_term.lessons
           : sumTypes(['lesson', 'bug']));
-
-      kpiGrid.appendChild(createKpiCard(
-        'Long-Term (Curated)',
-        memoriesCount + lessonsCount,
-        [
-          createBadge(memoriesCount + ' memories', memoriesCount > 0 ? 'emerald' : 'subtle', true),
-          createBadge(lessonsCount + ' lessons', lessonsCount > 0 ? 'amber' : 'subtle', true)
-        ],
-        isStaleRevalidating
-      ));
-
-      // Card 1: Notes
-      const notesTotal = counts.notes ? counts.notes.total : 0;
-      const notesProject = counts.notes ? counts.notes.project : 0;
-      const notesGlobal = counts.notes ? counts.notes.global : 0;
+      const notesTotal = counts.notes ? counts.notes.total : (memoriesCount + lessonsCount);
       const notesUnknown = counts.notes ? counts.notes.unknown : 0;
-
-      kpiGrid.appendChild(createKpiCard(
-        'Notes (Curated)',
-        notesTotal,
-        [
-          createBadge(notesProject + ' project', notesProject > 0 ? 'emerald' : 'subtle', true),
-          createBadge(notesGlobal + ' global', 'subtle', true),
-          createBadge(notesUnknown + ' unknown', notesUnknown > 0 ? 'rose' : 'subtle', true, notesUnknown > 0 ? 'alert' : null)
-        ],
-        isStaleRevalidating
-      ));
-
-      // Card 2: Trajectories
       const trajTotal = counts.trajectories ? counts.trajectories.total : 0;
-      const trajSuccess = counts.trajectories ? counts.trajectories.success : 0;
-      const trajFailed = counts.trajectories ? counts.trajectories.failed : 0;
-      const trajArchived = counts.trajectories ? counts.trajectories.archived : 0;
-
-      kpiGrid.appendChild(createKpiCard(
-        'Trajectories (Tasks)',
-        trajTotal,
-        [
-          createBadge(trajSuccess + ' success', trajSuccess > 0 ? 'emerald' : 'subtle', true),
-          createBadge(trajFailed + ' failed', trajFailed > 0 ? 'rose' : 'subtle', true),
-          createBadge(trajArchived + ' archived', 'subtle', true)
-        ],
-        isStaleRevalidating
-      ));
-
-      // Card 3: Observations
       const obsTotal = counts.observations ? counts.observations.total : 0;
-      const obsFailed = counts.observations ? counts.observations.failed : 0;
-      const obsArchived = counts.observations ? counts.observations.archived : 0;
-
-      kpiGrid.appendChild(createKpiCard(
-        'Observations (Hot-Path)',
-        obsTotal,
-        [
-          createBadge(obsFailed + ' failed', obsFailed > 0 ? 'amber' : 'subtle', true),
-          createBadge(obsArchived + ' archived', 'subtle', true)
-        ],
-        isStaleRevalidating
-      ));
-
-      // Card 4: Summaries
       const sumTotal = counts.summaries ? counts.summaries.total : 0;
-      const sumVerified = counts.summaries ? counts.summaries.verified : 0;
-      const sumExpired = counts.summaries ? counts.summaries.sources_expired : 0;
-
-      kpiGrid.appendChild(createKpiCard(
-        'Extractive Summaries',
-        sumTotal,
-        [
-          createBadge(sumVerified + ' verified', sumVerified > 0 ? 'emerald' : 'subtle', true),
-          createBadge(sumExpired + ' src expired', sumExpired > 0 ? 'amber' : 'subtle', true)
-        ],
-        isStaleRevalidating
-      ));
-
-      // Card 5: Failure Patterns
       const fpCount = counts.failure_patterns || 0;
-      kpiGrid.appendChild(createKpiCard(
-        'Failure Patterns',
-        fpCount,
-        [createBadge('Atomic SQL UPSERT', fpCount > 0 ? 'amber' : 'subtle', true)],
-        isStaleRevalidating
-      ));
-
-      // Card 6: Embed Queue
       const eqPending = health.embed_queue_pending || 0;
       const eqStats = health.embed_queue_stats || {};
       const eqFailed = eqStats.failed || 0;
-      const eqBadges = [
-        createBadge(eqPending + ' pending', eqPending > 0 ? 'amber' : 'subtle', true),
-        createBadge((eqStats.done || 0) + ' indexed', 'subtle', true),
-        createBadge(eqFailed + ' failed', eqFailed > 0 ? 'rose' : 'subtle', true)
-      ];
-      if (reembedStatus && reembedStatus.status !== 'idle') {
-        const total = reembedStatus.total || 0;
-        const processed = reembedStatus.processed || 0;
-        const badgeVariant = reembedStatus.status === 'running'
-          ? 'amber'
-          : reembedStatus.status === 'completed'
-            ? 'emerald'
-            : 'rose';
-        const label = reembedStatus.status === 'failed'
-          ? 'reembed: failed'
-          : 'reembed: ' + processed + '/' + total;
-        eqBadges.push(createBadge(label, badgeVariant, true));
-      }
-      kpiGrid.appendChild(createKpiCard(
-        'Embed Queue (Live)',
-        eqPending,
-        eqBadges,
-        isStaleRevalidating
-      ));
-
-      // Card 7: Dead Letters (clickable -> Dead Letters Inspector)
       const dlCount = counts.dead_letters || 0;
-      const dlCard = createKpiCard(
-        'Dead Letters (Malformed)',
-        dlCount,
-        [createBadge('Rule 3: 0 volume drops', dlCount > 0 ? 'rose' : 'subtle', true)],
-        isStaleRevalidating
-      );
-      dlCard.classList.add('kpi-card-interactive');
-      dlCard.setAttribute('role', 'button');
-      dlCard.setAttribute('tabindex', '0');
-      dlCard.setAttribute('title', 'Open Dead Letters Inspector');
+      const entitiesCount = typeof statsData.entities_count === 'number' ? statsData.entities_count : 0;
+      const dueActionsCount = typeof statsData.due_actions_count === 'number' ? statsData.due_actions_count : 0;
+      const spoolPending = statsData.spool && typeof statsData.spool.pending_entries === 'number' ? statsData.spool.pending_entries : 0;
+
+      const openEmbedQueueView = () => {
+        switchTab('conformance');
+        loadEmbedQueueInspector();
+        requestAnimationFrame(() => {
+          const card = document.getElementById('embedQueueCard');
+          if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      };
+
       const openDeadLettersView = () => {
         switchTab('conformance');
         requestAnimationFrame(() => {
@@ -1637,44 +1595,255 @@ export const dashboardJs = `
           if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
         });
       };
-      dlCard.addEventListener('click', openDeadLettersView);
-      dlCard.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          openDeadLettersView();
-        }
-      });
-      kpiGrid.appendChild(dlCard);
 
-      // Card 8: Entities (Graph)
-      const entitiesCount = typeof statsData.entities_count === 'number' ? statsData.entities_count : 0;
-      kpiGrid.appendChild(createKpiCard(
-        'Entities (Graph)',
-        entitiesCount,
-        [createBadge('Knowledge Graph nodes', entitiesCount > 0 ? 'emerald' : 'subtle', true)],
-        isStaleRevalidating
-      ));
+      const openRepairQueueView = () => {
+        switchTab('notes');
+        const btnRepair = document.getElementById('btnShowRepairQueue');
+        if (btnRepair) btnRepair.click();
+      };
 
-      // Card 9: Due / Overdue Actions (clickable -> Short Term Actions Due Only)
-      const dueActionsCount = typeof statsData.due_actions_count === 'number' ? statsData.due_actions_count : 0;
-      const dueCard = createKpiCard(
-        'Due / Overdue Actions',
-        dueActionsCount,
-        [createBadge(dueActionsCount > 0 ? 'Reminder attention' : 'All caught up', dueActionsCount > 0 ? 'rose' : 'emerald', true)],
-        isStaleRevalidating
+      // Compute transparent Brain Health Score (0-100) from real telemetry
+      let score = 100;
+      const factors = [];
+
+      if (storeMeta && storeMeta.match === false) {
+        score -= 35;
+        factors.push({
+          label: 'Store meta mismatch (vector search paused)',
+          delta: '-35',
+          tone: 'rose',
+          onClick: null
+        });
+      }
+      if (storeMeta && storeMeta.embed_tier !== 'none' && health.qdrant !== 'ok') {
+        score -= 25;
+        factors.push({
+          label: 'Qdrant vector index unreachable',
+          delta: '-25',
+          tone: 'rose',
+          onClick: () => switchTab('conformance')
+        });
+      }
+      if (eqFailed > 0) {
+        score -= 15;
+        factors.push({
+          label: eqFailed + ' failed embed queue ' + (eqFailed === 1 ? 'item' : 'items'),
+          delta: '-15',
+          tone: 'rose',
+          onClick: openEmbedQueueView
+        });
+      } else if (eqPending > 0) {
+        const penalty = eqPending > 50 ? 10 : 5;
+        score -= penalty;
+        factors.push({
+          label: eqPending + ' pending embed queue ' + (eqPending === 1 ? 'item' : 'items'),
+          delta: '-' + penalty,
+          tone: 'amber',
+          onClick: openEmbedQueueView
+        });
+      }
+      if (dlCount > 0) {
+        const penalty = dlCount > 10 ? 12 : 8;
+        score -= penalty;
+        factors.push({
+          label: dlCount + ' malformed dead ' + (dlCount === 1 ? 'letter' : 'letters'),
+          delta: '-' + penalty,
+          tone: 'rose',
+          onClick: openDeadLettersView
+        });
+      }
+      if (notesUnknown > 0) {
+        const penalty = notesUnknown > 10 ? 10 : 5;
+        score -= penalty;
+        factors.push({
+          label: notesUnknown + ' unknown-scope ' + (notesUnknown === 1 ? 'note' : 'notes') + ' to repair',
+          delta: '-' + penalty,
+          tone: 'amber',
+          onClick: openRepairQueueView
+        });
+      }
+      if (dueActionsCount > 0) {
+        score -= 5;
+        factors.push({
+          label: dueActionsCount + ' due / overdue ' + (dueActionsCount === 1 ? 'action' : 'actions'),
+          delta: '-5',
+          tone: 'amber',
+          onClick: openDueActionsView
+        });
+      }
+      if (spoolPending > 0) {
+        score -= 5;
+        factors.push({
+          label: spoolPending + ' client spool entries buffered',
+          delta: '-5',
+          tone: 'amber',
+          onClick: null
+        });
+      }
+      if (fpCount > 0) {
+        score -= 4;
+        factors.push({
+          label: fpCount + ' recurring failure ' + (fpCount === 1 ? 'pattern' : 'patterns'),
+          delta: '-4',
+          tone: 'amber',
+          onClick: () => switchTab('conformance')
+        });
+      }
+
+      score = Math.max(0, Math.min(100, score));
+      const healthTone = score >= 85 ? 'emerald' : score >= 60 ? 'amber' : 'rose';
+      const healthLabel = score >= 85 ? 'Healthy' : score >= 60 ? 'Attention' : 'Degraded';
+      const healthSub = factors.length === 0
+        ? 'All checks nominal'
+        : factors.length + ' active ' + (factors.length === 1 ? 'factor' : 'factors');
+
+      // Header
+      healthCard.appendChild(
+        el(
+          'div',
+          { className: 'health-score-header' },
+          el('h2', { className: 'card-title overview-panel-kicker' }, 'BRAIN HEALTH'),
+          el(
+            'span',
+            { className: 'badge badge-subtle badge-mono' },
+            isStaleRevalidating ? 'updating...' : (storeMeta && storeMeta.embed_tier ? storeMeta.embed_tier : 'store')
+          )
+        )
       );
-      dueCard.classList.add('kpi-card-interactive');
-      dueCard.setAttribute('role', 'button');
-      dueCard.setAttribute('tabindex', '0');
-      dueCard.setAttribute('title', 'Open Short Term Actions filtered to due and overdue items');
-      dueCard.addEventListener('click', openDueActionsView);
-      dueCard.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          openDueActionsView();
+
+      // Circular SVG Gauge + Factors
+      const svgNs = 'http://www.w3.org/2000/svg';
+      const radius = 42;
+      const circumference = 2 * Math.PI * radius;
+      const dashOffset = circumference * (1 - score / 100);
+
+      const ringSvg = document.createElementNS(svgNs, 'svg');
+      ringSvg.setAttribute('class', 'health-ring-svg');
+      ringSvg.setAttribute('viewBox', '0 0 100 100');
+      ringSvg.setAttribute('aria-hidden', 'true');
+
+      const trackCircle = document.createElementNS(svgNs, 'circle');
+      trackCircle.setAttribute('class', 'health-ring-track');
+      trackCircle.setAttribute('cx', '50');
+      trackCircle.setAttribute('cy', '50');
+      trackCircle.setAttribute('r', String(radius));
+      ringSvg.appendChild(trackCircle);
+
+      const progCircle = document.createElementNS(svgNs, 'circle');
+      progCircle.setAttribute('class', 'health-ring-progress health-ring-' + healthTone);
+      progCircle.setAttribute('cx', '50');
+      progCircle.setAttribute('cy', '50');
+      progCircle.setAttribute('r', String(radius));
+      progCircle.setAttribute('stroke-dasharray', circumference.toFixed(2));
+      progCircle.setAttribute('stroke-dashoffset', dashOffset.toFixed(2));
+      ringSvg.appendChild(progCircle);
+
+      const ringWrap = el(
+        'div',
+        { className: 'health-ring-wrap', 'aria-label': 'Brain health score ' + score + ' out of 100' },
+        ringSvg,
+        el('span', { className: 'health-ring-value health-tone-' + healthTone }, String(score))
+      );
+
+      const factorsListEl = el('div', { className: 'health-factors-list' });
+      const visibleFactors = factors.length > 0
+        ? factors.slice(0, 3)
+        : [
+            { label: 'Store meta & embedder verified', delta: 'OK', tone: 'emerald', onClick: null },
+            { label: 'Qdrant vector index online', delta: 'OK', tone: 'emerald', onClick: null },
+            { label: '0 dead letters · 0 pending embeds', delta: 'OK', tone: 'emerald', onClick: null }
+          ];
+
+      for (const f of visibleFactors) {
+        const row = el(
+          'div',
+          {
+            className: 'health-factor-row' + (f.onClick ? ' is-clickable' : ''),
+            ...(f.onClick ? { role: 'button', tabindex: '0' } : {})
+          },
+          el(
+            'span',
+            { className: 'health-factor-left' },
+            el('span', { className: 'health-factor-dot health-factor-dot-' + f.tone }),
+            el('span', { className: 'health-factor-text', title: f.label }, f.label)
+          ),
+          el('span', { className: 'health-factor-delta health-tone-' + f.tone }, f.delta)
+        );
+        if (f.onClick) {
+          row.addEventListener('click', f.onClick);
+          row.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              f.onClick();
+            }
+          });
         }
-      });
-      kpiGrid.appendChild(dueCard);
+        factorsListEl.appendChild(row);
+      }
+      if (factors.length > 3) {
+        factorsListEl.appendChild(
+          el('div', { className: 'health-status-sub' }, '+' + (factors.length - 3) + ' more factors')
+        );
+      }
+
+      const factorsCol = el(
+        'div',
+        { className: 'health-factors-col' },
+        el(
+          'div',
+          { className: 'health-status-heading' },
+          el('span', { className: 'health-status-label health-tone-' + healthTone }, healthLabel),
+          el('span', { className: 'health-status-sub' }, healthSub)
+        ),
+        factorsListEl
+      );
+
+      healthCard.appendChild(el('div', { className: 'health-score-main' }, ringWrap, factorsCol));
+
+      // Spectrum bar (Critical -> Healthy)
+      const markerEl = el('div', { className: 'health-spectrum-marker' });
+      markerEl.style.left = score + '%';
+      healthCard.appendChild(
+        el(
+          'div',
+          { className: 'health-spectrum-wrap' },
+          el('div', { className: 'health-spectrum-track' }, markerEl),
+          el(
+            'div',
+            { className: 'health-spectrum-labels' },
+            el('span', { className: 'health-tone-rose' }, 'Critical'),
+            el('span', { className: 'health-tone-emerald' }, 'Healthy')
+          )
+        )
+      );
+
+      // Compact Store Stats List
+      healthCard.appendChild(el('hr', { className: 'health-stats-divider' }));
+      const statsGrid = el('div', { className: 'health-stats-grid' });
+      const statItems = [
+        { label: 'Curated Notes', value: String(notesTotal), tone: '', onClick: () => switchTab('notes') },
+        { label: 'Active Sessions', value: String(activeSessions), tone: activeSessions > 0 ? 'emerald' : '', onClick: () => switchTab('shortTerm') },
+        { label: 'Next Actions', value: dueActionsCount > 0 ? readyActions + ' (' + dueActionsCount + ' due)' : String(readyActions), tone: dueActionsCount > 0 ? 'rose' : '', onClick: () => { switchTab('shortTerm'); } },
+        { label: 'Observations', value: String(obsTotal), tone: '', onClick: () => switchTab('trajectories') },
+        { label: 'Trajectories', value: String(trajTotal), tone: '', onClick: () => switchTab('trajectories') },
+        { label: 'Summaries', value: String(sumTotal), tone: '', onClick: () => switchTab('trajectories') },
+        { label: 'Graph Entities', value: String(entitiesCount), tone: '', onClick: () => switchTab('graph') },
+        { label: 'Embed Queue', value: eqPending + ' pending', tone: eqFailed > 0 ? 'rose' : eqPending > 0 ? 'amber' : '', onClick: openEmbedQueueView },
+        { label: 'Failure Patterns', value: String(fpCount), tone: fpCount > 0 ? 'amber' : '', onClick: () => switchTab('conformance') },
+        { label: 'Dead Letters', value: String(dlCount), tone: dlCount > 0 ? 'rose' : '', onClick: openDeadLettersView }
+      ];
+      for (const item of statItems) {
+        const valClass = 'health-stat-value' + (item.tone ? ' health-stat-value-' + item.tone : '');
+        const btn = el(
+          'button',
+          { type: 'button', className: 'health-stat-row' },
+          el('span', { className: 'health-stat-label' }, item.label),
+          el('span', { className: valClass }, item.value)
+        );
+        btn.addEventListener('click', item.onClick);
+        statsGrid.appendChild(btn);
+      }
+      healthCard.appendChild(statsGrid);
     }
 
     // 5. Scope Progress Bar (Rule 4 Telemetry)
@@ -4461,6 +4630,27 @@ export const dashboardJs = `
     if (btnInspectDl) {
       btnInspectDl.addEventListener('click', openDeadLettersInspectorModal);
     }
+
+    const eqStatusFilter = document.getElementById('embedQueueStatusFilter');
+    if (eqStatusFilter) {
+      eqStatusFilter.addEventListener('change', () => loadEmbedQueueInspector());
+    }
+    const btnRefreshEq = document.getElementById('btnRefreshEmbedQueue');
+    if (btnRefreshEq) {
+      btnRefreshEq.addEventListener('click', () => loadEmbedQueueInspector());
+    }
+    const btnDrainEqInspector = document.getElementById('btnDrainEmbedQueueInspector');
+    if (btnDrainEqInspector) {
+      btnDrainEqInspector.addEventListener('click', async () => {
+        btnDrainEqInspector.disabled = true;
+        try {
+          await runDrainEmbedQueue();
+          await loadEmbedQueueInspector();
+        } finally {
+          btnDrainEqInspector.disabled = false;
+        }
+      });
+    }
     const btnClearDl = document.getElementById('btnClearDeadLetters');
     if (btnClearDl) {
       btnClearDl.addEventListener('click', confirmClearDeadLetters);
@@ -4604,6 +4794,130 @@ export const dashboardJs = `
     );
 
     container.appendChild(table);
+  }
+
+  let embedQueueInspectorData = null;
+  let embedQueueEndpointUnsupported = false;
+
+  async function loadEmbedQueueInspector() {
+    const statusFilter = document.getElementById('embedQueueStatusFilter');
+    const statusVal = statusFilter ? statusFilter.value : '';
+    const params = new URLSearchParams({ limit: '100' });
+    if (statusVal) params.set('status', statusVal);
+
+    try {
+      const resp = await apiFetch('/dashboard/api/embed-queue?' + params.toString());
+      if (resp.status === 404) {
+        embedQueueEndpointUnsupported = true;
+        embedQueueInspectorData = null;
+        renderEmbedQueueSection();
+        return;
+      }
+      if (!resp.ok) {
+        throw new Error('HTTP ' + resp.status);
+      }
+      embedQueueEndpointUnsupported = false;
+      embedQueueInspectorData = await resp.json();
+      renderEmbedQueueSection();
+    } catch (err) {
+      const tableContainer = document.getElementById('embedQueueContainer');
+      if (tableContainer) {
+        tableContainer.replaceChildren(
+          el('div', { className: 'text-muted', style: { padding: '24px', textAlign: 'center' } },
+            'Could not load embed queue items: ' + (err && err.message ? err.message : String(err))
+          )
+        );
+      }
+    }
+  }
+
+  function renderEmbedQueueSection() {
+    const breakdownContainer = document.getElementById('embedQueueBreakdownContainer');
+    const tableContainer = document.getElementById('embedQueueContainer');
+    if (!breakdownContainer || !tableContainer) return;
+
+    breakdownContainer.replaceChildren();
+    tableContainer.replaceChildren();
+
+    const fallbackStats = (statsData && statsData.health && statsData.health.embed_queue_stats) || {};
+    const fallbackPending = (statsData && statsData.health && typeof statsData.health.embed_queue_pending === 'number')
+      ? statsData.health.embed_queue_pending
+      : (fallbackStats.pending || 0);
+    const countsObj = (embedQueueInspectorData && embedQueueInspectorData.counts) || {
+      pending: fallbackPending,
+      running: fallbackStats.running || 0,
+      done: fallbackStats.done || 0,
+      failed: fallbackStats.failed || 0
+    };
+
+    const pills = el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } });
+    pills.appendChild(el('span', { className: 'text-muted', style: { fontSize: '12px', fontWeight: '600' } }, 'QUEUE STATUS:'));
+    pills.appendChild(createBadge('pending: ' + (countsObj.pending || 0), countsObj.pending > 0 ? 'amber' : 'subtle', true));
+    pills.appendChild(createBadge('running: ' + (countsObj.running || 0), countsObj.running > 0 ? 'amber' : 'subtle', true));
+    pills.appendChild(createBadge('done: ' + (countsObj.done || 0), countsObj.done > 0 ? 'emerald' : 'subtle', true));
+    pills.appendChild(createBadge('failed: ' + (countsObj.failed || 0), countsObj.failed > 0 ? 'rose' : 'subtle', true));
+    breakdownContainer.appendChild(pills);
+
+    if (embedQueueEndpointUnsupported) {
+      tableContainer.appendChild(
+        el('div', { className: 'text-muted', style: { padding: '24px', textAlign: 'center' } },
+          'Queue summary loaded from /dashboard/api/stats. Rebuild/restart the Brain service to enable row-level /dashboard/api/embed-queue inspection.'
+        )
+      );
+      return;
+    }
+
+    if (!embedQueueInspectorData) {
+      tableContainer.appendChild(
+        el('div', { className: 'text-muted', style: { padding: '24px', textAlign: 'center' } },
+          'Click Refresh to inspect individual embed queue rows.'
+        )
+      );
+      return;
+    }
+
+    const items = Array.isArray(embedQueueInspectorData.items) ? embedQueueInspectorData.items : [];
+    if (items.length === 0) {
+      tableContainer.appendChild(
+        el('div', { className: 'text-muted', style: { padding: '24px', textAlign: 'center' } },
+          'No embed queue items match the current filter.'
+        )
+      );
+      return;
+    }
+
+    const table = el('table', { className: 'data-table' },
+      el('thead', {},
+        el('tr', {},
+          el('th', {}, 'Record ID'),
+          el('th', {}, 'Type'),
+          el('th', {}, 'Status'),
+          el('th', {}, 'Attempts'),
+          el('th', {}, 'Target'),
+          el('th', {}, 'Queued At'),
+          el('th', {}, 'Last Error')
+        )
+      ),
+      el('tbody', {},
+        ...items.map((item) => {
+          const badgeTone = item.status === 'failed'
+            ? 'rose'
+            : item.status === 'pending' || item.status === 'running'
+              ? 'amber'
+              : 'emerald';
+          return el('tr', {},
+            el('td', {}, el('span', { className: 'code-pill text-mono' }, item.record_id)),
+            el('td', {}, createBadge(item.record_type, 'subtle', true)),
+            el('td', {}, createBadge(item.status, badgeTone, true)),
+            el('td', {}, el('span', { className: 'text-mono' }, String(item.attempts || 0))),
+            el('td', {}, el('span', { className: 'code-pill' }, item.target || 'live')),
+            el('td', {}, el('span', { className: 'text-mono', style: { fontSize: '12px' } }, formatTimestamp(item.queued_at))),
+            el('td', {}, el('span', { className: item.last_error ? 'text-rose' : 'text-muted', style: { fontSize: '12px' } }, item.last_error || '—'))
+          );
+        })
+      )
+    );
+    tableContainer.appendChild(table);
   }
 
   function renderDeadLettersSection() {
@@ -5215,68 +5529,103 @@ export const dashboardJs = `
     ]);
   }
 
-  // Quick Action Buttons
-  function initActionButtons() {
-    // 0. Generate API Key Button
-    const btnGenApiKey = document.getElementById('btnGenerateApiKey');
-    if (btnGenApiKey) {
-      btnGenApiKey.addEventListener('click', async () => {
-        // If keys already exist and current window is not authenticated, warn user immediately!
-        if (!isBootstrapRequired && !isSessionAuthenticated && !inMemoryApiKey) {
-          showToast('Authentication required: Paste your existing API key in the top bar before generating or managing keys.', 'rose', 6000);
-          const apiKeyInput = document.getElementById('inputDashboardApiKey');
-          if (apiKeyInput) apiKeyInput.focus();
-          return;
-        }
+  let isGeneratingApiKey = false;
+  let isDrainingEmbedQueue = false;
+  let isRunningCleanup = false;
 
-        try {
-          btnGenApiKey.disabled = true;
-          setButtonLabel(btnGenApiKey, isBootstrapRequired ? 'Claiming...' : 'Generating...');
-          const resp = await apiFetch('/maintenance/api-keys', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: isBootstrapRequired ? 'initial-operator-key' : 'dashboard-generated' })
-          });
-          const data = await resp.json();
-          if (!resp.ok) {
-            if (resp.status === 401) {
-              throw new Error('Authentication required: Paste your existing API key in the top bar before generating or managing keys.');
-            }
-            throw new Error(data.error?.message || 'Failed to generate API key');
-          }
-
-          // Automatically activate the key in this window
-          const wasBootstrap = isBootstrapRequired;
-          inMemoryApiKey = data.key;
-          isSessionAuthenticated = true;
-          sessionKeyName = data.name || 'Active';
-          isBootstrapRequired = false;
-          try {
-            await apiFetch('/dashboard/api/session', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ key: data.key })
-            });
-          } catch {
-            // ignore cookie sync error
-          }
-          updateAuthStatusUI();
-          connectLiveFeed();
-
-          showToast(wasBootstrap ? 'Initial operator key claimed.' : 'API key created.', 'emerald', 3000);
-          await openApiKeyManagerModal(data);
-          await fetchStats();
-          refreshActiveTab();
-        } catch (err) {
-          showToast(err.message, 'rose', 6000);
-        } finally {
-          btnGenApiKey.disabled = false;
-          updateAuthStatusUI();
-        }
-      });
+  async function runGenerateApiKey() {
+    if (isGeneratingApiKey) return;
+    if (!isBootstrapRequired && !isSessionAuthenticated && !inMemoryApiKey) {
+      showToast('Authentication required: Paste your existing API key in the main bar before generating or managing keys.', 'rose', 6000);
+      const apiKeyInput = document.getElementById('inputDashboardApiKey');
+      if (apiKeyInput) apiKeyInput.focus();
+      return;
     }
 
-    // 0b. Logout API Key Button
+    isGeneratingApiKey = true;
+    try {
+      showToast(isBootstrapRequired ? 'Claiming initial operator key...' : 'Generating API key...', 'amber', 2500);
+      const resp = await apiFetch('/maintenance/api-keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: isBootstrapRequired ? 'initial-operator-key' : 'dashboard-generated' })
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        if (resp.status === 401) {
+          throw new Error('Authentication required: Paste your existing API key in the main bar before generating or managing keys.');
+        }
+        throw new Error(data.error?.message || 'Failed to generate API key');
+      }
+
+      const wasBootstrap = isBootstrapRequired;
+      inMemoryApiKey = data.key;
+      isSessionAuthenticated = true;
+      sessionKeyName = data.name || 'Active';
+      isBootstrapRequired = false;
+      try {
+        await apiFetch('/dashboard/api/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: data.key })
+        });
+      } catch {
+        // ignore cookie sync error
+      }
+      updateAuthStatusUI();
+      connectLiveFeed();
+
+      showToast(wasBootstrap ? 'Initial operator key claimed.' : 'API key created.', 'emerald', 3000);
+      await openApiKeyManagerModal(data);
+      await fetchStats();
+      refreshActiveTab();
+    } catch (err) {
+      showToast(err.message, 'rose', 6000);
+    } finally {
+      isGeneratingApiKey = false;
+      updateAuthStatusUI();
+    }
+  }
+
+  async function runDrainEmbedQueue() {
+    if (isDrainingEmbedQueue) return;
+    isDrainingEmbedQueue = true;
+    try {
+      showToast('Draining embed queue...', 'amber', 2500);
+      const resp = await apiFetch('/dashboard/api/drain-embed', { method: 'POST' });
+      const result = await resp.json();
+      if (!resp.ok) throw new Error(result.error || 'Drain failed');
+
+      showToast('Drain complete: ' + result.processed + ' embeddings processed (' + result.remaining + ' remaining)', 'emerald');
+      await fetchStats();
+    } catch (err) {
+      showToast('Drain error: ' + err.message, 'rose');
+    } finally {
+      isDrainingEmbedQueue = false;
+    }
+  }
+
+  async function runRetentionCleanup() {
+    if (isRunningCleanup) return;
+    isRunningCleanup = true;
+    try {
+      showToast('Running retention cleanup...', 'amber', 2500);
+      const resp = await apiFetch('/maintenance/cleanup', { method: 'POST' });
+      const result = await resp.json();
+      if (!resp.ok) throw new Error('Cleanup failed');
+
+      showToast('Retention cleanup done: ' + (result.observationsArchived || 0) + ' obs archived, ' + (result.trajectoriesArchived || 0) + ' trajectories archived', 'emerald');
+      await fetchStats();
+    } catch (err) {
+      showToast('Cleanup error: ' + err.message, 'rose');
+    } finally {
+      isRunningCleanup = false;
+    }
+  }
+
+  // Quick Action Buttons
+  function initActionButtons() {
+    // 1. Logout API Key Button
     const btnLogoutApiKey = document.getElementById('btnLogoutApiKey');
     if (btnLogoutApiKey) {
       btnLogoutApiKey.addEventListener('click', async () => {
@@ -5296,51 +5645,7 @@ export const dashboardJs = `
       });
     }
 
-    // 1. Drain Embed Queue
-    const btnDrain = document.getElementById('btnDrainEmbed');
-    if (btnDrain) {
-      btnDrain.addEventListener('click', async () => {
-        try {
-          btnDrain.disabled = true;
-          swapIconWithBlur(btnDrain, 'Draining...', 'refresh');
-          const resp = await apiFetch('/dashboard/api/drain-embed', { method: 'POST' });
-          const result = await resp.json();
-          if (!resp.ok) throw new Error(result.error || 'Drain failed');
-
-          showToast('Drain complete: ' + result.processed + ' embeddings processed (' + result.remaining + ' remaining)', 'emerald');
-          await fetchStats();
-        } catch (err) {
-          showToast('Drain error: ' + err.message, 'rose');
-        } finally {
-          btnDrain.disabled = false;
-          swapIconWithBlur(btnDrain, 'Drain Embed Queue', 'download');
-        }
-      });
-    }
-
-    // 3. Retention Cleanup Pass
-    const btnCleanup = document.getElementById('btnCleanup');
-    if (btnCleanup) {
-      btnCleanup.addEventListener('click', async () => {
-        try {
-          btnCleanup.disabled = true;
-          setButtonLabel(btnCleanup, 'Running Cleanup...');
-          const resp = await apiFetch('/maintenance/cleanup', { method: 'POST' });
-          const result = await resp.json();
-          if (!resp.ok) throw new Error('Cleanup failed');
-
-          showToast('Retention cleanup done: ' + (result.observationsArchived || 0) + ' obs archived, ' + (result.trajectoriesArchived || 0) + ' trajectories archived', 'emerald');
-          await fetchStats();
-        } catch (err) {
-          showToast('Cleanup error: ' + err.message, 'rose');
-        } finally {
-          btnCleanup.disabled = false;
-          setButtonLabel(btnCleanup, 'Run Retention Cleanup');
-        }
-      });
-    }
-
-    // 4. Refresh Data
+    // 2. Refresh Data
     const btnRefresh = document.getElementById('btnRefresh');
     if (btnRefresh) {
       btnRefresh.addEventListener('click', async () => {
@@ -5348,7 +5653,7 @@ export const dashboardJs = `
         await fetchStats();
         swapIconWithBlur(btnRefresh, 'Refreshed', 'check');
         showToast('Telemetry and memory layer stats refreshed', 'emerald', 2000);
-        setTimeout(() => swapIconWithBlur(btnRefresh, 'Refresh Data', 'refresh'), 1200);
+        setTimeout(() => swapIconWithBlur(btnRefresh, 'Refresh', 'refresh'), 1200);
       });
     }
 
@@ -6277,16 +6582,17 @@ export const dashboardJs = `
   // Knowledge Graph Tab (SVG Renderer + Side Inspector)
   // =========================================================================
   const GRAPH_TYPE_COLORS = {
-    entity: '#F59E0B',
+    project: '#F59E0B',
+    entity: '#10B981',
     note: '#10B981',
-    lesson: '#F59E0B',
+    lesson: '#FB7185',
     concept: '#047857',
     file: '#9CA3AF',
-    session: '#F3F4F6',
+    session: '#F59E0B',
     action: '#FB7185',
-    summary: '#10B981',
+    summary: '#F59E0B',
     trajectory: '#9CA3AF',
-    observation: '#047857'
+    observation: '#9CA3AF'
   };
 
   const SYNTHETIC_GRAPH_EDGE_TYPES = new Set([
@@ -6294,8 +6600,46 @@ export const dashboardJs = `
     'touches_file',
     'supersedes',
     'from_session',
-    'cites_source'
+    'cites_source',
+    'belongs_to_project',
+    'child_of_project',
+    'matches_project',
+    'matches_entity'
   ]);
+
+  let rawGraphData = null;
+  let graphShowSessions = false;
+  let graphShowEntities = false;
+  let graphShowRawObservations = false;
+  let graphShowHistory = false;
+  let graphFullscreen = false;
+  let graphPulseAnim = !(typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  let graphPulseRafId = null;
+  let triggerGraphLivePulse = null;
+
+  function stopGraphPulseAnim() {
+    if (graphPulseRafId !== null) {
+      cancelAnimationFrame(graphPulseRafId);
+      graphPulseRafId = null;
+    }
+    triggerGraphLivePulse = null;
+  }
+
+  function setGraphFullscreen(active) {
+    graphFullscreen = Boolean(active);
+    document.body.classList.toggle('graph-fullscreen', graphFullscreen);
+    const headerBtn = document.getElementById('btnToggleGraphFullscreen');
+    if (headerBtn) {
+      headerBtn.setAttribute('aria-pressed', graphFullscreen ? 'true' : 'false');
+      headerBtn.classList.toggle('btn-primary', graphFullscreen);
+      setButtonLabel(headerBtn, graphFullscreen ? 'Exit Full Screen' : 'Full Screen');
+    }
+    const toolbarBtn = document.getElementById('btnGraphToolbarFullscreen');
+    if (toolbarBtn) {
+      toolbarBtn.classList.toggle('active', graphFullscreen);
+      toolbarBtn.textContent = graphFullscreen ? 'Exit' : 'Expand';
+    }
+  }
 
   let savedGraphInspectorEmpty = null;
 
@@ -6338,21 +6682,174 @@ export const dashboardJs = `
     if (btnAddEntity) btnAddEntity.addEventListener('click', openAddEntityModal);
     const btnLinkNodes = document.getElementById('btnOpenLinkNodesModal');
     if (btnLinkNodes) btnLinkNodes.addEventListener('click', () => openLinkNodesModal());
+    const btnFullscreen = document.getElementById('btnToggleGraphFullscreen');
+    if (btnFullscreen) {
+      btnFullscreen.addEventListener('click', () => setGraphFullscreen(!graphFullscreen));
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && graphFullscreen) {
+        const openModal = document.querySelector('.modal-backdrop.open, .modal-overlay.open, dialog[open]');
+        if (!openModal) {
+          setGraphFullscreen(false);
+        }
+      }
+    });
+  }
+
+  function prepareVisibleGraph(rawData) {
+    const rawNodes = Array.isArray(rawData && rawData.nodes) ? rawData.nodes : [];
+    const rawEdges = Array.isArray(rawData && rawData.edges) ? rawData.edges : [];
+
+    let hiddenCount = 0;
+    const visibleNodes = [];
+    const visibleNodeMap = new Map();
+
+    rawNodes.forEach((n) => {
+      if (!graphShowRawObservations && n.type === 'observation') {
+        hiddenCount++;
+        return;
+      }
+      if (!graphShowSessions && n.type === 'session') {
+        hiddenCount++;
+        return;
+      }
+      if (!graphShowEntities && n.type === 'entity') {
+        hiddenCount++;
+        return;
+      }
+      const nodeMeta = n.meta || n.metadata;
+      if (!graphShowHistory && nodeMeta && Number(nodeMeta.is_latest) === 0) {
+        hiddenCount++;
+        return;
+      }
+      visibleNodes.push(n);
+      visibleNodeMap.set(n.id, n);
+    });
+
+    const visibleEdges = [];
+    const edgeKeySet = new Set();
+    const hasSessionParent = new Set();
+
+    rawEdges.forEach((e) => {
+      if (!visibleNodeMap.has(e.source) || !visibleNodeMap.has(e.target)) return;
+      const key = e.source + '\0' + e.type + '\0' + e.target;
+      if (edgeKeySet.has(key)) return;
+      edgeKeySet.add(key);
+      visibleEdges.push(e);
+      if (e.type === 'from_session') {
+        hasSessionParent.add(e.source);
+      }
+    });
+
+    // Drop virtual concept/file nodes orphaned by hidden superseded notes
+    if (!graphShowHistory) {
+      const connectedIds = new Set();
+      visibleEdges.forEach((e) => {
+        connectedIds.add(e.source);
+        connectedIds.add(e.target);
+      });
+      for (let i = visibleNodes.length - 1; i >= 0; i--) {
+        const n = visibleNodes[i];
+        if ((n.type === 'concept' || n.type === 'file') && !connectedIds.has(n.id)) {
+          visibleNodes.splice(i, 1);
+          visibleNodeMap.delete(n.id);
+          hiddenCount++;
+        }
+      }
+    }
+
+    // Synthesize project parent hub nodes (project:<project_id>) so clusters organize by project
+    const projectIds = new Set();
+    visibleNodes.forEach((n) => {
+      if (n.type !== 'project' && typeof n.project_id === 'string' && n.project_id.trim()) {
+        projectIds.add(n.project_id.trim());
+      }
+    });
+
+    projectIds.forEach((pid) => {
+      const projNodeId = 'project:' + pid;
+      if (!visibleNodeMap.has(projNodeId)) {
+        const projNode = {
+          id: projNodeId,
+          type: 'project',
+          label: pid,
+          scope: 'project',
+          project_id: pid
+        };
+        visibleNodes.push(projNode);
+        visibleNodeMap.set(projNodeId, projNode);
+      }
+    });
+
+    // Link hierarchical subprojects to their nearest existing ancestor project hub (recursive: a/b/c -> a/b -> a)
+    projectIds.forEach((pid) => {
+      let ancestor = pid;
+      while (ancestor.includes('/')) {
+        ancestor = ancestor.slice(0, ancestor.lastIndexOf('/'));
+        const parentId = 'project:' + ancestor;
+        if (visibleNodeMap.has(parentId)) {
+          const childId = 'project:' + pid;
+          const key = childId + '\0child_of_project\0' + parentId;
+          if (!edgeKeySet.has(key)) {
+            edgeKeySet.add(key);
+            visibleEdges.push({ source: childId, target: parentId, type: 'child_of_project' });
+          }
+          break;
+        }
+      }
+    });
+
+    // Link project-scoped records to their project parent hub (preserving project -> session -> note/action hierarchy)
+    visibleNodes.forEach((n) => {
+      if (n.type === 'project' || n.type === 'concept' || n.type === 'file') return;
+      if (typeof n.project_id !== 'string' || !n.project_id.trim()) return;
+      if (hasSessionParent.has(n.id)) return;
+      const projNodeId = 'project:' + n.project_id.trim();
+      if (!visibleNodeMap.has(projNodeId)) return;
+      const key = n.id + '\0belongs_to_project\0' + projNodeId;
+      if (!edgeKeySet.has(key)) {
+        edgeKeySet.add(key);
+        visibleEdges.push({ source: n.id, target: projNodeId, type: 'belongs_to_project' });
+      }
+    });
+
+    // Keep matching concept nodes separate from their project hub, linked via matches_project
+    const projectNodeByLower = new Map();
+    projectIds.forEach((pid) => {
+      projectNodeByLower.set(pid.toLowerCase(), 'project:' + pid);
+    });
+
+    visibleNodes.forEach((n) => {
+      if (n.type !== 'concept') return;
+      const normLabel = typeof n.label === 'string' ? n.label.trim().toLowerCase() : '';
+      if (!normLabel) return;
+      const projNodeId = projectNodeByLower.get(normLabel);
+      if (!projNodeId || !visibleNodeMap.has(projNodeId)) return;
+      const key = n.id + '\0matches_project\0' + projNodeId;
+      if (!edgeKeySet.has(key)) {
+        edgeKeySet.add(key);
+        visibleEdges.push({ source: n.id, target: projNodeId, type: 'matches_project' });
+      }
+    });
+
+    return { nodes: visibleNodes, edges: visibleEdges, hiddenCount };
   }
 
   function renderGraphSnapshot(data, isUpdating = false) {
     const statsBadge = document.getElementById('graphStatsBadge');
-    graphData = data;
+    rawGraphData = data;
+    const prepared = prepareVisibleGraph(data);
+    graphData = { nodes: prepared.nodes, edges: prepared.edges };
     selectedGraphNodeId = null;
 
-    const nodes = Array.isArray(graphData.nodes) ? graphData.nodes : [];
-    const edges = Array.isArray(graphData.edges) ? graphData.edges : [];
     if (statsBadge) {
-      statsBadge.textContent = nodes.length + ' nodes · ' + edges.length + ' edges' + (isUpdating ? ' (updating)' : '');
+      const hiddenSuffix = prepared.hiddenCount > 0 ? ' (' + prepared.hiddenCount + ' hidden)' : '';
+      statsBadge.textContent =
+        prepared.nodes.length + ' nodes · ' + prepared.edges.length + ' edges' + hiddenSuffix + (isUpdating ? ' (updating)' : '');
     }
 
     renderGraphLegend();
-    renderGraphSvg(nodes, edges);
+    renderGraphSvg(prepared.nodes, prepared.edges);
 
     const inspector = document.getElementById('graphInspectorContainer');
     if (inspector) {
@@ -6441,83 +6938,633 @@ export const dashboardJs = `
     });
   }
 
+  let graphLabelMode = 'hubs'; // 'hubs' | 'all' | 'off'
+  let graphActiveNeighbors = new Map();
+
+  function getHopEdgeWidth(hop, nodeType) {
+    if (nodeType === 'project' && hop === 0) return 2.5;
+    if (hop === 0) return 2.1;
+    if (hop === 1) return 1.25;
+    if (hop === 2) return 0.78;
+    return 0.48;
+  }
+
+  function buildTaperedEdgePath(ax, ay, qx, qy, bx, by, hwA, hwB) {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const dist = Math.hypot(dx, dy) || 1;
+    const nx = -dy / dist;
+    const ny = dx / dist;
+
+    const t1x = qx - ax;
+    const t1y = qy - ay;
+    const len1 = Math.hypot(t1x, t1y) || 1;
+    const n1x = -t1y / len1;
+    const n1y = t1x / len1;
+
+    const t2x = bx - qx;
+    const t2y = by - qy;
+    const len2 = Math.hypot(t2x, t2y) || 1;
+    const n2x = -t2y / len2;
+    const n2y = t2x / len2;
+
+    const hwM = (hwA + hwB) * 0.5;
+    return (
+      'M ' + (ax + n1x * hwA).toFixed(2) + ' ' + (ay + n1y * hwA).toFixed(2) +
+      ' Q ' + (qx + nx * hwM).toFixed(2) + ' ' + (qy + ny * hwM).toFixed(2) +
+      ' ' + (bx + n2x * hwB).toFixed(2) + ' ' + (by + n2y * hwB).toFixed(2) +
+      ' L ' + (bx - n2x * hwB).toFixed(2) + ' ' + (by - n2y * hwB).toFixed(2) +
+      ' Q ' + (qx - nx * hwM).toFixed(2) + ' ' + (qy - ny * hwM).toFixed(2) +
+      ' ' + (ax - n1x * hwA).toFixed(2) + ' ' + (ay - n1y * hwA).toFixed(2) +
+      ' Z'
+    );
+  }
+
+  function getGraphNodeMaterial(type, isParent) {
+    if (type === 'project' || type === 'session' || type === 'summary' || (isParent && (type === 'concept' || type === 'file'))) {
+      return { auraId: 'neuronAuraGold', core: '#FEF3C7', edge: '#F59E0B' };
+    }
+    if (type === 'note' || type === 'entity') {
+      return { auraId: 'neuronAuraEmerald', core: '#D1FAE5', edge: '#10B981' };
+    }
+    if (type === 'lesson' || type === 'action') {
+      return { auraId: 'neuronAuraRose', core: '#FFE4E6', edge: '#FB7185' };
+    }
+    return { auraId: 'neuronAuraMist', core: '#F3F4F6', edge: '#9CA3AF' };
+  }
+
   function computeGraphPositions(nodes, edges, width, height) {
     const cx = width / 2;
     const cy = height / 2;
-    const typeOrder = ['session', 'summary', 'entity', 'note', 'lesson', 'trajectory', 'action', 'observation', 'concept', 'file'];
-    const buckets = new Map();
-    typeOrder.forEach((t) => buckets.set(t, []));
+
+    // 1. Build adjacency & degree maps
+    const adj = new Map();
+    const degree = new Map();
     nodes.forEach((n) => {
-      const t = buckets.has(n.type) ? n.type : 'note';
-      buckets.get(t).push(n);
+      adj.set(n.id, new Set());
+      degree.set(n.id, 0);
+    });
+    edges.forEach((e) => {
+      if (adj.has(e.source) && adj.has(e.target) && e.source !== e.target) {
+        adj.get(e.source).add(e.target);
+        adj.get(e.target).add(e.source);
+      }
+    });
+    adj.forEach((neighbors, id) => {
+      degree.set(id, neighbors.size);
     });
 
-    const pos = new Map();
-    const ringRadii = {
-      session: 70,
-      summary: 115,
-      entity: 150,
-      note: 185,
-      lesson: 185,
-      trajectory: 205,
-      action: 220,
-      observation: 235,
-      concept: 245,
-      file: 260
-    };
-
-    typeOrder.forEach((type, typeIdx) => {
-      const group = buckets.get(type) || [];
-      const radius = ringRadii[type] || 180;
-      group.forEach((node, idx) => {
-        const angle = ((idx / Math.max(1, group.length)) * Math.PI * 2) + (typeIdx * 0.45);
-        pos.set(node.id, {
-          x: cx + Math.cos(angle) * radius * (width / height * 0.72),
-          y: cy + Math.sin(angle) * radius * 0.85
-        });
-      });
-    });
-
-    // Light deterministic repulsion + edge attraction so nodes stay well-separated
-    for (let iter = 0; iter < 30; iter++) {
-      for (let i = 0; i < nodes.length; i++) {
-        for (let j = i + 1; j < nodes.length; j++) {
-          const p1 = pos.get(nodes[i].id);
-          const p2 = pos.get(nodes[j].id);
-          const dx = p2.x - p1.x;
-          const dy = p2.y - p1.y;
-          const distSq = dx * dx + dy * dy + 0.01;
-          if (distSq < 2600) {
-            const dist = Math.sqrt(distSq);
-            const push = (52 - dist) * 0.25;
-            const ux = dx / dist;
-            const uy = dy / dist;
-            p1.x -= ux * push;
-            p1.y -= uy * push;
-            p2.x += ux * push;
-            p2.y += uy * push;
-          }
+    // 2. Partition into connected components vs isolated leaf nodes
+    const visited = new Set();
+    const components = [];
+    const isolated = [];
+    nodes.forEach((n) => {
+      if (visited.has(n.id)) return;
+      if ((degree.get(n.id) || 0) === 0) {
+        visited.add(n.id);
+        isolated.push(n);
+        return;
+      }
+      const comp = [];
+      const queue = [n];
+      visited.add(n.id);
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        comp.push(cur);
+        const nbrs = adj.get(cur.id);
+        if (nbrs) {
+          nbrs.forEach((nbrId) => {
+            if (!visited.has(nbrId)) {
+              visited.add(nbrId);
+              const nbrNode = nodes.find((x) => x.id === nbrId);
+              if (nbrNode) queue.push(nbrNode);
+            }
+          });
         }
       }
-      edges.forEach((e) => {
-        const p1 = pos.get(e.source);
-        const p2 = pos.get(e.target);
-        if (!p1 || !p2) return;
-        const dx = p2.x - p1.x;
-        const dy = p2.y - p1.y;
-        p1.x += dx * 0.03;
-        p1.y += dy * 0.03;
-        p2.x -= dx * 0.03;
-        p2.y -= dy * 0.03;
+      comp.sort((a, b) => {
+        if (a.type === 'project' && b.type !== 'project') return -1;
+        if (b.type === 'project' && a.type !== 'project') return 1;
+        return (degree.get(b.id) || 0) - (degree.get(a.id) || 0);
       });
-      nodes.forEach((n) => {
-        const p = pos.get(n.id);
-        p.x = Math.max(48, Math.min(width - 48, p.x));
-        p.y = Math.max(36, Math.min(height - 36, p.y));
+      components.push(comp);
+    });
+    components.sort((a, b) => b.length - a.length);
+
+    // 3. Determine parent/hub nodes (all project hubs + highest-degree hubs)
+    const parentIds = new Set();
+    components.forEach((comp) => {
+      if (comp.length === 0) return;
+      const topDeg = degree.get(comp[0].id) || 0;
+      if (comp[0].type === 'project' || topDeg >= 2) parentIds.add(comp[0].id);
+      comp.forEach((n) => {
+        const d = degree.get(n.id) || 0;
+        if (
+          n.type === 'project' ||
+          d >= 4 ||
+          (d >= 3 && (n.type === 'session' || n.type === 'summary' || n.type === 'entity' || n.type === 'note'))
+        ) {
+          parentIds.add(n.id);
+        }
+      });
+    });
+
+    // Compute degree-scaled 3D sphere radii with clear hierarchy:
+    // project hubs > secondary hubs (concept/session/summary/entity) > notes/lessons/actions > leaves
+    const radiusMap = new Map();
+    nodes.forEach((n) => {
+      const d = degree.get(n.id) || 0;
+      const isParent = parentIds.has(n.id);
+      let r = 4.2;
+      if (n.type === 'project') {
+        r = Math.min(26, 17 + Math.sqrt(d) * 2.4);
+      } else if (n.type === 'note' || n.type === 'lesson' || n.type === 'action') {
+        r = d === 0 ? 5.5 : Math.min(10.5, 6 + Math.sqrt(d) * 1.1);
+      } else if (isParent) {
+        r = Math.min(15, 9 + Math.sqrt(d) * 1.8);
+      } else if (d >= 2) {
+        r = Math.min(8.5, 5 + Math.sqrt(d) * 1.1);
+      } else if (d === 1) {
+        r = 4.5;
+      } else {
+        r = 3.5;
+      }
+      radiusMap.set(n.id, r);
+    });
+
+    // 4. Recursive Gravity-Well Layout (each level pulls its children with slightly softer gravity than the level above)
+    const pos = new Map();
+    const goldenAngle = 2.399963229728653;
+    const nodeById = new Map();
+    nodes.forEach((n) => nodeById.set(n.id, n));
+
+    // 4a. Build recursive parent-child tree from root projects downward
+    const parentOf = new Map(); // nodeId -> parentNodeId (null => map center)
+    const depthOf = new Map(); // nodeId -> depth (1 = root project, 2 = subproject/note, 3 = concept/file, ...)
+    const childrenOf = new Map(); // parentId (or '__root__') -> nodeId[]
+    const addChild = (pId, cId) => {
+      const key = pId || '__root__';
+      let list = childrenOf.get(key);
+      if (!list) {
+        list = [];
+        childrenOf.set(key, list);
+      }
+      list.push(cId);
+    };
+
+    const projectNodeSet = new Set();
+    nodes.forEach((n) => {
+      if (n.type === 'project') projectNodeSet.add(n.id);
+    });
+
+    const projectParentEdge = new Map();
+    const conceptMatchedProject = new Map();
+    edges.forEach((e) => {
+      if (e.type === 'child_of_project') projectParentEdge.set(e.source, e.target);
+      else if (e.type === 'matches_project') conceptMatchedProject.set(e.source, e.target);
+    });
+
+    const findNearestAncestorProject = (pid) => {
+      let cur = pid;
+      while (cur.includes('/')) {
+        cur = cur.slice(0, cur.lastIndexOf('/'));
+        const cand = 'project:' + cur;
+        if (projectNodeSet.has(cand)) return cand;
+      }
+      return null;
+    };
+
+    // Level 1+: assign project hierarchy recursively (root -> sub -> sub-sub)
+    const projectIdsSorted = Array.from(projectNodeSet).sort(
+      (a, b) => a.split('/').length - b.split('/').length || (a < b ? -1 : 1)
+    );
+    projectIdsSorted.forEach((projId) => {
+      const n = nodeById.get(projId);
+      const pid = (n && n.project_id ? n.project_id : projId.replace(/^project:/, '')).trim();
+      let pId = projectParentEdge.get(projId) || findNearestAncestorProject(pid);
+      if (pId === projId || (pId && !projectNodeSet.has(pId))) pId = null;
+      parentOf.set(projId, pId);
+      depthOf.set(projId, pId ? (depthOf.get(pId) || 1) + 1 : 1);
+      addChild(pId, projId);
+    });
+
+    // Assign matches_project concepts and project-scoped nodes directly to their project
+    nodes.forEach((n) => {
+      if (depthOf.has(n.id)) return;
+      if (n.type === 'concept' && conceptMatchedProject.has(n.id)) {
+        const targetProj = conceptMatchedProject.get(n.id);
+        if (depthOf.has(targetProj)) {
+          parentOf.set(n.id, targetProj);
+          depthOf.set(n.id, (depthOf.get(targetProj) || 1) + 1);
+          addChild(targetProj, n.id);
+          return;
+        }
+      }
+      if (typeof n.project_id === 'string' && n.project_id.trim()) {
+        const pid = n.project_id.trim();
+        const direct = 'project:' + pid;
+        const pId = depthOf.has(direct) ? direct : findNearestAncestorProject(pid);
+        if (pId && depthOf.has(pId)) {
+          parentOf.set(n.id, pId);
+          depthOf.set(n.id, (depthOf.get(pId) || 1) + 1);
+          addChild(pId, n.id);
+        }
+      }
+    });
+
+    // BFS outward to assign remaining connected nodes (concepts, files, etc.) to their shallowest/highest-degree parent
+    const bfsQueue = Array.from(depthOf.keys()).sort((a, b) => (depthOf.get(a) || 1) - (depthOf.get(b) || 1));
+    let qHead = 0;
+    while (qHead < bfsQueue.length) {
+      const curId = bfsQueue[qHead++];
+      const curDepth = depthOf.get(curId) || 1;
+      const nbrs = adj.get(curId);
+      if (!nbrs) continue;
+      nbrs.forEach((nbrId) => {
+        if (!depthOf.has(nbrId) && nodeById.has(nbrId)) {
+          parentOf.set(nbrId, curId);
+          depthOf.set(nbrId, curDepth + 1);
+          addChild(curId, nbrId);
+          bfsQueue.push(nbrId);
+        }
       });
     }
 
-    return pos;
+    // Any remaining unattached nodes (global-only components or degree-0) form their own root at depth 1
+    nodes
+      .filter((n) => !depthOf.has(n.id))
+      .sort((a, b) => (degree.get(b.id) || 0) - (degree.get(a.id) || 0) || (a.id < b.id ? -1 : 1))
+      .forEach((startNode) => {
+        if (depthOf.has(startNode.id)) return;
+        parentOf.set(startNode.id, null);
+        depthOf.set(startNode.id, 1);
+        addChild(null, startNode.id);
+        const q = [startNode.id];
+        let h = 0;
+        while (h < q.length) {
+          const cur = q[h++];
+          const d = depthOf.get(cur) || 1;
+          const nbrs = adj.get(cur);
+          if (!nbrs) continue;
+          nbrs.forEach((nbrId) => {
+            if (!depthOf.has(nbrId) && nodeById.has(nbrId)) {
+              parentOf.set(nbrId, cur);
+              depthOf.set(nbrId, d + 1);
+              addChild(cur, nbrId);
+              q.push(nbrId);
+            }
+          });
+        }
+      });
+
+    // Compute subtree sizes recursively (so root project repulsion scales gently with connection count)
+    const subtreeSize = new Map();
+    const computeSubtreeSize = (id) => {
+      const kids = childrenOf.get(id) || [];
+      let total = 1;
+      for (let i = 0; i < kids.length; i++) {
+        total += computeSubtreeSize(kids[i]);
+      }
+      subtreeSize.set(id, total);
+      return total;
+    };
+    const rootIdsRaw = (childrenOf.get('__root__') || []).slice().sort(
+      (a, b) => computeSubtreeSize(b) - computeSubtreeSize(a) || (a < b ? -1 : 1)
+    );
+    rootIdsRaw.forEach((rid) => {
+      if (!subtreeSize.has(rid)) computeSubtreeSize(rid);
+    });
+
+    // Compute root-to-root connection weights so related projects seed & settle right next to each other
+    const getRootOf = (id) => {
+      let cur = id;
+      let guard = 0;
+      while (parentOf.get(cur) && guard < 16) {
+        cur = parentOf.get(cur);
+        guard++;
+      }
+      return cur;
+    };
+    const rootLinkWeight = new Map();
+    const addRootWeight = (r1, r2, w) => {
+      if (!r1 || !r2 || r1 === r2) return;
+      const k1 = r1 + '\0' + r2;
+      const k2 = r2 + '\0' + r1;
+      rootLinkWeight.set(k1, (rootLinkWeight.get(k1) || 0) + w);
+      rootLinkWeight.set(k2, (rootLinkWeight.get(k2) || 0) + w);
+    };
+    edges.forEach((e) => {
+      const r1 = getRootOf(e.source);
+      const r2 = getRootOf(e.target);
+      if (r1 !== r2) addRootWeight(r1, r2, 1);
+    });
+
+    // Greedy affinity ordering for root seeding: largest first, then most-connected neighbor next
+    const rootIds = [];
+    const remainingRoots = rootIdsRaw.slice();
+    while (remainingRoots.length > 0) {
+      if (rootIds.length === 0) {
+        rootIds.push(remainingRoots.shift());
+      } else {
+        let bestIdx = 0;
+        let bestW = -1;
+        for (let i = 0; i < remainingRoots.length; i++) {
+          let w = 0;
+          for (let j = 0; j < rootIds.length; j++) {
+            w += rootLinkWeight.get(remainingRoots[i] + '\0' + rootIds[j]) || 0;
+          }
+          if (w > bestW) {
+            bestW = w;
+            bestIdx = i;
+          }
+        }
+        rootIds.push(remainingRoots.splice(bestIdx, 1)[0]);
+      }
+    }
+
+    // 4b. Recursive top-down initial seeding: every child starts right around its parent's gravity well
+    const seedNodeRecursive = (id, px, py) => {
+      pos.set(id, { x: px, y: py, vx: 0, vy: 0 });
+      const kids = childrenOf.get(id) || [];
+      const rParent = radiusMap.get(id) || 12;
+      kids.forEach((cid, idx) => {
+        const cNode = nodeById.get(cid);
+        const rChild = radiusMap.get(cid) || 6;
+        const isSubProj = cNode && cNode.type === 'project';
+        const orbit = isSubProj
+          ? rParent + rChild + 42 + Math.sqrt(subtreeSize.get(cid) || 1) * 5
+          : rParent + rChild + 14 + Math.sqrt(idx + 1) * 8;
+        const a = idx * goldenAngle;
+        seedNodeRecursive(cid, px + Math.cos(a) * orbit, py + Math.sin(a) * orbit);
+      });
+    };
+
+    rootIds.forEach((rid, idx) => {
+      const dist = idx === 0 ? 0 : 75 + Math.sqrt(idx) * 58;
+      const a = idx * goldenAngle;
+      seedNodeRecursive(rid, cx + Math.cos(a) * dist, cy + Math.sin(a) * dist * 0.78);
+    });
+
+    // 5. Recursive Gravity-Well Physics (fast spatial-hash repulsion + decaying depth gravity)
+    const allNodes = nodes.filter((n) => pos.has(n.id));
+    const treeEdgeSet = new Set();
+    parentOf.forEach((pId, cId) => {
+      if (pId) {
+        treeEdgeSet.add(pId + '\0' + cId);
+        treeEdgeSet.add(cId + '\0' + pId);
+      }
+    });
+    const crossEdges = edges.filter(
+      (e) => pos.has(e.source) && pos.has(e.target) && e.source !== e.target && !treeEdgeSet.has(e.source + '\0' + e.target)
+    );
+    const iterations = allNodes.length > 300 ? 85 : 120;
+    const bucketSize = 72;
+
+    for (let iter = 0; iter < iterations; iter++) {
+      const cooling = 1 - (iter / iterations) * 0.72;
+
+      // 5a. Root-to-root scaled repulsion (based on sqrt of subtree size, gently capped so none fly off alone)
+      for (let i = 0; i < rootIds.length; i++) {
+        const id1 = rootIds[i];
+        const p1 = pos.get(id1);
+        const s1 = Math.sqrt(subtreeSize.get(id1) || 1);
+        const rad1 = (radiusMap.get(id1) || 16) + s1 * 7.5;
+        for (let j = i + 1; j < rootIds.length; j++) {
+          const id2 = rootIds[j];
+          const p2 = pos.get(id2);
+          const s2 = Math.sqrt(subtreeSize.get(id2) || 1);
+          const rad2 = (radiusMap.get(id2) || 16) + s2 * 7.5;
+          let dx = p2.x - p1.x;
+          let dy = p2.y - p1.y;
+          let dSq = dx * dx + dy * dy;
+          if (dSq < 1) {
+            dx = ((i + j) % 2 === 0 ? 1 : -1) * 0.5;
+            dy = ((i * 3 + j) % 2 === 0 ? 1 : -1) * 0.5;
+            dSq = 0.5;
+          }
+          const d = Math.sqrt(dSq);
+          const targetSep = rad1 + rad2 + 6;
+          if (d < targetSep) {
+            const push = Math.min(14, (targetSep - d) * 0.12) * cooling;
+            const fx = (dx / d) * push;
+            const fy = (dy / d) * push;
+            p1.vx -= fx;
+            p1.vy -= fy;
+            p2.vx += fx;
+            p2.vy += fy;
+          } else {
+            // Direct gentle pull between related root projects so they stay neighbors
+            const rw = rootLinkWeight.get(id1 + '\0' + id2) || 0;
+            if (rw > 0) {
+              const pull = Math.min(6, (d - targetSep) * 0.018 * Math.min(3.5, Math.sqrt(rw))) * cooling;
+              const fx = (dx / d) * pull;
+              const fy = (dy / d) * pull;
+              p1.vx += fx;
+              p1.vy += fy;
+              p2.vx -= fx;
+              p2.vy -= fy;
+            }
+          }
+        }
+      }
+
+      // 5b. Fast O(N) spatial-hash local repulsion so no nodes overlap
+      const grid = new Map();
+      for (let i = 0; i < allNodes.length; i++) {
+        const n = allNodes[i];
+        const p = pos.get(n.id);
+        const key = Math.floor(p.x / bucketSize) + ',' + Math.floor(p.y / bucketSize);
+        let arr = grid.get(key);
+        if (!arr) {
+          arr = [];
+          grid.set(key, arr);
+        }
+        arr.push(n);
+      }
+
+      for (let i = 0; i < allNodes.length; i++) {
+        const n1 = allNodes[i];
+        const p1 = pos.get(n1.id);
+        const r1 = radiusMap.get(n1.id) || 6;
+        const gx = Math.floor(p1.x / bucketSize);
+        const gy = Math.floor(p1.y / bucketSize);
+        for (let ox = -1; ox <= 1; ox++) {
+          for (let oy = -1; oy <= 1; oy++) {
+            const bucket = grid.get((gx + ox) + ',' + (gy + oy));
+            if (!bucket) continue;
+            for (let k = 0; k < bucket.length; k++) {
+              const n2 = bucket[k];
+              if (n2.id <= n1.id) continue;
+              const p2 = pos.get(n2.id);
+              const r2 = radiusMap.get(n2.id) || 6;
+              let dx = p2.x - p1.x;
+              let dy = p2.y - p1.y;
+              let dSq = dx * dx + dy * dy;
+              if (dSq < 0.25) {
+                dx = ((i + k) % 2 === 0 ? 1 : -1) * 0.5;
+                dy = ((i * 3 + k) % 2 === 0 ? 1 : -1) * 0.5;
+                dSq = 0.5;
+              }
+              const d = Math.sqrt(dSq);
+              const bothProjects = n1.type === 'project' && n2.type === 'project';
+              const bothLarge = r1 >= 8 && r2 >= 8;
+              const minD = r1 + r2 + (bothProjects ? 28 : (bothLarge ? 18 : 7));
+              let f = Math.min(14, (260 + r1 * r2 * 2.5) / dSq);
+              if (d < minD) f += (minD - d) * 0.58;
+              const fx = (dx / d) * f * 0.38 * cooling;
+              const fy = (dy / d) * f * 0.38 * cooling;
+              p1.vx -= fx;
+              p1.vy -= fy;
+              p2.vx += fx;
+              p2.vy += fy;
+            }
+          }
+        }
+      }
+
+      // 5c. Recursive gravity well pull: each level pulls its children with G(depth) = 0.24 * 0.78^(depth - 2)
+      for (let i = 0; i < allNodes.length; i++) {
+        const n = allNodes[i];
+        const p = pos.get(n.id);
+        const d = depthOf.get(n.id) || 1;
+        const pId = parentOf.get(n.id);
+        if (!pId) {
+          // Level 1 (root projects / global hubs): gentle gravity toward invisible map center
+          p.vx += (cx - p.x) * 0.026 * cooling;
+          p.vy += (cy - p.y) * 0.026 * cooling;
+        } else {
+          const parentPos = pos.get(pId);
+          if (!parentPos) continue;
+          const r1 = radiusMap.get(n.id) || 6;
+          const r2 = radiusMap.get(pId) || 12;
+          const dx = parentPos.x - p.x;
+          const dy = parentPos.y - p.y;
+          const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+          const isSubProj = n.type === 'project';
+          const ideal = isSubProj
+            ? r1 + r2 + 34 + Math.sqrt(subtreeSize.get(n.id) || 1) * 4.5
+            : r1 + r2 + (r1 >= 8 ? 26 : 18);
+          // Each deeper level's gravity well is slightly less strong than the level above it
+          const levelGravity = 0.19 * Math.pow(0.78, Math.max(0, d - 2));
+          const pull = (dist - ideal) * levelGravity * cooling;
+          const fx = (dx / dist) * pull;
+          const fy = (dy / dist) * pull;
+          p.vx += fx;
+          p.vy += fy;
+          // Small reciprocal tug on parent so sub-clusters balance smoothly
+          const parentShare = isSubProj ? 0.12 : 0.04;
+          parentPos.vx -= fx * parentShare;
+          parentPos.vy -= fy * parentShare;
+        }
+      }
+
+      // 5d. Gentle cross-edge pull (shared tags pull related projects gently closer & settle between close wells)
+      for (let eIdx = 0; eIdx < crossEdges.length; eIdx++) {
+        const e = crossEdges[eIdx];
+        const p1 = pos.get(e.source);
+        const p2 = pos.get(e.target);
+        const dx = p2.x - p1.x;
+        const dy = p2.y - p1.y;
+        const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+        const ideal = (radiusMap.get(e.source) || 6) + (radiusMap.get(e.target) || 6) + 28;
+        const s = Math.max(-6, Math.min(6, (dist - ideal) * 0.024)) * cooling;
+        const fx = (dx / dist) * s;
+        const fy = (dy / dist) * s;
+        p1.vx += fx;
+        p1.vy += fy;
+        p2.vx -= fx;
+        p2.vy -= fy;
+      }
+
+      // Integrate + damp
+      for (let i = 0; i < allNodes.length; i++) {
+        const p = pos.get(allNodes[i].id);
+        p.vx *= 0.72;
+        p.vy *= 0.72;
+        p.x += Math.max(-24, Math.min(24, p.vx));
+        p.y += Math.max(-24, Math.min(24, p.vy));
+      }
+    }
+
+    return { pos, degree, parentIds, radiusMap, adj };
+  }
+
+  function applyGraphFocusHighlight(focusNodeId) {
+    const svg = document.querySelector('#graphCanvasContainer .graph-svg');
+    if (!svg) return;
+    const nodeEls = svg.querySelectorAll('.graph-node');
+    const edgeEls = svg.querySelectorAll('.graph-edge');
+
+    if (!focusNodeId) {
+      nodeEls.forEach((elNode) => {
+        elNode.classList.remove('is-dimmed', 'is-neighbor');
+      });
+      edgeEls.forEach((elEdge) => {
+        elEdge.classList.remove('is-dimmed', 'is-highlighted');
+      });
+      return;
+    }
+
+    const nbrs = graphActiveNeighbors.get(focusNodeId) || new Set();
+    const showNeighborLabels = nbrs.size <= 12;
+    nodeEls.forEach((elNode) => {
+      const id = elNode.getAttribute('data-node-id');
+      if (id === focusNodeId) {
+        elNode.classList.remove('is-dimmed', 'is-neighbor');
+      } else if (nbrs.has(id)) {
+        elNode.classList.remove('is-dimmed');
+        elNode.classList.toggle('is-neighbor', showNeighborLabels);
+      } else {
+        elNode.classList.remove('is-neighbor');
+        elNode.classList.add('is-dimmed');
+      }
+    });
+
+    edgeEls.forEach((elEdge) => {
+      const src = elEdge.getAttribute('data-source');
+      const tgt = elEdge.getAttribute('data-target');
+      if (src === focusNodeId || tgt === focusNodeId) {
+        elEdge.classList.add('is-highlighted');
+        elEdge.classList.remove('is-dimmed');
+      } else {
+        elEdge.classList.remove('is-highlighted');
+        elEdge.classList.add('is-dimmed');
+      }
+    });
+  }
+
+  function appendNeuronAuraGradient(defs, id, coreColor, midColor) {
+    const grad = document.createElementNS(SVG_NS, 'radialGradient');
+    grad.setAttribute('id', id);
+    grad.setAttribute('cx', '50%');
+    grad.setAttribute('cy', '50%');
+    grad.setAttribute('r', '50%');
+
+    const s1 = document.createElementNS(SVG_NS, 'stop');
+    s1.setAttribute('offset', '0%');
+    s1.setAttribute('stop-color', coreColor);
+    s1.setAttribute('stop-opacity', '0.85');
+
+    const s2 = document.createElementNS(SVG_NS, 'stop');
+    s2.setAttribute('offset', '12%');
+    s2.setAttribute('stop-color', midColor);
+    s2.setAttribute('stop-opacity', '0.32');
+
+    const s3 = document.createElementNS(SVG_NS, 'stop');
+    s3.setAttribute('offset', '38%');
+    s3.setAttribute('stop-color', midColor);
+    s3.setAttribute('stop-opacity', '0.08');
+
+    const s4 = document.createElementNS(SVG_NS, 'stop');
+    s4.setAttribute('offset', '100%');
+    s4.setAttribute('stop-color', midColor);
+    s4.setAttribute('stop-opacity', '0');
+
+    grad.appendChild(s1);
+    grad.appendChild(s2);
+    grad.appendChild(s3);
+    grad.appendChild(s4);
+    defs.appendChild(grad);
   }
 
   function renderGraphSvg(nodes, edges) {
@@ -6532,42 +7579,193 @@ export const dashboardJs = `
       return;
     }
 
-    const width = 960;
-    const height = 560;
-    const positions = computeGraphPositions(nodes, edges, width, height);
+    const baseWidth = 1280;
+    const baseHeight = 820;
+    const layout = computeGraphPositions(nodes, edges, baseWidth, baseHeight);
+    const positions = layout.pos;
+    const parentIds = layout.parentIds;
+    const radiusMap = layout.radiusMap;
+    graphActiveNeighbors = layout.adj;
+
+    // Compute auto-fit bounding box
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    nodes.forEach((n) => {
+      const p = positions.get(n.id);
+      if (!p) return;
+      const pad = (radiusMap.get(n.id) || 8) + 28;
+      if (p.x - pad < minX) minX = p.x - pad;
+      if (p.x + pad > maxX) maxX = p.x + pad;
+      if (p.y - pad < minY) minY = p.y - pad;
+      if (p.y + pad > maxY) maxY = p.y + pad;
+    });
+
+    const fitW = Math.max(560, maxX - minX);
+    const fitH = Math.max(380, maxY - minY);
+    const fitViewBox = { x: minX, y: minY, w: fitW, h: fitH };
+    const viewBox = { x: fitViewBox.x, y: fitViewBox.y, w: fitViewBox.w, h: fitViewBox.h };
 
     const svg = document.createElementNS(SVG_NS, 'svg');
-    svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
-    svg.setAttribute('class', 'graph-svg');
+    const labelModeClass = graphLabelMode === 'all'
+      ? ' show-all-labels'
+      : graphLabelMode === 'off'
+        ? ' hide-all-labels'
+        : '';
+    svg.setAttribute('class', 'graph-svg' + labelModeClass);
+    svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
 
-    // Edges layer
+    const updateViewBox = () => {
+      svg.setAttribute(
+        'viewBox',
+        viewBox.x.toFixed(1) + ' ' + viewBox.y.toFixed(1) + ' ' + viewBox.w.toFixed(1) + ' ' + viewBox.h.toFixed(1)
+      );
+    };
+    updateViewBox();
+
+    // Bioluminescent Neuron Aura Gradients
+    const defs = document.createElementNS(SVG_NS, 'defs');
+    appendNeuronAuraGradient(defs, 'neuronAuraGold', '#FEF3C7', '#F59E0B');
+    appendNeuronAuraGradient(defs, 'neuronAuraEmerald', '#D1FAE5', '#10B981');
+    appendNeuronAuraGradient(defs, 'neuronAuraRose', '#FFE4E6', '#FB7185');
+    appendNeuronAuraGradient(defs, 'neuronAuraBlue', '#DBEAFE', '#3B82F6');
+    appendNeuronAuraGradient(defs, 'neuronAuraMist', '#F3F4F6', '#9CA3AF');
+    svg.appendChild(defs);
+
+    const nodeById = new Map();
+    nodes.forEach((n) => nodeById.set(n.id, n));
+
+    // Compute BFS hop distance from nearest cell body (project hubs, else top parent hubs)
+    const hopDist = new Map();
+    const bfsQueue = [];
+    nodes.forEach((n) => {
+      if (n.type === 'project') {
+        hopDist.set(n.id, 0);
+        bfsQueue.push(n.id);
+      }
+    });
+    const runHopBfs = () => {
+      let head = 0;
+      while (head < bfsQueue.length) {
+        const cur = bfsQueue[head++];
+        const curHop = hopDist.get(cur) || 0;
+        const nbrs = graphActiveNeighbors.get(cur);
+        if (!nbrs) continue;
+        nbrs.forEach((nbrId) => {
+          if (!hopDist.has(nbrId)) {
+            hopDist.set(nbrId, curHop + 1);
+            bfsQueue.push(nbrId);
+          }
+        });
+      }
+    };
+    runHopBfs();
+    // Seed any component without a project hub from its parent hub(s)
+    nodes.forEach((n) => {
+      if (!hopDist.has(n.id) && parentIds.has(n.id)) {
+        hopDist.set(n.id, 0);
+        bfsQueue.push(n.id);
+      }
+    });
+    runHopBfs();
+
+    // Organic Curved Tapered Dendrite / Axon Filaments Layer
+    stopGraphPulseAnim();
     const edgesGroup = document.createElementNS(SVG_NS, 'g');
-    edges.forEach((edge) => {
+    const pulseAdj = new Map();
+    const addPulseEdge = (fromId, toId, p0x, p0y, qx, qy, p1x, p1y) => {
+      let list = pulseAdj.get(fromId);
+      if (!list) {
+        list = [];
+        pulseAdj.set(fromId, list);
+      }
+      list.push({ to: toId, p0x, p0y, qx, qy, p1x, p1y });
+    };
+    edges.forEach((edge, edgeIdx) => {
       const p1 = positions.get(edge.source);
       const p2 = positions.get(edge.target);
       if (!p1 || !p2) return;
-      const line = document.createElementNS(SVG_NS, 'line');
-      line.setAttribute('x1', String(Math.round(p1.x)));
-      line.setAttribute('y1', String(Math.round(p1.y)));
-      line.setAttribute('x2', String(Math.round(p2.x)));
-      line.setAttribute('y2', String(Math.round(p2.y)));
-      line.setAttribute('stroke', 'var(--border-subtle)');
-      line.setAttribute('stroke-width', '1.4');
-      line.setAttribute('stroke-opacity', '0.75');
+
+      const srcNode = nodeById.get(edge.source);
+      const tgtNode = nodeById.get(edge.target);
+      const h1 = hopDist.has(edge.source) ? hopDist.get(edge.source) : 2;
+      const h2 = hopDist.has(edge.target) ? hopDist.get(edge.target) : 2;
+      const r1 = radiusMap.get(edge.source) || 5;
+      const r2 = radiusMap.get(edge.target) || 5;
+
+      // Orient A -> B so A is always the closer-to-soma (thicker) end
+      const srcIsCloser = h1 < h2 || (h1 === h2 && r1 >= r2);
+      const pA = srcIsCloser ? p1 : p2;
+      const pB = srcIsCloser ? p2 : p1;
+      const nodeA = srcIsCloser ? srcNode : tgtNode;
+      const nodeB = srcIsCloser ? tgtNode : srcNode;
+      const hA = srcIsCloser ? h1 : h2;
+      const hB = srcIsCloser ? h2 : h1;
+
+      const dx = pB.x - pA.x;
+      const dy = pB.y - pA.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      // Subtle organic bend perpendicular to the chord (deterministic per edge)
+      const bendSign = (edgeIdx % 2 === 0 ? 1 : -1);
+      const bendMag = Math.min(26, dist * (0.14 + ((edgeIdx % 5) * 0.025)));
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      const qx = (pA.x + pB.x) / 2 + nx * bendMag * bendSign;
+      const qy = (pA.y + pB.y) / 2 + ny * bendMag * bendSign;
+
+      let wA = getHopEdgeWidth(hA, nodeA ? nodeA.type : 'note');
+      let wB = getHopEdgeWidth(hB, nodeB ? nodeB.type : 'note');
+      if (hA === hB && !(nodeA && nodeA.type === 'project' && nodeB && nodeB.type === 'project')) {
+        wB = Math.min(wB, wA * 0.85);
+      }
+
+      const colorNode = (srcNode && srcNode.type !== 'project') ? srcNode : (tgtNode || srcNode);
+      const edgeMat = getGraphNodeMaterial(colorNode ? colorNode.type : 'note', false);
+      const edgeOpacity = hA === 0 ? '0.40' : (hA === 1 ? '0.30' : '0.22');
+
+      const pathEl = document.createElementNS(SVG_NS, 'path');
+      pathEl.setAttribute('class', 'graph-edge');
+      pathEl.setAttribute('data-source', edge.source);
+      pathEl.setAttribute('data-target', edge.target);
+      pathEl.setAttribute(
+        'd',
+        buildTaperedEdgePath(pA.x, pA.y, qx, qy, pB.x, pB.y, wA * 0.5, wB * 0.5)
+      );
+      pathEl.setAttribute('fill', edgeMat.edge);
+      pathEl.style.setProperty('--edge-opacity', edgeOpacity);
       const title = document.createElementNS(SVG_NS, 'title');
       title.textContent = edge.type + ': ' + edge.source + ' -> ' + edge.target;
-      line.appendChild(title);
-      edgesGroup.appendChild(line);
+      pathEl.appendChild(title);
+      edgesGroup.appendChild(pathEl);
+
+      // Record exact curve in both directions for cascading neural pulse animation
+      const idA = srcIsCloser ? edge.source : edge.target;
+      const idB = srcIsCloser ? edge.target : edge.source;
+      addPulseEdge(idA, idB, pA.x, pA.y, qx, qy, pB.x, pB.y);
+      addPulseEdge(idB, idA, pB.x, pB.y, qx, qy, pA.x, pA.y);
     });
     svg.appendChild(edgesGroup);
 
-    // Nodes layer
+    // Neural Impulse Layer (glides along curved axons/dendrites beneath node somas)
+    const pulseLayer = document.createElementNS(SVG_NS, 'g');
+    pulseLayer.setAttribute('class', 'graph-pulse-layer');
+    pulseLayer.setAttribute('pointer-events', 'none');
+    svg.appendChild(pulseLayer);
+
+    // Bioluminescent Neuron Somas & Synapses Layer (leaves first, hub somas on top)
+    const sortedNodes = [...nodes].sort((a, b) => (radiusMap.get(a.id) || 4) - (radiusMap.get(b.id) || 4));
     const nodesGroup = document.createElementNS(SVG_NS, 'g');
-    nodes.forEach((node) => {
+
+    sortedNodes.forEach((node) => {
       const p = positions.get(node.id);
       if (!p) return;
-      const cx = Math.round(p.x);
-      const cy = Math.round(p.y);
+      const cx = p.x;
+      const cy = p.y;
+      const r = radiusMap.get(node.id) || 5;
+      const isParent = parentIds.has(node.id);
+      const mat = getGraphNodeMaterial(node.type, isParent);
+
       const g = document.createElementNS(SVG_NS, 'g');
       g.setAttribute('class', 'graph-node' + (selectedGraphNodeId === node.id ? ' selected' : ''));
       g.setAttribute('data-node-id', node.id);
@@ -6575,34 +7773,59 @@ export const dashboardJs = `
       g.setAttribute('tabindex', '0');
       g.setAttribute('aria-label', '[' + node.type + '] ' + (node.label || node.id));
 
+      // Soft bioluminescent aura (tight pinpoint falloff, airy outer halo — visual only, never steals hover)
+      const auraR = isParent ? Math.max(18, r * 1.45) : Math.max(6.5, r * 1.65);
+      const aura = document.createElementNS(SVG_NS, 'circle');
+      aura.setAttribute('cx', cx.toFixed(1));
+      aura.setAttribute('cy', cy.toFixed(1));
+      aura.setAttribute('r', auraR.toFixed(1));
+      aura.setAttribute('fill', 'url(#' + mat.auraId + ')');
+      aura.setAttribute('pointer-events', 'none');
+      g.appendChild(aura);
+
+      const coreHitR = isParent
+        ? Math.min(4.2, 2.2 + r * 0.09) + 2.5
+        : Math.max(3.5, Math.max(1.4, r * 0.32) + 1.5);
+      const hitTarget = document.createElementNS(SVG_NS, 'circle');
+      hitTarget.setAttribute('cx', cx.toFixed(1));
+      hitTarget.setAttribute('cy', cy.toFixed(1));
+      hitTarget.setAttribute('r', coreHitR.toFixed(1));
+      hitTarget.setAttribute('fill', 'transparent');
+      g.appendChild(hitTarget);
+
       if (node.type === 'entity') {
+        // Delicate luminous synaptic star-diamond for entities
+        const dr = isParent ? 4.2 : 2.6;
         const diamond = document.createElementNS(SVG_NS, 'polygon');
-        const r = 13;
+        diamond.setAttribute('class', 'graph-node-core');
         diamond.setAttribute(
           'points',
-          cx + ',' + (cy - r) + ' ' + (cx + r) + ',' + cy + ' ' + cx + ',' + (cy + r) + ' ' + (cx - r) + ',' + cy
+          cx.toFixed(1) + ',' + (cy - dr).toFixed(1) + ' ' +
+          (cx + dr).toFixed(1) + ',' + cy.toFixed(1) + ' ' +
+          cx.toFixed(1) + ',' + (cy + dr).toFixed(1) + ' ' +
+          (cx - dr).toFixed(1) + ',' + cy.toFixed(1)
         );
-        diamond.setAttribute('fill', GRAPH_TYPE_COLORS.entity);
-        diamond.setAttribute('stroke', '#F3F4F6');
-        diamond.setAttribute('stroke-width', '2');
+        diamond.setAttribute('fill', mat.core);
         g.appendChild(diamond);
       } else {
-        const circle = document.createElementNS(SVG_NS, 'circle');
-        circle.setAttribute('cx', String(cx));
-        circle.setAttribute('cy', String(cy));
-        circle.setAttribute('r', node.type === 'session' || node.type === 'summary' ? '12' : '9');
-        circle.setAttribute('fill', GRAPH_TYPE_COLORS[node.type] || '#9CA3AF');
-        circle.setAttribute('stroke', 'var(--bg-base)');
-        circle.setAttribute('stroke-width', '1.5');
-        g.appendChild(circle);
+        // Crisp luminous neuron nucleus / synapse pinpoint
+        const coreR = isParent ? Math.min(4.2, 2.2 + r * 0.09) : Math.max(1.4, r * 0.32);
+        const core = document.createElementNS(SVG_NS, 'circle');
+        core.setAttribute('class', 'graph-node-core');
+        core.setAttribute('cx', cx.toFixed(1));
+        core.setAttribute('cy', cy.toFixed(1));
+        core.setAttribute('r', coreR.toFixed(1));
+        core.setAttribute('fill', mat.core);
+        g.appendChild(core);
       }
 
-      const labelText = (node.label || node.id || '').slice(0, 18);
+      // Labels shown ONLY on parent/hub somas by default (hover/select reveals any neuron's label)
+      const labelText = (node.label || node.id || '').slice(0, 22);
       const text = document.createElementNS(SVG_NS, 'text');
-      text.setAttribute('x', String(cx));
-      text.setAttribute('y', String(cy + (node.type === 'entity' ? 24 : 20)));
+      text.setAttribute('x', cx.toFixed(1));
+      text.setAttribute('y', (cy + (isParent ? 18 : 13)).toFixed(1));
       text.setAttribute('text-anchor', 'middle');
-      text.setAttribute('class', 'graph-node-label');
+      text.setAttribute('class', 'graph-node-label' + (isParent ? '' : ' is-hidden'));
       text.textContent = labelText;
 
       const title = document.createElementNS(SVG_NS, 'title');
@@ -6610,7 +7833,16 @@ export const dashboardJs = `
 
       g.appendChild(text);
       g.appendChild(title);
-      g.addEventListener('click', () => selectGraphNode(node.id));
+      g.addEventListener('pointerenter', () => {
+        if (!selectedGraphNodeId) applyGraphFocusHighlight(node.id);
+      });
+      g.addEventListener('pointerleave', () => {
+        if (!selectedGraphNodeId) applyGraphFocusHighlight(null);
+      });
+      g.addEventListener('click', (e) => {
+        e.stopPropagation();
+        selectGraphNode(node.id);
+      });
       g.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
@@ -6621,7 +7853,472 @@ export const dashboardJs = `
     });
     svg.appendChild(nodesGroup);
 
+    // Click empty canvas background to clear selection
+    svg.addEventListener('click', () => {
+      if (selectedGraphNodeId) {
+        selectedGraphNodeId = null;
+        document.querySelectorAll('#graphCanvasContainer .graph-node.selected').forEach((n) => n.classList.remove('selected'));
+        applyGraphFocusHighlight(null);
+      }
+    });
+
+    // Smooth Wheel Zoom + Drag Pan
+    const zoomBy = (factor, clientX, clientY) => {
+      const rect = svg.getBoundingClientRect();
+      const relX = typeof clientX === 'number' && rect.width > 0 ? (clientX - rect.left) / rect.width : 0.5;
+      const relY = typeof clientY === 'number' && rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5;
+      const newW = Math.max(180, Math.min(fitViewBox.w * 3.5, viewBox.w * factor));
+      const newH = Math.max(120, Math.min(fitViewBox.h * 3.5, viewBox.h * factor));
+      viewBox.x += (viewBox.w - newW) * relX;
+      viewBox.y += (viewBox.h - newH) * relY;
+      viewBox.w = newW;
+      viewBox.h = newH;
+      updateViewBox();
+    };
+
+    svg.addEventListener(
+      'wheel',
+      (e) => {
+        e.preventDefault();
+        zoomBy(e.deltaY > 0 ? 1.14 : 0.88, e.clientX, e.clientY);
+      },
+      { passive: false }
+    );
+
+    const activePointers = new Map();
+    let isPanning = false;
+    let panStartX = 0;
+    let panStartY = 0;
+    let panOriginVbX = 0;
+    let panOriginVbY = 0;
+    let pinchLastDist = 0;
+    let pinchLastMidX = 0;
+    let pinchLastMidY = 0;
+
+    const getPinchMetrics = () => {
+      const pts = Array.from(activePointers.values());
+      const dx = pts[1].x - pts[0].x;
+      const dy = pts[1].y - pts[0].y;
+      return {
+        dist: Math.hypot(dx, dy) || 1,
+        midX: (pts[0].x + pts[1].x) * 0.5,
+        midY: (pts[0].y + pts[1].y) * 0.5
+      };
+    };
+
+    svg.addEventListener('pointerdown', (e) => {
+      const startedOnNode = Boolean(e.target && e.target.closest && e.target.closest('.graph-node'));
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, onNode: startedOnNode });
+      if (activePointers.size === 1) {
+        if (!startedOnNode) {
+          isPanning = true;
+          panStartX = e.clientX;
+          panStartY = e.clientY;
+          panOriginVbX = viewBox.x;
+          panOriginVbY = viewBox.y;
+          svg.classList.add('is-panning');
+          if (svg.setPointerCapture) {
+            try {
+              svg.setPointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } else if (activePointers.size === 2) {
+        isPanning = false;
+        svg.classList.add('is-panning');
+        const m = getPinchMetrics();
+        pinchLastDist = m.dist;
+        pinchLastMidX = m.midX;
+        pinchLastMidY = m.midY;
+        if (svg.setPointerCapture) {
+          activePointers.forEach((_pt, pid) => {
+            try {
+              svg.setPointerCapture(pid);
+            } catch {
+              // ignore
+            }
+          });
+        }
+      }
+    });
+
+    svg.addEventListener('pointermove', (e) => {
+      if (!activePointers.has(e.pointerId)) return;
+      const prevPt = activePointers.get(e.pointerId);
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, onNode: prevPt.onNode });
+      const rect = svg.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+
+      if (activePointers.size === 2) {
+        const m = getPinchMetrics();
+        if (pinchLastDist > 0) {
+          const factor = pinchLastDist / m.dist;
+          zoomBy(factor, m.midX, m.midY);
+          const panDx = ((m.midX - pinchLastMidX) / rect.width) * viewBox.w;
+          const panDy = ((m.midY - pinchLastMidY) / rect.height) * viewBox.h;
+          viewBox.x -= panDx;
+          viewBox.y -= panDy;
+          updateViewBox();
+        }
+        pinchLastDist = m.dist;
+        pinchLastMidX = m.midX;
+        pinchLastMidY = m.midY;
+        return;
+      }
+
+      if (!isPanning) return;
+      const dx = ((e.clientX - panStartX) / rect.width) * viewBox.w;
+      const dy = ((e.clientY - panStartY) / rect.height) * viewBox.h;
+      viewBox.x = panOriginVbX - dx;
+      viewBox.y = panOriginVbY - dy;
+      updateViewBox();
+    });
+
+    const endPan = (e) => {
+      if (e && typeof e.pointerId === 'number') {
+        activePointers.delete(e.pointerId);
+      } else {
+        activePointers.clear();
+      }
+      if (activePointers.size === 1) {
+        const rem = Array.from(activePointers.values())[0];
+        isPanning = true;
+        panStartX = rem.x;
+        panStartY = rem.y;
+        panOriginVbX = viewBox.x;
+        panOriginVbY = viewBox.y;
+        pinchLastDist = 0;
+        return;
+      }
+      if (activePointers.size === 0) {
+        isPanning = false;
+        pinchLastDist = 0;
+        svg.classList.remove('is-panning');
+      }
+    };
+    svg.addEventListener('pointerup', endPan);
+    svg.addEventListener('pointercancel', endPan);
+
+    // Compact Zoom & Label Mode Toolbar Overlay
+    const btnZoomIn = el('button', { type: 'button', className: 'graph-toolbar-btn', title: 'Zoom in', 'aria-label': 'Zoom in' }, '+');
+    btnZoomIn.addEventListener('click', () => zoomBy(0.8));
+
+    const btnZoomOut = el('button', { type: 'button', className: 'graph-toolbar-btn', title: 'Zoom out', 'aria-label': 'Zoom out' }, '−');
+    btnZoomOut.addEventListener('click', () => zoomBy(1.25));
+
+    const btnFit = el('button', { type: 'button', className: 'graph-toolbar-btn', title: 'Reset zoom and center graph' }, 'Fit');
+    btnFit.addEventListener('click', () => {
+      viewBox.x = fitViewBox.x;
+      viewBox.y = fitViewBox.y;
+      viewBox.w = fitViewBox.w;
+      viewBox.h = fitViewBox.h;
+      updateViewBox();
+    });
+
+    const labelModeText = () =>
+      graphLabelMode === 'all' ? 'Labels: All' : graphLabelMode === 'off' ? 'Labels: Off' : 'Labels: Hubs';
+    const btnToggleLabels = el(
+      'button',
+      {
+        type: 'button',
+        className: 'graph-toolbar-btn' + (graphLabelMode === 'all' ? ' active' : ''),
+        title: 'Cycle labels: Hubs -> All -> Off'
+      },
+      labelModeText()
+    );
+    btnToggleLabels.addEventListener('click', () => {
+      graphLabelMode = graphLabelMode === 'hubs' ? 'all' : graphLabelMode === 'all' ? 'off' : 'hubs';
+      svg.classList.toggle('show-all-labels', graphLabelMode === 'all');
+      svg.classList.toggle('hide-all-labels', graphLabelMode === 'off');
+      btnToggleLabels.classList.toggle('active', graphLabelMode === 'all');
+      btnToggleLabels.textContent = labelModeText();
+    });
+
+    const btnToggleSessions = el(
+      'button',
+      {
+        type: 'button',
+        className: 'graph-toolbar-btn' + (graphShowSessions ? ' active' : ''),
+        title: 'Show or hide agent session nodes'
+      },
+      graphShowSessions ? 'Sessions: On' : 'Sessions: Off'
+    );
+    btnToggleSessions.addEventListener('click', () => {
+      graphShowSessions = !graphShowSessions;
+      if (rawGraphData) renderGraphSnapshot(rawGraphData, false);
+    });
+
+    const btnToggleEntities = el(
+      'button',
+      {
+        type: 'button',
+        className: 'graph-toolbar-btn' + (graphShowEntities ? ' active' : ''),
+        title: 'Show or hide extracted entity nodes'
+      },
+      graphShowEntities ? 'Entities: On' : 'Entities: Off'
+    );
+    btnToggleEntities.addEventListener('click', () => {
+      graphShowEntities = !graphShowEntities;
+      if (rawGraphData) renderGraphSnapshot(rawGraphData, false);
+    });
+
+    const btnToggleRawObs = el(
+      'button',
+      {
+        type: 'button',
+        className: 'graph-toolbar-btn' + (graphShowRawObservations ? ' active' : ''),
+        title: 'Show or hide raw observation (tool_call) nodes'
+      },
+      graphShowRawObservations ? 'Raw obs: On' : 'Raw obs: Off'
+    );
+    btnToggleRawObs.addEventListener('click', () => {
+      graphShowRawObservations = !graphShowRawObservations;
+      if (rawGraphData) {
+        renderGraphSnapshot(rawGraphData, false);
+      }
+    });
+
+    const btnToggleHistory = el(
+      'button',
+      {
+        type: 'button',
+        className: 'graph-toolbar-btn' + (graphShowHistory ? ' active' : ''),
+        title: 'Show or hide superseded historical note versions'
+      },
+      graphShowHistory ? 'History: On' : 'History: Off'
+    );
+    btnToggleHistory.addEventListener('click', () => {
+      graphShowHistory = !graphShowHistory;
+      if (rawGraphData) {
+        renderGraphSnapshot(rawGraphData, false);
+      }
+    });
+
+    // Cascading Neural Pulse Animation Controller
+    const rootProjectPulseIds = nodes
+      .filter((n) => n.type === 'project' && !(n.project_id || '').includes('/') && pulseAdj.has(n.id))
+      .map((n) => n.id);
+    const pulseSeedIds = rootProjectPulseIds.length > 0
+      ? rootProjectPulseIds
+      : nodes.filter((n) => n.type === 'project' && pulseAdj.has(n.id)).map((n) => n.id);
+    if (pulseSeedIds.length === 0) {
+      pulseAdj.forEach((_list, nid) => {
+        if (pulseSeedIds.length < 6) pulseSeedIds.push(nid);
+      });
+    }
+
+    const activePulses = [];
+    const activeRipples = [];
+    const clearPulses = () => {
+      stopGraphPulseAnim();
+      activePulses.length = 0;
+      activeRipples.length = 0;
+      pulseLayer.replaceChildren();
+    };
+
+    const spawnCascadePulseFrom = (startId, now, style) => {
+      const firstChoices = pulseAdj.get(startId);
+      if (!firstChoices || firstChoices.length === 0) return;
+
+      // Build a random non-backtracking walk starting from startId
+      const hops = [];
+      const visited = new Set([startId]);
+      let curId = startId;
+      const maxHops = 6;
+      for (let step = 0; step < maxHops; step++) {
+        const choices = (pulseAdj.get(curId) || []).filter((c) => !visited.has(c.to));
+        if (choices.length === 0) break;
+        const pick = choices[Math.floor(Math.random() * choices.length)];
+        hops.push(pick);
+        visited.add(pick.to);
+        curId = pick.to;
+      }
+      if (hops.length === 0) return;
+
+      const isBlue = style === 'blue';
+      const gPulse = document.createElementNS(SVG_NS, 'g');
+      const halo = document.createElementNS(SVG_NS, 'circle');
+      halo.setAttribute('r', isBlue ? '7.5' : '5.5');
+      halo.setAttribute('fill', isBlue ? 'url(#neuronAuraBlue)' : 'url(#neuronAuraGold)');
+      const spark = document.createElementNS(SVG_NS, 'circle');
+      spark.setAttribute('r', isBlue ? '2.5' : '2.0');
+      spark.setAttribute('fill', isBlue ? '#DBEAFE' : '#FEF3C7');
+      gPulse.appendChild(halo);
+      gPulse.appendChild(spark);
+      pulseLayer.appendChild(gPulse);
+
+      activePulses.push({
+        el: gPulse,
+        halo,
+        spark,
+        hops,
+        hopIdx: 0,
+        hopStart: now,
+        hopDuration: (isBlue ? 290 : 360) + Math.random() * 120
+      });
+    };
+
+    const spawnLandingRipple = (nodeId, now) => {
+      const p = positions.get(nodeId);
+      if (!p) return;
+      const ring = document.createElementNS(SVG_NS, 'circle');
+      ring.setAttribute('cx', p.x.toFixed(1));
+      ring.setAttribute('cy', p.y.toFixed(1));
+      ring.setAttribute('r', '4');
+      ring.setAttribute('fill', 'none');
+      ring.setAttribute('stroke', '#60A5FA');
+      ring.setAttribute('stroke-width', '1.6');
+      pulseLayer.appendChild(ring);
+      activeRipples.push({ el: ring, start: now, duration: 650, maxR: Math.max(18, (radiusMap.get(nodeId) || 8) * 1.4) });
+    };
+
+    const spawnCascadePulse = (now) => {
+      if (pulseSeedIds.length === 0) return;
+      const startId = pulseSeedIds[Math.floor(Math.random() * pulseSeedIds.length)];
+      spawnCascadePulseFrom(startId, now, 'gold');
+    };
+
+    const resolveLiveLandingNode = (ev) => {
+      if (!ev || typeof ev !== 'object') return null;
+      if (ev.record_id && positions.has(ev.record_id)) return ev.record_id;
+      if (typeof ev.project_id === 'string' && ev.project_id.trim()) {
+        let cur = ev.project_id.trim();
+        while (cur) {
+          const pid = 'project:' + cur;
+          if (positions.has(pid)) return pid;
+          const idx = cur.lastIndexOf('/');
+          if (idx <= 0) break;
+          cur = cur.slice(0, idx);
+        }
+      }
+      return null;
+    };
+
+    const startGraphPulseAnim = () => {
+      clearPulses();
+      if (!graphPulseAnim) return;
+      triggerGraphLivePulse = (ev) => {
+        if (!graphPulseAnim || !svg.isConnected) return;
+        const landingId = resolveLiveLandingNode(ev);
+        if (!landingId) return;
+        const now = performance.now();
+        spawnLandingRipple(landingId, now);
+        if (activePulses.length < 10) {
+          spawnCascadePulseFrom(landingId, now, 'blue');
+        }
+      };
+      let lastSpawn = 0;
+      const tick = (now) => {
+        if (!graphPulseAnim || !svg.isConnected) {
+          clearPulses();
+          return;
+        }
+        if (pulseSeedIds.length > 0 && activePulses.length < 4 && now - lastSpawn > 700) {
+          spawnCascadePulse(now);
+          lastSpawn = now;
+        }
+        for (let i = activeRipples.length - 1; i >= 0; i--) {
+          const rp = activeRipples[i];
+          const t = (now - rp.start) / rp.duration;
+          if (t >= 1) {
+            rp.el.remove();
+            activeRipples.splice(i, 1);
+            continue;
+          }
+          rp.el.setAttribute('r', (4 + t * rp.maxR).toFixed(1));
+          rp.el.setAttribute('opacity', ((1 - t) * 0.85).toFixed(2));
+        }
+        for (let i = activePulses.length - 1; i >= 0; i--) {
+          const p = activePulses[i];
+          const t = (now - p.hopStart) / p.hopDuration;
+          if (t >= 1) {
+            p.hopIdx++;
+            if (p.hopIdx >= p.hops.length) {
+              p.el.remove();
+              activePulses.splice(i, 1);
+              continue;
+            }
+            p.hopStart = now;
+            p.hopDuration = 300 + Math.random() * 120;
+            continue;
+          }
+          const h = p.hops[p.hopIdx];
+          const u = 1 - t;
+          const x = u * u * h.p0x + 2 * u * t * h.qx + t * t * h.p1x;
+          const y = u * u * h.p0y + 2 * u * t * h.qy + t * t * h.p1y;
+          p.halo.setAttribute('cx', x.toFixed(1));
+          p.halo.setAttribute('cy', y.toFixed(1));
+          p.spark.setAttribute('cx', x.toFixed(1));
+          p.spark.setAttribute('cy', y.toFixed(1));
+          // Fade gently in at start of cascade and out at final hop
+          let op = 0.92;
+          if (p.hopIdx === 0 && t < 0.2) op = (t / 0.2) * 0.92;
+          else if (p.hopIdx === p.hops.length - 1 && t > 0.7) op = ((1 - t) / 0.3) * 0.92;
+          p.el.setAttribute('opacity', op.toFixed(2));
+        }
+        graphPulseRafId = requestAnimationFrame(tick);
+      };
+      graphPulseRafId = requestAnimationFrame(tick);
+    };
+
+    const btnTogglePulses = el(
+      'button',
+      {
+        type: 'button',
+        className: 'graph-toolbar-btn' + (graphPulseAnim ? ' active' : ''),
+        title: 'Toggle cascading neural pulse animation'
+      },
+      graphPulseAnim ? 'Pulses: On' : 'Pulses: Off'
+    );
+    btnTogglePulses.addEventListener('click', () => {
+      graphPulseAnim = !graphPulseAnim;
+      btnTogglePulses.classList.toggle('active', graphPulseAnim);
+      btnTogglePulses.textContent = graphPulseAnim ? 'Pulses: On' : 'Pulses: Off';
+      if (graphPulseAnim) startGraphPulseAnim();
+      else clearPulses();
+    });
+
+    if (graphPulseAnim) {
+      startGraphPulseAnim();
+    }
+
+    const btnToolbarFullscreen = el(
+      'button',
+      {
+        id: 'btnGraphToolbarFullscreen',
+        type: 'button',
+        className: 'graph-toolbar-btn' + (graphFullscreen ? ' active' : ''),
+        title: 'Expand graph to fill browser window (Esc to exit)'
+      },
+      graphFullscreen ? 'Exit' : 'Expand'
+    );
+    btnToolbarFullscreen.addEventListener('click', () => {
+      setGraphFullscreen(!graphFullscreen);
+    });
+
+    const toolbar = el(
+      'div',
+      { className: 'graph-toolbar-overlay', role: 'toolbar', 'aria-label': 'Graph view controls' },
+      btnZoomIn,
+      btnZoomOut,
+      btnFit,
+      btnToggleLabels,
+      btnToggleSessions,
+      btnToggleEntities,
+      btnToggleRawObs,
+      btnToggleHistory,
+      btnTogglePulses,
+      btnToolbarFullscreen
+    );
+
+    canvasWrap.appendChild(toolbar);
     canvasWrap.appendChild(svg);
+
+    if (selectedGraphNodeId) {
+      applyGraphFocusHighlight(selectedGraphNodeId);
+    }
   }
 
   function selectGraphNode(nodeId) {
@@ -6633,6 +8330,7 @@ export const dashboardJs = `
         g.classList.remove('selected');
       }
     });
+    applyGraphFocusHighlight(nodeId);
 
     if (!graphData || !Array.isArray(graphData.nodes)) return;
     const node = graphData.nodes.find((n) => n.id === nodeId);
@@ -7082,14 +8780,18 @@ export const dashboardJs = `
         }
       },
       {
+        id: 'generate-api-key',
+        label: isBootstrapRequired ? 'Claim First API Key' : 'Generate API Key',
+        keywords: 'api key generate create claim token auth',
+        shortcut: '⌘⇧K',
+        run: () => runGenerateApiKey()
+      },
+      {
         id: 'drain-embed',
         label: 'Drain Embed Queue',
         keywords: 'drain embed queue qdrant vectors',
         shortcut: '⌘E',
-        run: () => {
-          const btn = document.getElementById('btnDrainEmbed');
-          if (btn) btn.click();
-        }
+        run: () => runDrainEmbedQueue()
       },
       {
         id: 'refresh-stats',
@@ -7106,10 +8808,7 @@ export const dashboardJs = `
         label: 'Run Retention Cleanup',
         keywords: 'cleanup retention archive purge',
         shortcut: '⌘⇧C',
-        run: () => {
-          const btn = document.getElementById('btnCleanup');
-          if (btn) btn.click();
-        }
+        run: () => runRetentionCleanup()
       },
       {
         id: 'create-note',
@@ -7523,33 +9222,62 @@ export const dashboardJs = `
     }
 
     const apiKeyInput = document.getElementById('inputDashboardApiKey');
+    const btnClaim = document.getElementById('btnLoginClaimKey');
+    if (btnClaim) {
+      btnClaim.addEventListener('click', () => runGenerateApiKey());
+    }
+
     if (apiKeyInput) {
+      const btnSubmitLogin = document.getElementById('btnSubmitApiKey');
       const handleKeyUpdate = async () => {
         const val = apiKeyInput.value.trim();
-        if (val) {
-          try {
-            const resp = await apiFetch('/dashboard/api/session', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ key: val })
-            });
-            if (resp.ok) {
-              const data = await resp.json();
-              inMemoryApiKey = val;
-              isSessionAuthenticated = true;
-              sessionKeyName = data.name || 'Active';
-              isBootstrapRequired = false;
-              apiKeyInput.value = '';
-              updateAuthStatusUI();
-              connectLiveFeed();
-              showToast('Authenticated as ' + sessionKeyName + '.', 'emerald', 3000);
-              fetchStats();
-              refreshActiveTab();
-            } else {
-              showToast('Invalid or expired API key', 'rose', 3500);
+        if (!val) {
+          setLoginError('Enter an API key to sign in.');
+          apiKeyInput.focus();
+          return;
+        }
+        setLoginError('');
+        if (btnSubmitLogin) {
+          btnSubmitLogin.disabled = true;
+          setButtonLabel(btnSubmitLogin, 'Signing in...');
+        }
+        try {
+          const resp = await apiFetch('/dashboard/api/session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key: val })
+          });
+          if (resp.ok) {
+            const data = await resp.json();
+            inMemoryApiKey = val;
+            isSessionAuthenticated = true;
+            sessionKeyName = data.name || 'Active';
+            isBootstrapRequired = false;
+            apiKeyInput.value = '';
+            setLoginError('');
+            updateAuthStatusUI();
+            connectLiveFeed();
+            showToast('Authenticated as ' + sessionKeyName + '.', 'emerald', 3000);
+            fetchStats();
+            refreshActiveTab();
+          } else {
+            let errMsg = 'Invalid or expired API key.';
+            try {
+              const errData = await resp.json();
+              if (errData && errData.error && errData.error.message) {
+                errMsg = errData.error.message;
+              }
+            } catch {
+              errMsg = 'Sign-in failed (HTTP ' + resp.status + ').';
             }
-          } catch (err) {
-            showToast('Authentication error: ' + err.message, 'rose', 3500);
+            setLoginError(errMsg);
+          }
+        } catch (err) {
+          setLoginError('Authentication error: ' + err.message);
+        } finally {
+          if (btnSubmitLogin) {
+            btnSubmitLogin.disabled = false;
+            setButtonLabel(btnSubmitLogin, 'Log In');
           }
         }
       };
@@ -7561,29 +9289,126 @@ export const dashboardJs = `
           handleKeyUpdate();
         });
       }
-
-      apiKeyInput.addEventListener('input', (e) => {
-        const val = (e.target && e.target.value) ? e.target.value.trim() : '';
-        if (val && val !== inMemoryApiKey) {
-          inMemoryApiKey = val;
-        }
-      });
-      apiKeyInput.addEventListener('change', handleKeyUpdate);
-      apiKeyInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-          handleKeyUpdate();
-        }
-      });
     }
 
-    initLiveFeed();
-    checkAuthStatus();
-    fetchStats();
+  function initSidebarToggle() {
+    const shell = document.getElementById('appShell');
+    const toggleBtn = document.getElementById('btnToggleSidebar');
+    const backdrop = document.getElementById('sidebarBackdrop');
+    if (!shell || !toggleBtn) return;
 
-    // Idle pre-rendering of likely next tabs
+    const isMobileViewport = () => window.innerWidth <= 768;
+
+    const setDesktopCollapsed = (collapsed) => {
+      shell.classList.toggle('sidebar-collapsed', collapsed);
+      toggleBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    };
+
+    const setMobileDrawer = (open) => {
+      shell.classList.toggle('mobile-drawer-open', open);
+      if (backdrop) backdrop.classList.toggle('visible', open);
+      toggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    };
+
+    if (isMobileViewport()) {
+      setMobileDrawer(false);
+    } else if (window.innerWidth < 1024) {
+      setDesktopCollapsed(true);
+    }
+
+    toggleBtn.addEventListener('click', () => {
+      if (isMobileViewport()) {
+        setMobileDrawer(!shell.classList.contains('mobile-drawer-open'));
+      } else {
+        setDesktopCollapsed(!shell.classList.contains('sidebar-collapsed'));
+      }
+    });
+
+    if (backdrop) {
+      backdrop.addEventListener('click', () => setMobileDrawer(false));
+    }
+
+    document.querySelectorAll('#appSidebar .nav-tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (isMobileViewport()) {
+          setMobileDrawer(false);
+        }
+      });
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && shell.classList.contains('mobile-drawer-open')) {
+        setMobileDrawer(false);
+        toggleBtn.focus();
+        return;
+      }
+      if (e.key !== '[' || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      if (isMobileViewport()) {
+        setMobileDrawer(!shell.classList.contains('mobile-drawer-open'));
+      } else {
+        setDesktopCollapsed(!shell.classList.contains('sidebar-collapsed'));
+      }
+    });
+  }
+
+  function initOverviewAccordions() {
+    const group = document.getElementById('overviewDiagnosticsAccordion');
+    const toggleAllBtn = document.getElementById('btnToggleAllOverviewAccordions');
+    if (!group || !toggleAllBtn) return;
+
+    const getItems = () => Array.from(group.querySelectorAll(':scope > details'));
+    const syncToggleButton = () => {
+      const items = getItems();
+      const allOpen = items.length > 0 && items.every((d) => d.open);
+      toggleAllBtn.setAttribute('aria-expanded', allOpen ? 'true' : 'false');
+      setButtonLabel(toggleAllBtn, allOpen ? 'Collapse all' : 'Expand all');
+    };
+
+    toggleAllBtn.addEventListener('click', () => {
+      const expand = toggleAllBtn.getAttribute('aria-expanded') !== 'true';
+      for (const details of getItems()) {
+        details.open = expand;
+      }
+      syncToggleButton();
+    });
+
+    group.addEventListener(
+      'toggle',
+      (event) => {
+        if (event.target && event.target.matches('details.accordion-card')) {
+          syncToggleButton();
+        }
+      },
+      { capture: true }
+    );
+  }
+
+    initSidebarToggle();
+    initOverviewAccordions();
+    initLiveFeed();
+    const initialTab = getTabFromHash();
+    if (initialTab && initialTab !== 'overview') {
+      switchTab(initialTab, false);
+    }
+    checkAuthStatus();
+
+    // Idle pre-rendering of likely next tabs (only once authenticated)
     setTimeout(() => {
-      prerenderTab('notes');
-      prerenderTab('shortTerm');
+      if (isSessionAuthenticated || inMemoryApiKey || !authRequiredFlag) {
+        prerenderTab('notes');
+        prerenderTab('shortTerm');
+      }
     }, 1200);
 
     // Global click listener to close open dropdowns and live-feed info popover when clicking outside

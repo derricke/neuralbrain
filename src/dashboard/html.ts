@@ -28,7 +28,69 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
   <link rel="stylesheet" href="/dashboard/styles.css">
   <script src="/dashboard/app.js" defer></script>
 </head>
-<body class="full-height-section">
+<body class="full-height-section auth-checking">
+  <!-- Initial Auth Check Loading Screen (Shown until /dashboard/api/auth-status resolves) -->
+  <section id="authLoadingScreen" class="auth-loading-screen" role="status" aria-live="polite" aria-label="Checking session">
+    <div class="auth-loading-card">
+      <div class="login-brand">
+        <div class="brand-logo" aria-hidden="true">B</div>
+        <div>
+          <h1 class="login-title">neuralbrain <span class="badge badge-subtle badge-mono">v${safeVersion}</span></h1>
+          <p class="login-subtitle">Memory for agents that holds up</p>
+        </div>
+      </div>
+      <div class="auth-loading-status">
+        <span class="auth-loading-spinner" aria-hidden="true"></span>
+        <span>Checking session...</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Dedicated Login Screen (Shown when auth is required and session is unauthenticated) -->
+  <section id="loginScreen" class="login-screen" aria-label="Operator Sign In">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-logo" aria-hidden="true">B</div>
+        <div>
+          <h1 class="login-title">neuralbrain <span class="badge badge-subtle badge-mono">v${safeVersion}</span></h1>
+          <p class="login-subtitle">Memory for agents that holds up</p>
+        </div>
+      </div>
+
+      <p id="loginPromptText" class="login-helper">Enter your operator API key to access the dashboard.</p>
+
+      <form id="formDashboardApiKey" class="login-form" autocomplete="off">
+        <input type="text" name="username" class="sr-only" tabindex="-1" autocomplete="username">
+        <label for="inputDashboardApiKey" class="login-label">Operator API Key</label>
+        <input id="inputDashboardApiKey" type="password" class="form-input login-input" placeholder="Paste API key..." aria-label="API Key" autocomplete="current-password" title="Bearer token for operator requests">
+        <button id="btnSubmitApiKey" type="submit" class="btn btn-primary login-submit-btn" title="Authenticate with API key">
+          <span class="icon-swap-slot icon-swap-in">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+              <path d="m21 2-9.6 9.6"></path>
+              <circle cx="7.5" cy="15.5" r="5.5"></circle>
+              <path d="m15.5 7.5 3 3L22 7l-3-3"></path>
+            </svg>
+          </span>
+          <span class="btn-label">Log In</span>
+        </button>
+        <button id="btnLoginClaimKey" type="button" class="btn btn-primary login-submit-btn hidden" title="Initial Setup: Claim initial operator API key">
+          <span class="btn-label">Claim First API Key</span>
+        </button>
+      </form>
+
+      <div id="otpVerifyContainer" class="otp-input-group hidden" aria-label="One-time verification code">
+        <input id="otpPrimaryInput" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" class="otp-digit-input" aria-label="OTP digit 1" placeholder="•">
+        <input type="text" inputmode="numeric" maxlength="1" class="otp-digit-input" aria-label="OTP digit 2" placeholder="•">
+        <input type="text" inputmode="numeric" maxlength="1" class="otp-digit-input" aria-label="OTP digit 3" placeholder="•">
+        <input type="text" inputmode="numeric" maxlength="1" class="otp-digit-input" aria-label="OTP digit 4" placeholder="•">
+        <input type="text" inputmode="numeric" maxlength="1" class="otp-digit-input" aria-label="OTP digit 5" placeholder="•">
+        <input type="text" inputmode="numeric" maxlength="1" class="otp-digit-input" aria-label="OTP digit 6" placeholder="•">
+      </div>
+
+      <p id="loginErrorText" class="login-error hidden" role="alert"></p>
+    </div>
+  </section>
+
   <!-- Loud Mismatch Banner (Active when store_meta mismatches config) -->
   <div id="mismatchBanner" class="warning-banner">
     <div class="warning-banner-text">
@@ -55,10 +117,16 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
     </button>
   </div>
 
-  <!-- Header & Operator Toolbar -->
-  <header class="app-header">
+  <!-- Top Status & Utility Bar (Single Compact Row) -->
+  <header class="app-header" aria-label="System Status Bar">
     <div class="header-inner">
       <div class="brand-section">
+        <button id="btnToggleSidebar" type="button" class="sidebar-toggle-btn" aria-label="Toggle navigation sidebar" aria-expanded="true" aria-controls="appSidebar" title="Collapse or expand navigation ([)">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+            <line x1="9" y1="3" x2="9" y2="21"></line>
+          </svg>
+        </button>
         <div class="brand-logo" aria-hidden="true">B</div>
         <div class="brand-info">
           <span class="brand-title balanced-headline">
@@ -70,7 +138,6 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
             neuralbrain
             <span id="versionBadge" class="badge badge-subtle badge-mono" title="neuralbrain version">v${safeVersion}</span>
           </span>
-          <span class="brand-subtitle">Memory for agents that holds up · Layered and recalled when it counts</span>
         </div>
       </div>
 
@@ -88,50 +155,36 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
         <div id="reembedBadge" class="badge badge-subtle badge-mono hidden">
           <span id="reembedText">REEMBED: idle</span>
         </div>
+        <div id="authSessionBadge" class="badge badge-emerald badge-mono hidden" title="Active authenticated operator session">
+          <span class="badge-dot"></span>
+          <span id="authSessionText">KEY: Active</span>
+        </div>
       </div>
 
-      <div class="header-actions">
-        <button id="btnCommandMenu" type="button" class="btn" title="Open Command Menu (⌘K / Ctrl+K)">
+      <div class="nav-bar-actions">
+        <button id="btnRefresh" type="button" class="btn" aria-label="Refresh telemetry" title="Refresh all telemetry and counts">
+          <span class="icon-swap-slot icon-swap-in">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+              <path d="M21 3v6h-6"></path>
+            </svg>
+          </span>
+          <span class="btn-label nav-action-label">Refresh</span>
+        </button>
+
+        <button id="btnCommandMenu" type="button" class="btn" aria-label="Open Actions Menu" title="Open Command Menu (⌘K / Ctrl+K)">
           <span class="icon-swap-slot icon-swap-in">
             <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
               <circle cx="11" cy="11" r="8"></circle>
               <path d="m21 21-4.3-4.3"></path>
             </svg>
           </span>
-          <span class="btn-label">Actions</span>
+          <span class="btn-label nav-action-label">Actions</span>
           <kbd class="shortcut-hint">⌘K</kbd>
         </button>
 
-        <form id="formDashboardApiKey" class="header-auth-form" autocomplete="off">
-          <input type="text" name="username" class="sr-only" tabindex="-1" autocomplete="username">
-          <input id="inputDashboardApiKey" type="password" class="form-input input-api-key" placeholder="Paste API Key..." aria-label="API Key" autocomplete="current-password" title="Bearer token for operator requests">
-          <button id="btnSubmitApiKey" type="submit" class="btn btn-primary" title="Authenticate with API key">
-            <span class="icon-swap-slot icon-swap-in">
-              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-                <path d="m21 2-9.6 9.6"></path>
-                <circle cx="7.5" cy="15.5" r="5.5"></circle>
-                <path d="m15.5 7.5 3 3L22 7l-3-3"></path>
-              </svg>
-            </span>
-            <span class="btn-label">Apply</span>
-          </button>
-        </form>
-
-        <div id="otpVerifyContainer" class="otp-input-group hidden" aria-label="One-time verification code">
-          <input id="otpPrimaryInput" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" class="otp-digit-input" aria-label="OTP digit 1" placeholder="•">
-          <input type="text" inputmode="numeric" maxlength="1" class="otp-digit-input" aria-label="OTP digit 2" placeholder="•">
-          <input type="text" inputmode="numeric" maxlength="1" class="otp-digit-input" aria-label="OTP digit 3" placeholder="•">
-          <input type="text" inputmode="numeric" maxlength="1" class="otp-digit-input" aria-label="OTP digit 4" placeholder="•">
-          <input type="text" inputmode="numeric" maxlength="1" class="otp-digit-input" aria-label="OTP digit 5" placeholder="•">
-          <input type="text" inputmode="numeric" maxlength="1" class="otp-digit-input" aria-label="OTP digit 6" placeholder="•">
-        </div>
-
         <div id="authSessionCluster" class="auth-session-cluster hidden">
-          <div id="authSessionBadge" class="badge badge-emerald badge-mono" title="Active authenticated operator session">
-            <span class="badge-dot"></span>
-            <span id="authSessionText">KEY: Active</span>
-          </div>
-          <button id="btnLogoutApiKey" type="button" class="btn" title="Log out of dashboard session">
+          <button id="btnLogoutApiKey" type="button" class="btn" aria-label="Log Out" title="Log out of dashboard session">
             <span class="icon-swap-slot icon-swap-in">
               <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
                 <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
@@ -139,220 +192,132 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
                 <line x1="21" y1="12" x2="9" y2="12"></line>
               </svg>
             </span>
-            <span class="btn-label">Log Out</span>
+            <span class="btn-label nav-action-label">Log Out</span>
           </button>
         </div>
-        <button id="btnGenerateApiKey" type="button" class="btn" title="Generate and manage client API keys for agents">
-          <span class="icon-swap-slot icon-swap-in">
-            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-              <circle cx="7.5" cy="15.5" r="4.5"></circle>
-              <path d="m21 2-9.6 9.6"></path>
-              <path d="m15.5 7.5 3 3L22 7l-3-3"></path>
-            </svg>
-          </span>
-          <span class="btn-label">+ Generate API Key</span>
-        </button>
-        <button id="btnDrainEmbed" type="button" class="btn" title="Drain pending live embeddings into Qdrant">
-          <span class="icon-swap-slot icon-swap-in">
-            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-              <path d="M12 3v12"></path>
-              <path d="m7 10 5 5 5-5"></path>
-              <path d="M5 21h14"></path>
-            </svg>
-          </span>
-          <span class="btn-label">Drain Embed Queue</span>
-        </button>
-        <button id="btnCleanup" type="button" class="btn" title="Run 30-day archive and 90-day delete retention pass">
-          <span class="icon-swap-slot icon-swap-in">
-            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-              <polyline points="3 6 5 6 21 6"></polyline>
-              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-            </svg>
-          </span>
-          <span class="btn-label">Run Retention Cleanup</span>
-        </button>
-        <button id="btnRefresh" type="button" class="btn" title="Refresh all telemetry and counts">
-          <span class="icon-swap-slot icon-swap-in">
-            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-              <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
-              <path d="M21 3v6h-6"></path>
-            </svg>
-          </span>
-          <span class="btn-label">Refresh Data</span>
-        </button>
       </div>
     </div>
   </header>
 
-  <!-- Navigation Tabs Bar -->
-  <nav class="nav-tabs-bar" aria-label="Dashboard Sections">
-    <div class="nav-tabs-container" role="tablist" aria-label="Dashboard Sections">
-      <button id="tabBtnOverview" type="button" role="tab" aria-selected="true" aria-controls="paneOverview" class="nav-tab-btn active" data-tab="overview" title="Overview & Memory Layers (⌘1)">
-        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-          <rect x="3" y="3" width="7" height="9" rx="1"></rect>
-          <rect x="14" y="3" width="7" height="5" rx="1"></rect>
-          <rect x="14" y="12" width="7" height="9" rx="1"></rect>
-          <rect x="3" y="16" width="7" height="5" rx="1"></rect>
-        </svg>
-        <span>Overview</span>
-      </button>
-      <button id="tabBtnNotes" type="button" role="tab" aria-selected="false" aria-controls="paneNotes" class="nav-tab-btn" data-tab="notes" title="Notes Explorer & Repair Queue (⌘2)">
-        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-          <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
-          <polyline points="10 2 10 10 13 7 16 10 16 2"></polyline>
-        </svg>
-        <span>Long Term</span>
-        <span id="repairQueueBadge" class="tab-badge">0</span>
-      </button>
-      <button id="tabBtnShortTerm" type="button" role="tab" aria-selected="false" aria-controls="paneShortTerm" class="nav-tab-btn" data-tab="shortTerm" title="Active Sessions & Next Actions (⌘3)">
-        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-          <circle cx="12" cy="12" r="10"></circle>
-          <polyline points="12 6 12 12 16 14"></polyline>
-        </svg>
-        <span>Short Term</span>
-      </button>
-      <button id="tabBtnTrajectories" type="button" role="tab" aria-selected="false" aria-controls="paneTrajectories" class="nav-tab-btn" data-tab="trajectories" title="Trajectories, Observations, Summaries & Session Replay (⌘4)">
-        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-          <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
-        </svg>
-        <span>Observations</span>
-      </button>
-      <button id="tabBtnGraph" type="button" role="tab" aria-selected="false" aria-controls="paneGraph" class="nav-tab-btn" data-tab="graph" title="Knowledge Graph Explorer (⌘5)">
-        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-          <circle cx="18" cy="5" r="3"></circle>
-          <circle cx="6" cy="12" r="3"></circle>
-          <circle cx="18" cy="19" r="3"></circle>
-          <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line>
-          <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
-        </svg>
-        <span>Graph</span>
-      </button>
-      <button id="tabBtnSearch" type="button" role="tab" aria-selected="false" aria-controls="paneSearch" class="nav-tab-btn" data-tab="search" title="Hybrid Search & Push Injection (⌘6)">
-        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-          <circle cx="11" cy="11" r="8"></circle>
-          <path d="m21 21-4.3-4.3"></path>
-        </svg>
-        <span>Search &amp; Inject</span>
-      </button>
-      <button id="tabBtnConformance" type="button" role="tab" aria-selected="false" aria-controls="paneConformance" class="nav-tab-btn" data-tab="conformance" title="Failure Patterns, Dead Letters & AI Conformance Doctor (⌘7)">
-        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"></path>
-          <path d="m9 12 2 2 4-4"></path>
-        </svg>
-        <span>System &amp; AI</span>
-      </button>
-    </div>
-  </nav>
+  <!-- Mobile Sidebar Backdrop -->
+  <div id="sidebarBackdrop" class="sidebar-backdrop" aria-hidden="true"></div>
 
-  <!-- Main Application Body -->
-  <main class="app-main">
-    <!-- Tab 1: Overview & Memory Layers -->
-    <section id="paneOverview" class="tab-pane active" role="tabpanel" aria-labelledby="tabBtnOverview">
-      <div id="overviewKpiGrid" class="kpi-grid"></div>
+  <!-- App Shell: Collapsible Left Navigation + Main Content -->
+  <div id="appShell" class="app-shell">
+    <aside id="appSidebar" class="app-sidebar" aria-label="Primary Navigation">
+      <nav class="sidebar-nav" aria-label="Dashboard Sections">
+        <div class="nav-tabs-container" role="tablist" aria-label="Dashboard Sections" aria-orientation="vertical">
+          <!-- Group 1: Monitor (Situational awareness & retrieval) -->
+          <div class="sidebar-group">
+            <div class="sidebar-group-label" aria-hidden="true">Monitor</div>
+            <button id="tabBtnOverview" type="button" role="tab" aria-selected="true" aria-current="page" aria-controls="paneOverview" class="nav-tab-btn active" data-tab="overview" title="Overview & Memory Layers (⌘1)">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="9" rx="1"></rect>
+                <rect x="14" y="3" width="7" height="5" rx="1"></rect>
+                <rect x="14" y="12" width="7" height="9" rx="1"></rect>
+                <rect x="3" y="16" width="7" height="5" rx="1"></rect>
+              </svg>
+              <span class="nav-tab-label">Overview</span>
+            </button>
+            <button id="tabBtnSearch" type="button" role="tab" aria-selected="false" aria-controls="paneSearch" class="nav-tab-btn" data-tab="search" title="Hybrid Search & Push Injection (⌘6)">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"></circle>
+                <path d="m21 21-4.3-4.3"></path>
+              </svg>
+              <span class="nav-tab-label">Search &amp; Inject</span>
+            </button>
+          </div>
 
-      <!-- Real-Time Live Feed (SSE) -->
-      <div class="card live-feed-card">
-        <div class="card-header live-feed-header">
-          <div class="live-feed-title-wrap">
-            <h2 class="card-title">
+          <!-- Group 2: Memory Lifecycle (Raw -> Working -> Curated -> Graph) -->
+          <div class="sidebar-group">
+            <div class="sidebar-group-label" aria-hidden="true">Memory</div>
+            <button id="tabBtnTrajectories" type="button" role="tab" aria-selected="false" aria-controls="paneTrajectories" class="nav-tab-btn" data-tab="trajectories" title="Trajectories, Observations, Summaries & Session Replay (⌘4)">
               <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
                 <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
               </svg>
-              LIVE FEED
-            </h2>
-            <button id="btnLiveFeedInfo" type="button" class="live-feed-info-btn" aria-label="About live updates" aria-expanded="false" aria-controls="liveFeedInfoPopover" title="About live updates">?</button>
-            <div id="liveFeedInfoPopover" class="live-feed-popover hidden" role="dialog" aria-labelledby="liveFeedInfoHeading">
-              <div id="liveFeedInfoHeading" class="live-feed-popover-title">Live updates</div>
-              <p class="live-feed-popover-body">The viewer keeps one SSE connection open and updates every page the moment data changes. Nothing is refreshed on a timer.</p>
-            </div>
+              <span class="nav-tab-label">Observations</span>
+            </button>
+            <button id="tabBtnShortTerm" type="button" role="tab" aria-selected="false" aria-controls="paneShortTerm" class="nav-tab-btn" data-tab="shortTerm" title="Active Sessions & Next Actions (⌘3)">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <circle cx="12" cy="12" r="10"></circle>
+                <polyline points="12 6 12 12 16 14"></polyline>
+              </svg>
+              <span class="nav-tab-label">Short Term</span>
+            </button>
+            <button id="tabBtnNotes" type="button" role="tab" aria-selected="false" aria-controls="paneNotes" class="nav-tab-btn" data-tab="notes" title="Notes Explorer & Repair Queue (⌘2)">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
+                <polyline points="10 2 10 10 13 7 16 10 16 2"></polyline>
+              </svg>
+              <span class="nav-tab-label">Long Term</span>
+              <span id="repairQueueBadge" class="tab-badge">0</span>
+            </button>
+            <button id="tabBtnGraph" type="button" role="tab" aria-selected="false" aria-controls="paneGraph" class="nav-tab-btn" data-tab="graph" title="Knowledge Graph Explorer (⌘5)">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <circle cx="18" cy="5" r="3"></circle>
+                <circle cx="6" cy="12" r="3"></circle>
+                <circle cx="18" cy="19" r="3"></circle>
+                <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line>
+                <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
+              </svg>
+              <span class="nav-tab-label">Graph</span>
+            </button>
           </div>
-          <span id="liveFeedStatusBadge" class="badge badge-subtle badge-mono live-feed-status-badge">
-            <span class="badge-dot"></span>
-            LIVE: connecting
-          </span>
-        </div>
-        <div id="liveFeedList" class="live-feed-list" role="log" aria-live="polite"></div>
-      </div>
 
-      <!-- Scope Breakdown (Rule 4 Visualization) -->
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">
+          <!-- Group 3: Operations (Queues, Dead Letters, Failure Patterns, Conformance) -->
+          <div class="sidebar-group">
+            <div class="sidebar-group-label" aria-hidden="true">Operations</div>
+            <button id="tabBtnConformance" type="button" role="tab" aria-selected="false" aria-controls="paneConformance" class="nav-tab-btn" data-tab="conformance" title="Embed Queue, Dead Letters, Failure Patterns & AI Conformance (⌘7)">
               <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
                 <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"></path>
+                <path d="m9 12 2 2 4-4"></path>
               </svg>
-              Scope Separation &amp; Rule 4 Telemetry
-            </h2>
-            <div class="card-subtitle">Explicit scope, never inferred — and "global" is not "unknown"</div>
+              <span class="nav-tab-label">System &amp; AI</span>
+            </button>
           </div>
-          <button id="btnScopeGoRepair" type="button" class="btn">
-            <span class="icon-swap-slot icon-swap-in">
-              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-                <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"></path>
-              </svg>
+        </div>
+      </nav>
+    </aside>
+
+    <!-- Main Application Body -->
+    <main class="app-main">
+    <!-- Tab 1: Overview & Memory Layers -->
+    <section id="paneOverview" class="tab-pane active" role="tabpanel" aria-labelledby="tabBtnOverview">
+      <!-- 2-Column Overview Hero: Live Feed (1/2) + Brain Health & Store Stats (1/2) -->
+      <div class="overview-hero-grid">
+        <!-- Left Column: Real-Time Live Feed (SSE) -->
+        <div class="card live-feed-card">
+          <div class="card-header live-feed-header">
+            <div class="live-feed-title-wrap">
+              <h2 class="card-title overview-panel-kicker">
+                LIVE FEED
+              </h2>
+              <button id="btnLiveFeedInfo" type="button" class="live-feed-info-btn" aria-label="About live updates" aria-expanded="false" aria-controls="liveFeedInfoPopover" title="About live updates">?</button>
+              <div id="liveFeedInfoPopover" class="live-feed-popover hidden" role="dialog" aria-labelledby="liveFeedInfoHeading">
+                <div id="liveFeedInfoHeading" class="live-feed-popover-title">Live updates</div>
+                <p class="live-feed-popover-body">The viewer keeps one SSE connection open and updates every page the moment data changes. Nothing is refreshed on a timer.</p>
+              </div>
+            </div>
+            <span id="liveFeedStatusBadge" class="badge badge-subtle badge-mono live-feed-status-badge">
+              <span class="badge-dot"></span>
+              LIVE: connecting
             </span>
-            <span class="btn-label">Inspect Repair Queue</span>
-          </button>
-        </div>
-        <div class="scope-bar-container">
-          <div id="scopeProgressBar" class="scope-bar"></div>
-          <div class="scope-legend">
-            <div class="scope-legend-item">
-              <span class="badge-dot dot-emerald"></span>
-              <span>Project Scoped (<strong id="legendCountProject" class="tabular-nums">0</strong>)</span>
-            </div>
-            <div class="scope-legend-item">
-              <span class="badge-dot dot-cyan"></span>
-              <span>Global Scoped (<strong id="legendCountGlobal" class="tabular-nums">0</strong>)</span>
-            </div>
-            <div class="scope-legend-item">
-              <span class="badge-dot dot-rose"></span>
-              <span>Unknown Scoped — Repair Queue (<strong id="legendCountUnknown" class="tabular-nums">0</strong>)</span>
-            </div>
           </div>
+          <div class="live-feed-filter-wrap">
+            <svg class="icon-svg live-feed-filter-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"></circle>
+              <path d="m21 21-4.3-4.3"></path>
+            </svg>
+            <input id="liveFeedFilterInput" type="search" class="form-input live-feed-filter-input" placeholder="Filter by event, project, message..." aria-label="Filter live feed events" autocomplete="off">
+          </div>
+          <div id="liveFeedList" class="live-feed-list" role="log" aria-live="polite"></div>
         </div>
+
+        <!-- Right Column: Brain Health Score & Compact Store Stats -->
+        <div id="overviewKpiGrid" class="card health-score-card" aria-label="Brain Health Score and Store Telemetry"></div>
       </div>
 
-      <!-- Type Taxonomy Distribution & Spool Telemetry -->
-      <div class="telemetry-grid">
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-                  <line x1="18" y1="20" x2="18" y2="10"></line>
-                  <line x1="12" y1="20" x2="12" y2="4"></line>
-                  <line x1="6" y1="20" x2="6" y2="14"></line>
-                </svg>
-                Note Type Distribution
-              </h2>
-              <div class="card-subtitle">Taxonomy from live memory corpus</div>
-            </div>
-          </div>
-          <div id="typeDistributionContainer"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-                  <line x1="22" y1="12" x2="2" y2="12"></line>
-                  <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path>
-                  <line x1="6" y1="16" x2="6.01" y2="16"></line>
-                  <line x1="10" y1="16" x2="10.01" y2="16"></line>
-                </svg>
-                Client Spool Telemetry
-              </h2>
-              <div class="card-subtitle">Local JSONL fallback buffer on transport failure</div>
-            </div>
-          </div>
-          <div id="spoolStatsContainer"></div>
-        </div>
-      </div>
-
-      <!-- Projects Directory Table -->
+      <!-- Secondary Tier: Projects Breakdown (Actionable Directory) -->
       <div class="card">
         <div class="card-header">
           <div>
@@ -360,13 +325,85 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
               <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
                 <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"></path>
               </svg>
-              Discovered Projects Breakdown
+              Projects Breakdown
             </h2>
-            <div class="card-subtitle">Multi-tenant memory layers partitioned across notes, trajectories, and observations</div>
+            <div class="card-subtitle">Memory layers partitioned by project across notes, trajectories, and observations</div>
           </div>
         </div>
         <div id="projectsTableContainer" class="table-responsive"></div>
       </div>
+
+      <!-- Tertiary Tier: Diagnostic & Distribution Accordions (Closed by Default) -->
+      <section id="overviewDiagnosticsAccordion" class="accordion-group" aria-labelledby="overviewDiagnosticsHeading">
+        <div class="accordion-group-header">
+          <h2 id="overviewDiagnosticsHeading" class="overview-panel-kicker">Store Diagnostics &amp; Distributions</h2>
+          <button id="btnToggleAllOverviewAccordions" type="button" class="btn accordion-toggle-all-btn" aria-expanded="false">
+            <span class="btn-label">Expand all</span>
+          </button>
+        </div>
+
+        <details class="accordion-card">
+          <summary class="accordion-summary">
+            <span class="accordion-summary-main">
+              <span class="accordion-summary-title">Scope Separation &amp; Rule 4 Telemetry</span>
+              <span class="accordion-summary-desc">Explicit scope, never inferred — project, global, and unknown repair queue</span>
+            </span>
+          </summary>
+          <div class="accordion-body">
+            <div class="accordion-body-toolbar">
+              <button id="btnScopeGoRepair" type="button" class="btn">
+                <span class="icon-swap-slot icon-swap-in">
+                  <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                    <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"></path>
+                  </svg>
+                </span>
+                <span class="btn-label">Inspect Repair Queue</span>
+              </button>
+            </div>
+            <div class="scope-bar-container">
+              <div id="scopeProgressBar" class="scope-bar"></div>
+              <div class="scope-legend">
+                <div class="scope-legend-item">
+                  <span class="badge-dot dot-emerald"></span>
+                  <span>Project Scoped (<strong id="legendCountProject" class="tabular-nums">0</strong>)</span>
+                </div>
+                <div class="scope-legend-item">
+                  <span class="badge-dot dot-cyan"></span>
+                  <span>Global Scoped (<strong id="legendCountGlobal" class="tabular-nums">0</strong>)</span>
+                </div>
+                <div class="scope-legend-item">
+                  <span class="badge-dot dot-rose"></span>
+                  <span>Unknown Scoped — Repair Queue (<strong id="legendCountUnknown" class="tabular-nums">0</strong>)</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="accordion-card">
+          <summary class="accordion-summary">
+            <span class="accordion-summary-main">
+              <span class="accordion-summary-title">Note Type Distribution</span>
+              <span class="accordion-summary-desc">Curated taxonomy counts across facts, decisions, patterns, bugs, and lessons</span>
+            </span>
+          </summary>
+          <div class="accordion-body">
+            <div id="typeDistributionContainer"></div>
+          </div>
+        </details>
+
+        <details class="accordion-card">
+          <summary class="accordion-summary">
+            <span class="accordion-summary-main">
+              <span class="accordion-summary-title">Client Spool Telemetry</span>
+              <span class="accordion-summary-desc">Local JSONL fallback buffer on transport failure</span>
+            </span>
+          </summary>
+          <div class="accordion-body">
+            <div id="spoolStatsContainer"></div>
+          </div>
+        </details>
+      </section>
     </section>
 
     <!-- Tab 2: Hybrid Search & Push Injection Workbench -->
@@ -855,6 +892,17 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
               </span>
               <span class="btn-label">+ Link Nodes</span>
             </button>
+            <button id="btnToggleGraphFullscreen" type="button" class="btn" aria-pressed="false" title="Expand graph to fill browser window (Esc to exit)">
+              <span class="icon-swap-slot icon-swap-in">
+                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                  <polyline points="15 3 21 3 21 9"></polyline>
+                  <polyline points="9 21 3 21 3 15"></polyline>
+                  <line x1="21" y1="3" x2="14" y2="10"></line>
+                  <line x1="3" y1="21" x2="10" y2="14"></line>
+                </svg>
+              </span>
+              <span class="btn-label">Full Screen</span>
+            </button>
           </div>
         </div>
 
@@ -883,6 +931,7 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
               <option value="80" selected>80 nodes</option>
               <option value="120">120 nodes</option>
               <option value="200">200 nodes</option>
+              <option value="500">500 nodes</option>
             </select>
           </div>
           <div class="form-row-inline">
@@ -1051,6 +1100,49 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
         <div id="failurePatternsContainer" class="table-responsive"></div>
       </div>
 
+      <!-- Embed Queue Inspector -->
+      <div id="embedQueueCard" class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <path d="M12 3v12"></path>
+                <path d="m7 10 5 5 5-5"></path>
+                <path d="M5 21h14"></path>
+              </svg>
+              Embed Queue Inspector
+            </h2>
+            <div class="card-subtitle">Live vector indexing queue — inspect pending, running, done, and failed items before draining</div>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+            <select id="embedQueueStatusFilter" class="form-select" style="width: auto; min-width: 130px;" aria-label="Filter embed queue by status">
+              <option value="">All statuses</option>
+              <option value="pending">Pending</option>
+              <option value="failed">Failed</option>
+              <option value="running">Running</option>
+              <option value="done">Done</option>
+            </select>
+            <button id="btnRefreshEmbedQueue" type="button" class="btn">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+                <path d="M21 3v6h-6"></path>
+              </svg>
+              <span class="btn-label">Refresh</span>
+            </button>
+            <button id="btnDrainEmbedQueueInspector" type="button" class="btn btn-primary">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <path d="M12 3v12"></path>
+                <path d="m7 10 5 5 5-5"></path>
+                <path d="M5 21h14"></path>
+              </svg>
+              <span class="btn-label">Drain Queue</span>
+            </button>
+          </div>
+        </div>
+        <div id="embedQueueBreakdownContainer" class="dead-letters-breakdown"></div>
+        <div id="embedQueueContainer" class="table-responsive"></div>
+      </div>
+
       <!-- Dead Letters Inspector -->
       <div id="deadLettersCard" class="card">
         <div class="card-header">
@@ -1085,7 +1177,8 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
         <div id="deadLettersContainer" class="table-responsive"></div>
       </div>
     </section>
-  </main>
+    </main>
+  </div>
 
   <!-- Predictive Back Gesture Preview -->
   <div id="predictiveBackPreview" class="predictive-back-preview" aria-hidden="true"></div>

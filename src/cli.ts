@@ -1777,6 +1777,12 @@ Commands:
     --dry-run       Evaluate without stamping last_reminded_at
     --limit <n>     Max reminders to return
   rename-project  Rename a project_id across SQLite and Qdrant (<from> <to>)
+  dashboard       Serve the Operator Dashboard locally, proxying to a local or remote Brain
+    --target <url>  Upstream Brain URL (default: BRAIN_API_URL or http://127.0.0.1:3737)
+    --host <addr>   Bind address (default: 127.0.0.1; use 0.0.0.0 for Windows/WSL/LAN)
+    --port <n>      Local port to listen on (default: 3738)
+    --ca <path>     Custom CA certificate for an HTTPS target
+    --insecure      Skip TLS cert verification for self-signed remote HTTPS targets
   mcp             Start the stdio MCP server
   version         Show CLI version (also -v, --version)
 
@@ -1885,6 +1891,12 @@ async function main(): Promise<void> {
       console.warn(`Warning: Qdrant payload update failed: ${data.qdrant_error}`);
     }
     return;
+  }
+  if (sub === 'dashboard') {
+    loadBrainEnv();
+    const dashPath = path.join(getPackageRoot(), 'dist', 'scripts', 'dashboardDevServer.js');
+    const res = spawnSync(process.execPath, [dashPath, ...args.slice(1)], { stdio: 'inherit' });
+    process.exit(res.status ?? 0);
   }
   if (sub === 'mcp') {
     loadBrainEnv();

@@ -179,6 +179,9 @@ export interface UnlinkEntitiesInput {
   relation?: string;
 }
 
+const GRAPH_LIMIT_DEFAULT = 80;
+const GRAPH_LIMIT_MAX = 500;
+
 const ENTITY_COLUMNS =
   'id, scope, project_id, user_id, agent_id, entity_type, name, description, external_ref, metadata_json, created_at, updated_at';
 
@@ -199,6 +202,7 @@ const SYNTHETIC_EDGE_TYPES = new Set([
   'supersedes',
   'from_session',
   'cites_source',
+  'matches_entity',
 ]);
 
 function makeError(code: string, message: string): Error {
@@ -698,7 +702,7 @@ export function parseGraphQuery(query: Record<string, unknown>): KnowledgeGraphO
     entityType,
     relation,
     userId,
-    limit: clampLimit(parsedLimit),
+    limit: clampLimit(parsedLimit, GRAPH_LIMIT_DEFAULT, GRAPH_LIMIT_MAX),
   };
 }
 
@@ -1145,7 +1149,7 @@ function hydrateNodesByIds(
  */
 export function getKnowledgeGraph(options: KnowledgeGraphOptions = {}): KnowledgeGraph {
   const db = getDb();
-  const limit = clampLimit(options.limit);
+  const limit = clampLimit(options.limit, GRAPH_LIMIT_DEFAULT, GRAPH_LIMIT_MAX);
   const depth = clampDepth(options.depth);
   const projectId =
     typeof options.projectId === 'string' && options.projectId.trim() !== ''
@@ -1532,6 +1536,34 @@ export function getKnowledgeGraph(options: KnowledgeGraphOptions = {}): Knowledg
 
     for (const row of sourceRows) {
       addEdge(row.summary_id, row.record_id, 'cites_source');
+    }
+  }
+
+  if (allowEdgeType('matches_entity')) {
+    const entityIdsByLowerLabel = new Map<string, string[]>();
+    for (const node of nodeMap.values()) {
+      if (node.type !== 'entity') continue;
+      const key = node.label.trim().toLowerCase();
+      if (!key) continue;
+      const list = entityIdsByLowerLabel.get(key);
+      if (list) {
+        list.push(node.id);
+      } else {
+        entityIdsByLowerLabel.set(key, [node.id]);
+      }
+    }
+
+    if (entityIdsByLowerLabel.size > 0) {
+      for (const node of nodeMap.values()) {
+        if (node.type !== 'concept') continue;
+        const key = node.label.trim().toLowerCase();
+        if (!key) continue;
+        const matchedEntities = entityIdsByLowerLabel.get(key);
+        if (!matchedEntities) continue;
+        for (const entityId of matchedEntities) {
+          addEdge(node.id, entityId, 'matches_entity');
+        }
+      }
     }
   }
 

@@ -15,7 +15,13 @@ import { getSpoolStats } from '../lib/spool';
 import { clampLimit, parseBoundedLimit } from '../lib/validation';
 import { getAppVersion } from '../lib/version';
 import { verifyOrCreateStoreMeta } from '../learning/storeMeta';
-import { getPendingEmbedCount } from '../memory/embedQueueStore';
+import {
+  EmbedRecordType,
+  EmbedStatus,
+  getEmbedQueueSummary,
+  getPendingEmbedCount,
+  listEmbedQueueItems,
+} from '../memory/embedQueueStore';
 import { drainEmbedQueue, getReembedStatus, probeQdrant } from '../learning/embedWorker';
 import { listNotes } from '../memory/noteStore';
 import { listTrajectories } from '../memory/trajectoryStore';
@@ -685,6 +691,41 @@ dashboardRouter.post('/api/drain-embed', checkDashboardCsrf, async (_req: Reques
     res.json({
       success: true,
       ...result,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /dashboard/api/embed-queue: Inspect embed queue status counts and individual items
+dashboardRouter.get('/api/embed-queue', (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rawStatus = parseOptionalStringQuery(req.query.status);
+    const allowedStatuses: EmbedStatus[] = ['pending', 'running', 'done', 'failed'];
+    const status =
+      rawStatus && allowedStatuses.includes(rawStatus as EmbedStatus)
+        ? (rawStatus as EmbedStatus)
+        : undefined;
+
+    const rawType = parseOptionalStringQuery(req.query.record_type);
+    const allowedTypes: EmbedRecordType[] = ['observation', 'trajectory', 'note', 'summary', 'entity', 'action'];
+    const record_type =
+      rawType && allowedTypes.includes(rawType as EmbedRecordType)
+        ? (rawType as EmbedRecordType)
+        : undefined;
+
+    const target = parseOptionalStringQuery(req.query.target) || 'live';
+    const rawLimit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : 100;
+    const limit = clampLimit(rawLimit, 100, 200);
+
+    const summary = getEmbedQueueSummary(target);
+    const items = listEmbedQueueItems({ status, record_type, target, limit });
+
+    res.json({
+      target,
+      counts: summary.counts,
+      by_record_type: summary.by_record_type,
+      items,
     });
   } catch (err) {
     next(err);

@@ -210,3 +210,87 @@ export function markEmbedFailed(
     WHERE record_id = ? AND record_type = ? AND target = ?
   `).run(MAX_EMBED_ATTEMPTS, error ?? 'Unknown embedding error', recordId, recordType, target);
 }
+
+export interface ListEmbedQueueOptions {
+  status?: EmbedStatus;
+  record_type?: EmbedRecordType;
+  target?: string;
+  limit?: number;
+}
+
+export function listEmbedQueueItems(options: ListEmbedQueueOptions = {}): EmbedQueueItem[] {
+  const db = getDb();
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+
+  if (options.target) {
+    clauses.push('target = ?');
+    params.push(options.target);
+  }
+  if (options.status) {
+    clauses.push('status = ?');
+    params.push(options.status);
+  }
+  if (options.record_type) {
+    clauses.push('record_type = ?');
+    params.push(options.record_type);
+  }
+
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 100)));
+  params.push(limit);
+
+  return db
+    .prepare(
+      `SELECT record_id, record_type, status, attempts, last_error, target, queued_at
+       FROM embed_queue
+       ${where}
+       ORDER BY
+         CASE status WHEN 'failed' THEN 0 WHEN 'running' THEN 1 WHEN 'pending' THEN 2 ELSE 3 END,
+         queued_at DESC
+       LIMIT ?`
+    )
+    .all(...params) as EmbedQueueItem[];
+}
+
+export interface EmbedQueueSummary {
+  counts: Record<EmbedStatus, number>;
+  by_record_type: Array<{ record_type: string; status: string; count: number }>;
+}
+
+export function getEmbedQueueSummary(target = 'live'): EmbedQueueSummary {
+  const db = getDb();
+  const counts: Record<EmbedStatus, number> = {
+    pending: 0,
+    running: 0,
+    done: 0,
+    failed: 0,
+  };
+
+  const statusRows = db
+    .prepare(
+      `SELECT status, COUNT(*) as count
+       FROM embed_queue
+       WHERE target = ?
+       GROUP BY status`
+    )
+    .all(target) as Array<{ status: string; count: number }>;
+
+  for (const row of statusRows) {
+    if (row.status === 'pending' || row.status === 'running' || row.status === 'done' || row.status === 'failed') {
+      counts[row.status] = Number(row.count) || 0;
+    }
+  }
+
+  const byRecordType = db
+    .prepare(
+      `SELECT record_type, status, COUNT(*) as count
+       FROM embed_queue
+       WHERE target = ?
+       GROUP BY record_type, status
+       ORDER BY count DESC`
+    )
+    .all(target) as Array<{ record_type: string; status: string; count: number }>;
+
+  return { counts, by_record_type: byRecordType };
+}
