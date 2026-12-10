@@ -1,6 +1,6 @@
 {
   "name": "neuralbrain",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Standalone memory service (brain) for coding agents",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -26,6 +26,7 @@
     "prepack": "npm run build",
     "start": "node dist/index.js",
     "dev": "nodemon --watch src --ext ts --exec ts-node src/index.ts",
+    "dashboard:dev": "ts-node src/scripts/dashboardDevServer.ts",
     "mcp": "ts-node src/mcp/server.ts",
     "doctor": "ts-node src/scripts/doctor.ts",
     "smoke": "ts-node src/scripts/smokeTest.ts",

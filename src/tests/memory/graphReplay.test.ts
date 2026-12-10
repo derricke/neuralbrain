@@ -5,7 +5,7 @@ import { transaction } from '../../lib/sqlite';
 import { createApp } from '../../app';
 import { verifyOrCreateStoreMeta } from '../../learning/storeMeta';
 import { setCustomEmbedder } from '../../learning/embedding';
-import { getKnowledgeGraph } from '../../memory/graphStore';
+import { getKnowledgeGraph, upsertEntity } from '../../memory/graphStore';
 import { startSession, endSession, getSessionReplay } from '../../memory/sessionStore';
 import { createAction } from '../../memory/actionStore';
 import { createNote } from '../../memory/noteStore';
@@ -173,7 +173,7 @@ describe('Phase 3+4: Knowledge Graph, Session Replay, and Dashboard Alignment', 
       expect(combinedGraph.nodes.map((n) => n.id)).toEqual(['note-p2']);
     });
 
-    it('clamps limit (default 80, max 200, non-positive and NaN fall back to 80)', () => {
+    it('clamps limit (default 80, max 500, non-positive and NaN fall back to 80)', () => {
       const db = getDb();
       const insert = db.prepare(
         `
@@ -182,7 +182,7 @@ describe('Phase 3+4: Knowledge Graph, Session Replay, and Dashboard Alignment', 
         `
       );
       const insertMany = transaction(db, () => {
-        for (let i = 0; i < 205; i++) {
+        for (let i = 0; i < 505; i++) {
           insert.run(`note-lim-${i}`, `Note ${i}`);
         }
       });
@@ -195,7 +195,8 @@ describe('Phase 3+4: Knowledge Graph, Session Replay, and Dashboard Alignment', 
         80
       );
       expect(getKnowledgeGraph({ projectId: 'proj-limit', limit: 5 }).nodes).toHaveLength(5);
-      expect(getKnowledgeGraph({ projectId: 'proj-limit', limit: 500 }).nodes).toHaveLength(200);
+      expect(getKnowledgeGraph({ projectId: 'proj-limit', limit: 500 }).nodes).toHaveLength(500);
+      expect(getKnowledgeGraph({ projectId: 'proj-limit', limit: 800 }).nodes).toHaveLength(500);
     });
 
     it('resolves cites_source edges to observation nodes within budget', () => {
@@ -233,6 +234,41 @@ describe('Phase 3+4: Knowledge Graph, Session Replay, and Dashboard Alignment', 
           (e) => e.source === 'sum-obs-1' && e.target === 'obs-graph-cited' && e.type === 'cites_source'
         )
       ).toBe(true);
+    });
+
+    it('synthesizes matches_entity edges between concept nodes and same-named entities (case-insensitive)', () => {
+      createNote({
+        id: 'note-bridge-1',
+        scope: 'project',
+        projectId: 'proj-bridge',
+        type: 'fact',
+        title: 'Neuralbrain architecture note',
+        content: 'Bridge test note',
+        concepts: ['neuralbrain', 'unrelated-tag'],
+      });
+
+      const entity = upsertEntity({
+        id: 'ent-bridge-nb',
+        scope: 'project',
+        projectId: 'proj-bridge',
+        entityType: 'tool',
+        name: 'NeuralBrain',
+      });
+
+      const graph = getKnowledgeGraph({ projectId: 'proj-bridge' });
+
+      expect(graph.nodes.some((n) => n.id === 'concept:neuralbrain' && n.type === 'concept')).toBe(true);
+      expect(graph.nodes.some((n) => n.id === entity.id && n.type === 'entity')).toBe(true);
+      expect(
+        graph.edges.some(
+          (e) => e.source === 'concept:neuralbrain' && e.target === entity.id && e.type === 'matches_entity'
+        )
+      ).toBe(true);
+      expect(
+        graph.edges.some(
+          (e) => e.source === 'concept:unrelated-tag' && e.target === entity.id && e.type === 'matches_entity'
+        )
+      ).toBe(false);
     });
   });
 
