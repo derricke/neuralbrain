@@ -645,4 +645,59 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
       .all();
     expect(remainingPurgeEdges).toEqual([]);
   });
+
+  it('breaks single-seed rank-1 ties using entity rarity, record BM25, and recency', async () => {
+    const db = getDb();
+    captureObservations([
+      {
+        id: 'obs-tie-old',
+        scope: 'project',
+        project_id: 'nb-tiebreak',
+        kind: 'prompt',
+        input: 'routine status update',
+        event_at: '2025-01-01T00:00:00.000Z',
+      },
+      {
+        id: 'obs-tie-new',
+        scope: 'project',
+        project_id: 'nb-tiebreak',
+        kind: 'prompt',
+        input: 'routine status update',
+        event_at: '2026-12-01T00:00:00.000Z',
+      },
+      {
+        id: 'obs-tie-bm25',
+        scope: 'project',
+        project_id: 'nb-tiebreak',
+        kind: 'prompt',
+        input: 'outage failover drill completed',
+        event_at: '2025-01-01T00:00:00.000Z',
+      },
+    ]);
+
+    db.prepare(`
+      INSERT INTO entities (id, scope, project_id, entity_type, name)
+      VALUES ('ent_atlas', 'project', 'nb-tiebreak', 'topic', 'AtlasCluster')
+    `).run();
+
+    db.prepare(`
+      INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation)
+      VALUES
+        ('edge_tb_1', 'entity', 'ent_atlas', 'observation', 'obs-tie-old', 'mentions'),
+        ('edge_tb_2', 'entity', 'ent_atlas', 'observation', 'obs-tie-new', 'mentions'),
+        ('edge_tb_3', 'entity', 'ent_atlas', 'observation', 'obs-tie-bm25', 'mentions')
+    `).run();
+
+    const res = await hybridSearch({
+      q: 'AtlasCluster failover',
+      project_id: 'nb-tiebreak',
+      record_types: ['observation'],
+      limit: 5,
+    });
+
+    // BM25-matching linked doc ranks first, newer linked doc ranks second, older ranks third
+    expect(res.results.map((r) => r.id)).toEqual(['obs-tie-bm25', 'obs-tie-new', 'obs-tie-old']);
+    expect(res.results[0].score).toBeGreaterThan(res.results[1].score);
+    expect(res.results[1].score).toBeGreaterThan(res.results[2].score);
+  });
 });

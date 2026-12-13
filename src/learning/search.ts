@@ -145,6 +145,9 @@ const MAX_ENTITY_SEEDS = 15;
 const ENTITY_SEED_FTS_LIMIT = 30;
 const MIN_ENTITY_DENSE_SIM = 0.55; // Minimum cosine similarity for entity seed match
 const ENTITY_EXTRA_MATCH_WEIGHT = 0.65; // Diminishing weight for 2nd+ matched entity on a doc
+const ENTITY_BM25_TIEBREAK_WEIGHT = 0.25; // Break same-seed entity ties using normalized record BM25
+const ENTITY_RECENCY_TIEBREAK_WEIGHT = 0.10; // Secondary recency tie-breaker for same-seed entity links
+const ENTITY_RECENCY_HALF_LIFE_DAYS = 30; // Half-life for entity-link recency tie-breaking
 export const STOP_ENTITY_MAX_RATIO = 0.30; // Suppress hub entities linked to >30% of corpus
 export const STOP_ENTITY_MIN_CORPUS = 20;
 
@@ -1817,9 +1820,34 @@ function assignCompetitionRanks<T>(
   return rankMap;
 }
 
+function assignAverageRanks<T>(
+  items: T[],
+  getKey: (item: T) => string,
+  getScore: (item: T) => number
+): Map<string, number> {
+  const sorted = [...items].sort((a, b) => getScore(b) - getScore(a));
+  const rankMap = new Map<string, number>();
+  let i = 0;
+  while (i < sorted.length) {
+    const score = getScore(sorted[i]);
+    let j = i + 1;
+    while (j < sorted.length && Math.abs(getScore(sorted[j]) - score) <= 1e-9) {
+      j++;
+    }
+    // Midrank for tied group occupying 1-based positions (i + 1) .. j
+    const avgRank = (i + 1 + j) / 2;
+    for (let k = i; k < j; k++) {
+      rankMap.set(getKey(sorted[k]), avgRank);
+    }
+    i = j;
+  }
+  return rankMap;
+}
+
 interface EntitySeed {
   entityName: string;
   entityScore: number;
+  degree?: number;
 }
 
 function findEntitySeeds(
@@ -2004,6 +2032,13 @@ function pruneStopEntitySeeds(
       `
     )
     .all(...seedIds, ...seedIds) as Array<{ seed_id: string; degree: number }>;
+
+  for (const row of degreeRows) {
+    const seed = entitySeeds.get(row.seed_id);
+    if (seed) {
+      seed.degree = row.degree;
+    }
+  }
 
   // Any prunable seed must exceed STOP_ENTITY_MIN_CORPUS * STOP_ENTITY_MAX_RATIO;
   // skip the scoped corpus COUNT(*) scan whenever no seed can possibly be pruned.
@@ -2907,18 +2942,50 @@ function gatherEntityGraphCandidates(
     }
   }
 
+  const linkedCandidates: Array<{ cand: CandidateDoc; linkedSeeds: Map<string, EntitySeed> }> = [];
+  let maxLinkedBm25 = 0;
   for (const [key, linkedSeeds] of linksByDocKey.entries()) {
     const cand = candidateMap.get(key);
     if (!cand) continue;
-    const ordered = Array.from(linkedSeeds.values()).sort(
-      (a, b) => b.entityScore - a.entityScore
-    );
-    cand.entityLinkScore =
-      ordered.length > 0
-        ? ordered[0].entityScore +
-          ENTITY_EXTRA_MATCH_WEIGHT * ordered.slice(1).reduce((s, x) => s + x.entityScore, 0)
-        : undefined;
-    cand.matchedEntities = Array.from(new Set(ordered.map((s) => s.entityName)));
+    linkedCandidates.push({ cand, linkedSeeds });
+    if ((cand.bm25Score ?? 0) > maxLinkedBm25) {
+      maxLinkedBm25 = cand.bm25Score!;
+    }
+  }
+
+  for (const { cand, linkedSeeds } of linkedCandidates) {
+    const weighted = Array.from(linkedSeeds.values())
+      .map((seed) => {
+        const rarityWeight = 1 / Math.log2(2 + Math.max(1, seed.degree ?? 1));
+        return {
+          entityName: seed.entityName,
+          effectiveScore: seed.entityScore * rarityWeight,
+        };
+      })
+      .sort((a, b) => b.effectiveScore - a.effectiveScore);
+
+    if (weighted.length > 0) {
+      const rawEntityScore =
+        weighted[0].effectiveScore +
+        ENTITY_EXTRA_MATCH_WEIGHT *
+          weighted.slice(1).reduce((s, x) => s + x.effectiveScore, 0);
+      const bm25Norm =
+        maxLinkedBm25 > 0 && (cand.bm25Score ?? 0) > 0 ? cand.bm25Score! / maxLinkedBm25 : 0;
+      const createdMs = getCandidateCreatedMs(cand);
+      const recency =
+        createdMs !== null
+          ? 1 / (1 + Math.max(0, (parsed.nowMs - createdMs) / 86_400_000) / ENTITY_RECENCY_HALF_LIFE_DAYS)
+          : 0;
+      const tieBreakMult =
+        1 +
+        ENTITY_BM25_TIEBREAK_WEIGHT * bm25Norm +
+        ENTITY_RECENCY_TIEBREAK_WEIGHT * recency;
+      cand.entityLinkScore = rawEntityScore * tieBreakMult;
+      cand.matchedEntities = Array.from(new Set(weighted.map((s) => s.entityName)));
+    } else {
+      cand.entityLinkScore = undefined;
+      cand.matchedEntities = undefined;
+    }
   }
 }
 
@@ -3442,7 +3509,9 @@ function fuseAndScoreCandidates(
         )
       : new Map<string, number>();
 
-  const entityRankMap = assignCompetitionRanks(
+  // Use average (midrank) ranking for entity links so any remaining ties across a
+  // single seed do not all receive an inflated rank-1 RRF bonus.
+  const entityRankMap = assignAverageRanks(
     candidates.filter((c) => (c.entityLinkScore ?? 0) > 0),
     (c) => docKey(c.record_type, c.id),
     (c) => c.entityLinkScore ?? 0
