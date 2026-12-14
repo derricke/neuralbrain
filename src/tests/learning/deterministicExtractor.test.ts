@@ -4,8 +4,10 @@ import * as deterministicExtractor from '../../learning/deterministicExtractor';
 import {
   extractAndLinkObservationEntities,
   extractDeterministicEntities,
+  extractReplacementTransitions,
   MAX_ENTITIES_PER_OBS,
   MAX_EXTRACT_INPUT_CHARS,
+  MAX_REPLACED_BY_EDGES_PER_OBS,
 } from '../../learning/deterministicExtractor';
 import { drainEmbedQueue } from '../../learning/embedWorker';
 import {
@@ -800,5 +802,181 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
       limit: 10,
     });
     expect(noisyRes.results).toEqual([]);
+  });
+
+  it('extractReplacementTransitions matches narrow coding transitions and ignores casual/interrogative/negated text', () => {
+    expect(
+      extractReplacementTransitions({
+        kind: 'prompt',
+        input: 'Switched embedder-gpu from michaelf34/infinity to llama-server for lower VRAM.',
+      })
+    ).toEqual([{ oldSubject: 'michaelf34/infinity', newSubject: 'llama-server' }]);
+
+    expect(
+      extractReplacementTransitions({
+        kind: 'prompt',
+        input: 'We migrated auth from Passport to BetterAuth and replaced `nomic` with `qwen3`.',
+      })
+    ).toEqual([
+      { oldSubject: 'Passport', newSubject: 'BetterAuth' },
+      { oldSubject: 'nomic', newSubject: 'qwen3' },
+    ]);
+
+    // Casual lowercase conversation, questions, conditionals, negations, tool_call, and long responses must be skipped
+    expect(
+      extractReplacementTransitions({
+        kind: 'prompt',
+        input: 'I switched from tea to coffee and moved from home to work.',
+      })
+    ).toEqual([]);
+    expect(
+      extractReplacementTransitions({
+        kind: 'prompt',
+        input: 'Should we switch from Redis to Valkey?',
+      })
+    ).toEqual([]);
+    expect(
+      extractReplacementTransitions({
+        kind: 'prompt',
+        input: "We haven't replaced Redis with Valkey yet. If we migrated from Passport to BetterAuth it would break.",
+      })
+    ).toEqual([]);
+    expect(
+      extractReplacementTransitions({
+        kind: 'tool_call',
+        input: 'Replaced Redis with Valkey',
+      })
+    ).toEqual([]);
+    expect(
+      extractReplacementTransitions({
+        kind: 'response',
+        output: `${'x'.repeat(405)} Replaced Redis with Valkey.`,
+      })
+    ).toEqual([]);
+  });
+
+  it('emits scoped, chronological, idempotent replaced_by edges in extractAndLinkObservationEntities', () => {
+    const db = getDb();
+    captureObservations([
+      {
+        id: 'obs-rep-old-1',
+        scope: 'project',
+        project_id: 'nb-rep',
+        user_id: 'dev1',
+        kind: 'prompt',
+        input: 'Configured michaelf34/infinity on port 7997 for GPU embeddings.',
+        event_at: '2026-12-01T10:00:00.000Z',
+      },
+      {
+        id: 'obs-rep-other-proj',
+        scope: 'project',
+        project_id: 'nb-other',
+        user_id: 'dev1',
+        kind: 'prompt',
+        input: 'Other project uses michaelf34/infinity on port 7997.',
+        event_at: '2026-12-01T10:00:00.000Z',
+      },
+      {
+        id: 'obs-rep-other-user',
+        scope: 'project',
+        project_id: 'nb-rep',
+        user_id: 'dev2',
+        kind: 'prompt',
+        input: 'Another user uses michaelf34/infinity on port 7997.',
+        event_at: '2026-12-01T10:00:00.000Z',
+      },
+      {
+        id: 'obs-rep-redis-old',
+        scope: 'project',
+        project_id: 'nb-rep',
+        user_id: 'dev1',
+        kind: 'prompt',
+        input: 'Session cache runs on Redis port 6379.',
+        event_at: '2026-12-02T10:00:00.000Z',
+      },
+      {
+        id: 'obs-rep-new-1',
+        scope: 'project',
+        project_id: 'nb-rep',
+        user_id: 'dev1',
+        kind: 'prompt',
+        input: 'Switched embedder-gpu from michaelf34/infinity to llama-server.',
+        event_at: '2026-12-10T10:00:00.000Z',
+      },
+      {
+        id: 'obs-rep-new-redis',
+        scope: 'project',
+        project_id: 'nb-rep',
+        user_id: 'dev1',
+        kind: 'prompt',
+        input: 'Replaced Redis with Valkey.',
+        event_at: '2026-12-11T10:00:00.000Z',
+      },
+    ]);
+
+    const rows = db
+      .prepare('SELECT * FROM observations WHERE id LIKE \'obs-rep-%\' ORDER BY event_at ASC')
+      .all() as any[];
+    for (const row of rows) {
+      extractAndLinkObservationEntities(db, row);
+    }
+    // Idempotent second pass must not duplicate edges
+    for (const row of rows) {
+      extractAndLinkObservationEntities(db, row);
+    }
+
+    const repEdges = db
+      .prepare(
+        "SELECT source_id, target_id, metadata_json FROM entity_edges WHERE relation = 'replaced_by' ORDER BY source_id"
+      )
+      .all() as Array<{ source_id: string; target_id: string; metadata_json: string }>;
+
+    expect(repEdges).toHaveLength(2);
+    expect(repEdges).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          source_id: 'obs-rep-old-1',
+          target_id: 'obs-rep-new-1',
+        }),
+        expect.objectContaining({
+          source_id: 'obs-rep-redis-old',
+          target_id: 'obs-rep-new-redis',
+        }),
+      ])
+    );
+    // Must never link across projects or users
+    expect(repEdges.some((e) => e.source_id === 'obs-rep-other-proj')).toBe(false);
+    expect(repEdges.some((e) => e.source_id === 'obs-rep-other-user')).toBe(false);
+
+    // Cap per transition at MAX_REPLACED_BY_EDGES_PER_OBS
+    const capObs = Array.from({ length: MAX_REPLACED_BY_EDGES_PER_OBS + 3 }, (_, i) => ({
+      id: `obs-repcap-${i}`,
+      scope: 'project' as const,
+      project_id: 'nb-rep-cap',
+      kind: 'prompt' as const,
+      input: `Using LegacyCacheClient step ${i}`,
+      event_at: `2026-12-01T10:0${i}:00.000Z`,
+    }));
+    captureObservations([
+      ...capObs,
+      {
+        id: 'obs-repcap-new',
+        scope: 'project',
+        project_id: 'nb-rep-cap',
+        kind: 'prompt',
+        input: 'Replaced LegacyCacheClient with FastCacheV2.',
+        event_at: '2026-12-12T10:00:00.000Z',
+      },
+    ]);
+    const capRows = db
+      .prepare("SELECT * FROM observations WHERE project_id = 'nb-rep-cap' ORDER BY event_at ASC")
+      .all() as any[];
+    for (const r of capRows) {
+      extractAndLinkObservationEntities(db, r);
+    }
+    const capEdges = db
+      .prepare("SELECT source_id FROM entity_edges WHERE target_id = 'obs-repcap-new' AND relation = 'replaced_by'")
+      .all() as Array<{ source_id: string }>;
+    expect(capEdges).toHaveLength(MAX_REPLACED_BY_EDGES_PER_OBS);
   });
 });
