@@ -61,7 +61,7 @@ Agents get memory two ways:
 - **Push.** At task start, `GET /inject` hands the agent recent failure patterns, prior outcomes, open next actions, the last session summary, lessons and notes.
 - **Pull.** Mid-task, `brain_search` runs dense vector search and BM25 together and merges them with reciprocal rank fusion.
 
-The MCP server exposes 11 tools: `brain_search`, `brain_save`, `brain_recent_failures`, `brain_consolidate_candidates`, `brain_submit_summary`, `brain_action_add`, `brain_action_list`, `brain_action_update`, `brain_sessions`, `brain_session_end` and `brain_graph`.
+The MCP server exposes 12 tools: `brain_search`, `brain_save`, `brain_recent_failures`, `brain_consolidate_candidates`, `brain_submit_summary`, `brain_action_add`, `brain_action_list`, `brain_action_update`, `brain_action_due`, `brain_sessions`, `brain_session_end` and `brain_graph`.
 
 ## Requirements
 
@@ -142,6 +142,7 @@ neuralbrain restart        # stop, wait for the port to free, start (docker rebu
 neuralbrain status         # BRAIN_HOME, mode, daemon PID, /health
 neuralbrain logs
 neuralbrain doctor         # health checks via the running service (--ai adds the AI conformance tests)
+neuralbrain consolidate    # run session consolidation (--provider vendor|remote|claude|gemini|codex)
 neuralbrain install-agent  # wire up your agents
 neuralbrain init           # write .brainrc here: one project_id for this folder and below
 neuralbrain mcp            # run the stdio MCP server
@@ -226,7 +227,7 @@ BRAIN_API_KEY=your-key
 
 There are two separate settings, because they fail differently.
 
-`BRAIN_AI` controls the generative side (consolidation). It defaults to `agent`, which means the host agent writes summaries over MCP and the brain needs no model of its own. A generative model can only ever produce derived rows, which are attributed and disposable, so a fallback here is harmless.
+`BRAIN_AI` controls the generative side (consolidation). It defaults to `agent`, which means the host agent writes summaries over MCP and the brain needs no model of its own. A generative model can only ever produce derived rows, which are attributed and disposable, so a fallback here is harmless. For unattended consolidation, set `BRAIN_AUTO_CONSOLIDATE=1` and `BRAIN_AUTO_CONSOLIDATE_PROVIDER=vendor|remote` (in-process on the server) or `claude|gemini|codex` (on the host via `neuralbrain consolidate --if-enabled`).
 
 `BRAIN_EMBED` controls embeddings. It defaults to `local`: `nomic-embed-text-v1.5` running in-process on ONNX at 512 dimensions. There's no fallback. A different model is a different vector space, so if your config doesn't match what the store was built with, vector search shuts off and tells you why, SQL and BM25 keep working, and you fix it with `POST /maintenance/reembed`.
 
@@ -250,11 +251,11 @@ BRAIN_EMBED_MODEL=nomic-embed-text
 
 ### GPU embeddings
 
-`local-gpu` runs nomic in a separate `embedder-gpu` container (`michaelf34/infinity:latest`, port 7997), so you don't need Ollama or LM Studio.
+`local-gpu` runs `llama-server` (`ghcr.io/ggml-org/llama.cpp:server-cuda`, port 7997) in a separate `embedder-gpu` container, hosting `Qwen/Qwen3-Embedding-0.6B` (`qwen3`, 512d Matryoshka) and `BAAI/bge-reranker-v2-m3` in one container so you don't need Ollama or LM Studio (`BRAIN_EMBED_MODEL=nomic` is also supported on demand).
 
 ```dotenv
 BRAIN_EMBED=local-gpu
-BRAIN_EMBED_MODEL=nomic
+BRAIN_EMBED_MODEL=qwen3
 BRAIN_EMBED_DIM=512
 ```
 
@@ -265,10 +266,10 @@ BRAIN_EMBED_DIM=512
   ```
 
 - It only works in `docker` and `qdrant-docker` modes, where `neuralbrain start` brings up the `gpu` Compose profile. In `local-only` you run the server yourself and set `BRAIN_GPU_ENDPOINT`.
-- The first start pulls the image and downloads the model. Expect 30 to 120 seconds and 1 to 2 GB of VRAM.
+- The first start pulls the image (~2.5 GB) and downloads the `Q8_0` GGUF weights (~610 MB embedder + ~635 MB reranker). Warm startups load both onto GPU in ~1–2 seconds (~1.25 GB weights VRAM).
 - Switching between `local` and `local-gpu` needs a re-embed.
 
-More detail, including `BRAIN_GPU_PORT`, `BRAIN_GPU_IMAGE` and `BRAIN_GPU_ENGINE`, is in [docs/EMBEDDER.md](docs/EMBEDDER.md).
+More detail, including `BRAIN_GPU_PORT`, `BRAIN_GPU_IMAGE`, `BRAIN_GPU_MODELS_DIR` and `BRAIN_GPU_MODELS_PRESET`, is in [docs/EMBEDDER.md](docs/EMBEDDER.md).
 
 ### Re-embedding
 

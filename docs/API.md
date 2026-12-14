@@ -167,7 +167,7 @@ or `file_path` across `>= 2` distinct UTC dates), optional `tokens_used` and
   `scope: "unknown"` query, which doubles as the repair list.
 - `as_of` filters notes by validity window (`valid_from <= as_of <= valid_until`). Invalid ISO timestamps on `after`/`before`/`as_of`/`reference_date` return `400 SCHEMA_INVALID`.
 - `min_score` (optional finite number `>= 0`), `score_cliff_ratio` (optional finite number in `(0, 1]`), and `min_results` (optional integer `>= 0`, default `0`, clamped to `limit`) control abstention and tail pruning before `max_kind_share` and `limit` slicing. **Score scale:** when `reranked: true`, candidate scores are calibrated cross-encoder scores on a `0..1` scale blended with tier/temporal/observation multipliers; when `reranked: false` (e.g., `BRAIN_EMBED=none` or when the reranker failed open / is in cooldown), fused RRF scores are on a `~0.01–0.05` scale (e.g., `0.015`). During reranker fail-open or cooldown (`reranked: false`), a `min_score` calibrated for the `0..1` reranker scale is skipped (fail-open) so transient reranker outages do not wipe out RRF results. When `min_score` or `score_cliff_ratio` is active and candidates exist, `effectiveFloor = Math.max(min_score ?? 0, score_cliff_ratio ? top1_score * score_cliff_ratio : 0)` and candidate `i` is kept iff `i < min_results || score >= effectiveFloor` (returning `results: []` when nothing qualifies and `min_results === 0`, or when zero candidates exist).
-- `expand_session_neighbors` (optional boolean, default `false`): when `true`, expands top-K observation seed hits to fetch sibling observations in the same `(scope, project_id, session_id)` within `±3` turns (`turn_index`), scores them against the query, and promotes qualifying siblings into the candidate pool before reranking.
+- `expand_session_neighbors` (optional boolean, default `false`): when `true`, expands top-K observation seed hits to fetch sibling observations in the same `(scope, project_id, session_id)` within `±3` turns (`turn_index`), scores them against the query (admitting `±2` adjacent turns without lexical/dense overlap and boosting already-gathered siblings), and promotes qualifying siblings into the candidate pool before reranking.
 - `dedupe_pairs` (optional boolean, default `false`; ignored in `snippet_mode: 'raw'`): when `true`, collapses `prompt`/`response` observation pairs sharing `(scope, project_id, session_id, pair_id)` into the higher-scoring primary slot and attaches a condensed 1-line `partner_preview` from its partner.
 - `timeline_group` & `timeline_clusters`: after final ranking, observations sharing a high-IDF extracted entity (or `file_path`) across `>= 2` distinct UTC `event_at` dates are grouped chronologically into top-level `timeline_clusters` (`{ entity, entity_type?, record_ids, dates, latest_record_id }`), and each participating observation receives `timeline_group: { entity, position, total, is_latest_mention }` (where `is_latest_mention` indicates the latest mention among the **returned** results, not necessarily the entire store). Notes are excluded and keep their explicit `supersedes` / `is_latest` chain.
 - `max_tokens` (optional integer in `[1, 1000000]`) greedily packs formatted results in descending relevance order and populates `tokens_used` and `truncated_by_budget` on the response. `tokens_used` is an approximate rendered content-text token estimate (`Math.max(1, Math.ceil(chars / 4))` summed over snippets, returned payload fields, summary claims, and attached `include_sources` metadata/previews, excluding JSON envelope syntax and record metadata keys), ensuring `tokens_used <= max_tokens` always holds. Invalid types or out-of-range values on `min_score`, `score_cliff_ratio`, `min_results`, `max_tokens`, `include_full_record`, `expand_session_neighbors`, or `dedupe_pairs` return `400 SCHEMA_INVALID`.
@@ -426,6 +426,8 @@ Dashboard BFF endpoints (cookie/Bearer auth + CSRF protection on writes):
 - `GET /dashboard/api/graph/entities` · `POST /dashboard/api/graph/entities`
 - `POST /dashboard/api/graph/edges` · `DELETE /dashboard/api/graph/edges`
 - `GET /dashboard/api/actions/due`
+- `POST /dashboard/api/embed-queue/retry-failed` · `DELETE /dashboard/api/embed-queue/failed`
+- `DELETE /dashboard/api/failure-patterns/:id` · `POST /dashboard/api/failure-patterns/prune`
 
 ---
 
@@ -434,12 +436,24 @@ Dashboard BFF endpoints (cookie/Bearer auth + CSRF protection on writes):
 ### `GET /consolidate/candidates`
 
 What needs consolidating. Returns claimable work with a lease so two producers
-cannot process the same window.
+cannot process the same window. Supports optional `project_id`, `limit`,
+`lease_duration_sec`, and `exclude_sessions` (comma-separated list of up to 200
+session IDs to skip).
 
 ```json
 {"candidates":[{"lease_id":"l-77","kind":"session","session_id":"s-4410",
   "observation_ids":["obs_1","..."],"expires_at":1762...}]}
 ```
+
+### `POST /consolidate/leases/:leaseId/release`
+
+Releases an active consolidation lease early so another worker can claim the
+window immediately. Returns `{ "ok": true, "lease_id": "...", "released": true|false }`.
+
+### `POST /consolidate/run`
+
+Triggers server-side consolidation for pending sessions using the configured
+`vendor` or `remote` generative tier. Accepts `{ project_id?, limit?, lease_duration_sec?, tier?: "vendor" | "remote" }`. Returns `200` with the run report, or `400` if the tier is invalid or misconfigured.
 
 ### `POST /consolidate/summaries`
 
@@ -602,6 +616,12 @@ pass/fail per assertion with offending values. Backs `neuralbrain doctor --ai`.
 
 Must never be able to report "N/M passing" and "all checks passing" in the same
 response, a failure common to memory-tool health checks. One verdict, computed once.
+
+### `GET /diagnostics/ai-config`
+
+Returns the active AI configuration (`describeAiConfig()`), `auto_consolidate`
+settings (`enabled`, `provider`, `interval_ms`, `batch_size`), and
+`circuit_breakers` state.
 
 ---
 

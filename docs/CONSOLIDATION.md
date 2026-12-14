@@ -41,8 +41,11 @@ Consolidation can be performed by any of three producers. None of them is strict
 | Producer | Mechanism | Key Advantage |
 |---|---|---|
 | **Host Agent** *(Default)* | Agent pulls candidates via `brain_consolidate_candidates` and posts summaries via `brain_submit_summary` over MCP. | Zero API keys, zero cloud costs, zero local model VRAM. Claude Code, Claude Desktop, or Antigravity already holds full context and runs frontier intelligence. |
-| **Local LLM** *(Opt-in)* | Local worker calls an OpenAI-compatible endpoint (LM Studio / Ollama). | Fully autonomous, unattended consolidation with complete data privacy. Requires a non-reasoning instruct model (e.g., `qwen3.5-9b`). |
-| **Cloud Model** *(Opt-in)* | Worker calls configured cloud provider (`BRAIN_VENDOR=openai\|google\|anthropic`). | Offloads local CPU/GPU for unattended scheduled batch processing. |
+| **Host CLI** *(Opt-in)* | `neuralbrain consolidate --provider claude\|gemini\|codex` (or `BRAIN_AUTO_CONSOLIDATE=1` with `--if-enabled`). | Runs on the host using your local CLI login (no API key needed), leasing via HTTP and posting through the gate. |
+| **Local LLM** *(Opt-in)* | Local worker calls an OpenAI-compatible endpoint (LM Studio / Ollama) via `POST /consolidate/run` or `BRAIN_AUTO_CONSOLIDATE=1`. | Fully autonomous, unattended consolidation with complete data privacy. Requires a non-reasoning instruct model (e.g., `qwen3.5-9b`). |
+| **Cloud Model** *(Opt-in)* | Worker calls configured cloud provider (`BRAIN_VENDOR=openai\|google\|anthropic`) via `POST /consolidate/run` or `BRAIN_AUTO_CONSOLIDATE=1`. | Offloads local CPU/GPU for unattended scheduled batch processing. |
+
+Active leases can be released early via `POST /consolidate/leases/:leaseId/release`.
 
 ---
 

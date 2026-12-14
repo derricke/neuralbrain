@@ -33,9 +33,13 @@ Output ONLY this JSON, no prose, no markdown fence:
 HARD RULES — a violation makes the output invalid:
 - Every string in "error_verbatim" and every path in "files_touched" MUST appear
   verbatim in the log. Copy, never paraphrase.
+- Do not put double quotes around paraphrased or abbreviated text (e.g. with
+  "..."); only quote strings copied character-for-character from the log.
 - "files_touched" means a path that appeared as a tool call's TARGET file_path.
   A path merely mentioned in command output does NOT count.
 - Every claim MUST cite the ids of the observations supporting it.
+- Cite every observation id in the log in at least one claim (group routine
+  reads/searches into a brief factual claim) so no observation is left uncited.
 - If the log does not state a cause, DO NOT supply one.
 - If the log does not state why something matters, DO NOT say why it matters.
 - No importance scores. No confidence scores. No narrative. No outcome.
@@ -61,7 +65,7 @@ substring checks.
 | `finish_reason != "length"` | `truncated` |
 | parses as JSON, no fence, no prose | `unparseable` |
 | matches the schema, no extra fields | `schema_invalid` |
-| every `error_verbatim` is a substring of the source log | `not_verbatim` |
+| every `error_verbatim` is a substring of the source log (handles JSON-escaped strings) | `not_verbatim` |
 | every `files_touched` path is a substring of the source log | `not_verbatim` |
 | every `source_ids` entry resolves to a real record in the lease | `citation_unresolved` |
 | every claim has ≥1 source id | `citation_unresolved` |
