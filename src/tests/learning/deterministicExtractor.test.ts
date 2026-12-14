@@ -8,6 +8,7 @@ import {
   MAX_ENTITIES_PER_OBS,
   MAX_EXTRACT_INPUT_CHARS,
   MAX_REPLACED_BY_EDGES_PER_OBS,
+  MAX_REPLACEMENT_SOURCE_DEGREE,
 } from '../../learning/deterministicExtractor';
 import { drainEmbedQueue } from '../../learning/embedWorker';
 import {
@@ -1020,5 +1021,192 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
     // Additive: both original observation and its newer replacement are returned
     expect(ids).toContain('obs-read-old');
     expect(ids).toContain('obs-read-new');
+  });
+
+  it('handles mixed event_at/created_at timestamps, late arrivals, FTS fallback, fenced code/diffs, and degree/obs caps', () => {
+    const db = getDb();
+
+    // 1. Full-clause negation/modal/hypothetical + fenced code (terminated & unterminated) + diff lines
+    expect(
+      extractReplacementTransitions({
+        kind: 'prompt',
+        input: [
+          'We have not yet migrated from Passport to BetterAuth.',
+          'We should have replaced Redis with Valkey.',
+          'If we eventually decide to switch from Nomic to Qwen3, let me know.',
+          '```ts',
+          '// Switched from LegacyAuth to ModernAuth',
+          '```',
+          '+ Replaced DiffOld with DiffNew',
+          '- Migrated OldLine from AlphaPkg to BetaPkg',
+          '```',
+          'Replaced UnterminatedFenceOld with UnterminatedFenceNew',
+        ].join('\n'),
+      })
+    ).toEqual([]);
+
+    // 2. Mixed event_at vs NULL event_at (created_at fallback) on the SAME calendar date
+    const sameDay0900Epoch = Math.floor(Date.parse('2026-12-01T09:00:00.000Z') / 1000);
+    const sameDay1500Epoch = Math.floor(Date.parse('2026-12-01T15:00:00.000Z') / 1000);
+    captureObservations([
+      {
+        id: 'obs-ts-old-event',
+        scope: 'project',
+        project_id: 'nb-rep-ts',
+        kind: 'prompt',
+        input: 'Using OldCacheEngine on port 6380.',
+        event_at: '2026-12-01T09:00:00.000Z',
+      },
+      {
+        id: 'obs-ts-new-null',
+        scope: 'project',
+        project_id: 'nb-rep-ts',
+        kind: 'prompt',
+        input: 'Replaced OldCacheEngine with NewCacheEngine.',
+      },
+    ]);
+    db.prepare('UPDATE observations SET created_at = ? WHERE id = ?').run(
+      sameDay1500Epoch,
+      'obs-ts-new-null'
+    );
+    // Run on obs-ts-new-null WITHOUT linking obs-ts-old-event first -> also exercises FTS fallback
+    // even though obs-ts-new-null inserts OldCacheEngine into entities!
+    extractAndLinkObservationEntities(
+      db,
+      db.prepare("SELECT * FROM observations WHERE id = 'obs-ts-new-null'").get() as any
+    );
+    const tsEdges1 = db
+      .prepare("SELECT source_id, target_id FROM entity_edges WHERE relation = 'replaced_by' AND target_id = 'obs-ts-new-null'")
+      .all() as Array<{ source_id: string; target_id: string }>;
+    expect(tsEdges1).toEqual([{ source_id: 'obs-ts-old-event', target_id: 'obs-ts-new-null' }]);
+
+    // Reverse case: old has NULL event_at (09:00), new has event_at (15:00) on same date
+    captureObservations([
+      {
+        id: 'obs-ts-old-null',
+        scope: 'project',
+        project_id: 'nb-rep-ts2',
+        kind: 'prompt',
+        input: 'Using LegacyQueue on port 5672.',
+      },
+      {
+        id: 'obs-ts-new-event',
+        scope: 'project',
+        project_id: 'nb-rep-ts2',
+        kind: 'prompt',
+        input: 'Replaced LegacyQueue with ModernQueue.',
+        event_at: '2026-12-01T15:00:00.000Z',
+      },
+    ]);
+    db.prepare('UPDATE observations SET created_at = ? WHERE id = ?').run(
+      sameDay0900Epoch,
+      'obs-ts-old-null'
+    );
+    extractAndLinkObservationEntities(
+      db,
+      db.prepare("SELECT * FROM observations WHERE id = 'obs-ts-new-event'").get() as any
+    );
+    const tsEdges2 = db
+      .prepare("SELECT source_id, target_id FROM entity_edges WHERE relation = 'replaced_by' AND target_id = 'obs-ts-new-event'")
+      .all() as Array<{ source_id: string; target_id: string }>;
+    expect(tsEdges2).toEqual([{ source_id: 'obs-ts-old-null', target_id: 'obs-ts-new-event' }]);
+
+    // 3. Late arrival: spooled older replacement ingested AFTER a newer observation must never create a backwards edge
+    captureObservations([
+      {
+        id: 'obs-late-newer',
+        scope: 'project',
+        project_id: 'nb-rep-late',
+        kind: 'prompt',
+        input: 'Configured SpoolTargetV1 on port 9001.',
+        event_at: '2026-12-10T12:00:00.000Z',
+      },
+      {
+        id: 'obs-late-older-rep',
+        scope: 'project',
+        project_id: 'nb-rep-late',
+        kind: 'prompt',
+        input: 'Replaced SpoolTargetV1 with SpoolTargetV2.',
+        event_at: '2026-12-05T12:00:00.000Z',
+      },
+    ]);
+    for (const id of ['obs-late-newer', 'obs-late-older-rep']) {
+      extractAndLinkObservationEntities(
+        db,
+        db.prepare('SELECT * FROM observations WHERE id = ?').get(id) as any
+      );
+    }
+    expect(
+      db
+        .prepare("SELECT * FROM entity_edges WHERE relation = 'replaced_by' AND target_id = 'obs-late-older-rep'")
+        .all()
+    ).toEqual([]);
+
+    // 4. Anti-hub degree cap (> MAX_REPLACEMENT_SOURCE_DEGREE prior obs -> 0 edges emitted)
+    captureObservations([
+      ...Array.from({ length: MAX_REPLACEMENT_SOURCE_DEGREE + 2 }, (_, i) => ({
+        id: `obs-deg-${i}`,
+        scope: 'project' as const,
+        project_id: 'nb-rep-deg',
+        kind: 'prompt' as const,
+        input: `Routine mention of UbiquitousTool step ${i}`,
+        event_at: `2026-12-01T10:${String(i).padStart(2, '0')}:00.000Z`,
+      })),
+      {
+        id: 'obs-deg-rep',
+        scope: 'project',
+        project_id: 'nb-rep-deg',
+        kind: 'prompt',
+        input: 'Replaced UbiquitousTool with BrandNewTool.',
+        event_at: '2026-12-10T10:00:00.000Z',
+      },
+    ]);
+    for (const r of db
+      .prepare("SELECT * FROM observations WHERE project_id = 'nb-rep-deg' ORDER BY event_at ASC")
+      .all() as any[]) {
+      extractAndLinkObservationEntities(db, r);
+    }
+    expect(
+      db
+        .prepare("SELECT * FROM entity_edges WHERE relation = 'replaced_by' AND target_id = 'obs-deg-rep'")
+        .all()
+    ).toEqual([]);
+
+    // 5. Per-observation cap across MULTIPLE transitions in a single observation
+    captureObservations([
+      ...Array.from({ length: 4 }, (_, i) => ({
+        id: `obs-mcap-a-${i}`,
+        scope: 'project' as const,
+        project_id: 'nb-rep-mcap',
+        kind: 'prompt' as const,
+        input: `AlphaOldPkg step ${i}`,
+        event_at: `2026-12-01T10:0${i}:00.000Z`,
+      })),
+      ...Array.from({ length: 4 }, (_, i) => ({
+        id: `obs-mcap-b-${i}`,
+        scope: 'project' as const,
+        project_id: 'nb-rep-mcap',
+        kind: 'prompt' as const,
+        input: `BetaOldPkg step ${i}`,
+        event_at: `2026-12-01T11:0${i}:00.000Z`,
+      })),
+      {
+        id: 'obs-mcap-new',
+        scope: 'project',
+        project_id: 'nb-rep-mcap',
+        kind: 'prompt',
+        input: 'Replaced AlphaOldPkg with AlphaNewPkg and replaced BetaOldPkg with BetaNewPkg.',
+        event_at: '2026-12-10T10:00:00.000Z',
+      },
+    ]);
+    for (const r of db
+      .prepare("SELECT * FROM observations WHERE project_id = 'nb-rep-mcap' ORDER BY event_at ASC")
+      .all() as any[]) {
+      extractAndLinkObservationEntities(db, r);
+    }
+    const mcapEdges = db
+      .prepare("SELECT * FROM entity_edges WHERE relation = 'replaced_by' AND target_id = 'obs-mcap-new'")
+      .all();
+    expect(mcapEdges).toHaveLength(MAX_REPLACED_BY_EDGES_PER_OBS);
   });
 });
