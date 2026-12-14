@@ -979,4 +979,46 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
       .all() as Array<{ source_id: string }>;
     expect(capEdges).toHaveLength(MAX_REPLACED_BY_EDGES_PER_OBS);
   });
+
+  it('additively surfaces replacement observations via replaced_by edges without hiding the original record', async () => {
+    const db = getDb();
+    captureObservations([
+      {
+        id: 'obs-read-old',
+        scope: 'project',
+        project_id: 'nb-rep-read',
+        kind: 'prompt',
+        input: 'Configure michaelf34/infinity on port 7997 for GPU embeddings.',
+        event_at: '2026-12-01T10:00:00.000Z',
+      },
+      {
+        id: 'obs-read-new',
+        scope: 'project',
+        project_id: 'nb-rep-read',
+        kind: 'prompt',
+        input: 'Switched embedder-gpu from michaelf34/infinity to llama-server.',
+        event_at: '2026-12-10T10:00:00.000Z',
+      },
+    ]);
+
+    const rows = db
+      .prepare("SELECT * FROM observations WHERE project_id = 'nb-rep-read' ORDER BY event_at ASC")
+      .all() as any[];
+    for (const r of rows) {
+      extractAndLinkObservationEntities(db, r);
+    }
+
+    // Query only mentions "port 7997" (present in old obs, absent from new obs)
+    const res = await hybridSearch({
+      q: 'port 7997',
+      project_id: 'nb-rep-read',
+      record_types: ['observation'],
+      limit: 5,
+    });
+
+    const ids = res.results.map((r) => r.id);
+    // Additive: both original observation and its newer replacement are returned
+    expect(ids).toContain('obs-read-old');
+    expect(ids).toContain('obs-read-new');
+  });
 });

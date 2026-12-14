@@ -150,6 +150,10 @@ const ENTITY_RECENCY_TIEBREAK_WEIGHT = 0.10; // Secondary recency tie-breaker fo
 const ENTITY_RECENCY_HALF_LIFE_DAYS = 30; // Half-life for entity-link recency tie-breaking
 export const STOP_ENTITY_MAX_RATIO = 0.30; // Suppress hub entities linked to >30% of corpus
 export const STOP_ENTITY_MIN_CORPUS = 20;
+const REPLACEMENT_SEED_LIMIT = 20; // Top observation candidates checked for outgoing replaced_by edges
+const REPLACEMENT_MAX_PROMOTED = 10; // Cap promoted replacement observations per search
+const RRF_REPLACEMENT_WEIGHT = 0.70; // Auxiliary RRF weight for observations linked via replaced_by
+const BM25_ONLY_REPLACEMENT_WEIGHT = 0.35; // Replacement boost in BM25-only mode
 
 // -- Hierarchical scope tier multipliers (exact > ancestor > global > child) --
 const TIER_MULT_EXACT = 1.15;
@@ -1237,6 +1241,7 @@ interface CandidateDoc {
   bm25Score?: number;
   denseScore?: number;
   entityLinkScore?: number;
+  replacementScore?: number;
   temporalRecallScore?: number;
   sessionNeighborScore?: number;
   matchedEntities?: string[];
@@ -2992,6 +2997,97 @@ function gatherEntityGraphCandidates(
 }
 
 /**
+ * Additive query-side reader for narrow deterministic `replaced_by` edges.
+ * When retrieved observation candidates have outgoing `replaced_by` edges,
+ * pulls the newer replacement observation(s) into the candidate/reranker pool
+ * without removing or hiding the older observation.
+ */
+function gatherReplacementCandidates(
+  db: ReturnType<typeof getDb>,
+  parsed: ParsedSearchQuery,
+  denseScoresMap: Map<string, number>,
+  candidateMap: Map<string, CandidateDoc>
+): void {
+  if (!parsed.recordTypes.includes('observation') || candidateMap.size === 0) {
+    return;
+  }
+
+  const obsCandidates: Array<{ id: string; priority: number }> = [];
+  for (const [key, cand] of candidateMap.entries()) {
+    if (cand.record_type !== 'observation') continue;
+    const dense = denseScoresMap.get(key) ?? 0;
+    const bm25 = cand.bm25Score ?? 0;
+    const ent = cand.entityLinkScore ?? 0;
+    const priority = dense + (bm25 > 0 ? 1 + Math.log1p(bm25) : 0) + ent;
+    if (priority > 0) {
+      obsCandidates.push({ id: cand.id, priority });
+    }
+  }
+  if (obsCandidates.length === 0) return;
+
+  obsCandidates.sort((a, b) => b.priority - a.priority);
+  const topSeeds = obsCandidates.slice(0, REPLACEMENT_SEED_LIMIT);
+  const seedRankById = new Map<string, number>();
+  const seedIds: string[] = [];
+  for (let i = 0; i < topSeeds.length; i++) {
+    seedRankById.set(topSeeds[i].id, i + 1);
+    seedIds.push(topSeeds[i].id);
+  }
+
+  const placeholders = seedIds.map(() => '?').join(',');
+  const edges = db
+    .prepare(
+      `
+      SELECT source_id, target_id
+      FROM entity_edges
+      WHERE source_type = 'observation'
+        AND target_type = 'observation'
+        AND relation = 'replaced_by'
+        AND source_id IN (${placeholders})
+      ORDER BY created_at DESC, rowid DESC
+      LIMIT ?
+      `
+    )
+    .all(...seedIds, REPLACEMENT_MAX_PROMOTED * 2) as Array<{
+    source_id: string;
+    target_id: string;
+  }>;
+
+  if (edges.length === 0) return;
+
+  const scoreByTargetId = new Map<string, number>();
+  const missingTargetIds: string[] = [];
+  for (const edge of edges) {
+    if (edge.target_id === edge.source_id) continue;
+    const sourceRank = seedRankById.get(edge.source_id) ?? REPLACEMENT_SEED_LIMIT;
+    const edgeScore = 1 / (1 + sourceRank);
+    const prev = scoreByTargetId.get(edge.target_id) ?? 0;
+    if (prev === 0 && scoreByTargetId.size >= REPLACEMENT_MAX_PROMOTED) {
+      continue;
+    }
+    if (edgeScore > prev) {
+      scoreByTargetId.set(edge.target_id, edgeScore);
+    }
+    const key = docKey('observation', edge.target_id);
+    if (!candidateMap.has(key) && !missingTargetIds.includes(edge.target_id)) {
+      missingTargetIds.push(edge.target_id);
+    }
+  }
+
+  if (missingTargetIds.length > 0) {
+    for (const doc of queryTypeByIds(db, 'observation', parsed.ctx, missingTargetIds)) {
+      addCandidateDoc(candidateMap, doc);
+    }
+  }
+
+  for (const [targetId, score] of scoreByTargetId.entries()) {
+    const cand = candidateMap.get(docKey('observation', targetId));
+    if (!cand) continue;
+    cand.replacementScore = Math.max(cand.replacementScore ?? 0, score);
+  }
+}
+
+/**
  * Stage 2: Gather candidates from FTS5 BM25, temporal window, dense vector (Qdrant/SQLite), and entity graph.
  */
 async function gatherSearchCandidates(
@@ -3031,9 +3127,10 @@ async function gatherSearchCandidates(
   const { mode, degradedMessage, queryVec, qdrantAlias, denseScoresMap, winningChunks } =
     await gatherDenseCandidates(db, parsed, embedPromise, candidateMap, timings);
 
-  // Signal 3: Entity-Graph 1-hop discovery & boosting
+  // Signal 3: Entity-Graph 1-hop discovery & boosting (+ additive replaced_by reader)
   const tEntity = performance.now();
   gatherEntityGraphCandidates(db, parsed, candidateMap);
+  gatherReplacementCandidates(db, parsed, denseScoresMap, candidateMap);
   timings.entity_graph = roundMs(performance.now() - tEntity);
 
   return {
@@ -3519,6 +3616,12 @@ function fuseAndScoreCandidates(
     (c) => c.entityLinkScore ?? 0
   );
 
+  const replacementRankMap = assignAverageRanks(
+    candidates.filter((c) => (c.replacementScore ?? 0) > 0),
+    (c) => docKey(c.record_type, c.id),
+    (c) => c.replacementScore ?? 0
+  );
+
   const temporalRankMap = parsedWindow
     ? assignCompetitionRanks(
         candidates.filter((c) => (c.temporalRecallScore ?? 0) > 0),
@@ -3542,6 +3645,7 @@ function fuseAndScoreCandidates(
     const rankDense = denseRankMap.get(key);
     const rankBm25 = bm25RankMap.get(key);
     const rankEntity = entityRankMap.get(key);
+    const rankReplacement = replacementRankMap.get(key);
     const rankTemporal = temporalRankMap.get(key);
     const rankNeighbor = neighborRankMap.get(key);
     const bm25LexicalScale =
@@ -3554,6 +3658,9 @@ function fuseAndScoreCandidates(
       if (rankDense !== undefined) baseScore += 1 / (RRF_K + rankDense);
       if (rankBm25 !== undefined) baseScore += bm25LexicalScale / (RRF_K + rankBm25);
       if (rankEntity !== undefined) baseScore += 1 / (RRF_K + rankEntity);
+      if (rankReplacement !== undefined) {
+        baseScore += RRF_REPLACEMENT_WEIGHT / (RRF_K + rankReplacement);
+      }
       if (rankTemporal !== undefined) baseScore += RRF_TEMPORAL_WEIGHT / (RRF_K + rankTemporal);
       if (rankNeighbor !== undefined) {
         baseScore += RRF_SESSION_NEIGHBOR_WEIGHT / (RRF_K + rankNeighbor);
@@ -3565,6 +3672,10 @@ function fuseAndScoreCandidates(
         rankEntity !== undefined
           ? BM25_ONLY_ENTITY_WEIGHT * ((RRF_K + 1) / (RRF_K + rankEntity))
           : 0;
+      const replacementBoost =
+        rankReplacement !== undefined
+          ? BM25_ONLY_REPLACEMENT_WEIGHT * ((RRF_K + 1) / (RRF_K + rankReplacement))
+          : 0;
       const temporalBoost =
         rankTemporal !== undefined
           ? BM25_ONLY_TEMPORAL_WEIGHT * ((RRF_K + 1) / (RRF_K + rankTemporal))
@@ -3573,7 +3684,7 @@ function fuseAndScoreCandidates(
         rankNeighbor !== undefined
           ? BM25_ONLY_SESSION_NEIGHBOR_WEIGHT * ((RRF_K + 1) / (RRF_K + rankNeighbor))
           : 0;
-      baseScore = bm25Norm + entityBoost + temporalBoost + neighborBoost;
+      baseScore = bm25Norm + entityBoost + replacementBoost + temporalBoost + neighborBoost;
     }
 
     const tierInfo = classifyMatchTier(c.record.scope, c.record.project_id, queryProjectNorm);
