@@ -144,7 +144,6 @@ const FTS_SPEC_TINY_PENALTY = 1.0;
 const MAX_ENTITY_SEEDS = 15;
 export const MAX_ENTITY_EDGES_PER_SEED = 50; // Cap newest-first edges loaded per seed so latency stays O(1)
 const ENTITY_SEED_FTS_LIMIT = 30;
-const MIN_ENTITY_DENSE_SIM = 0.55; // Minimum cosine similarity for entity seed match
 const ENTITY_EXTRA_MATCH_WEIGHT = 0.65; // Diminishing weight for 2nd+ matched entity on a doc
 const ENTITY_BM25_TIEBREAK_WEIGHT = 0.25; // Break same-seed entity ties using normalized record BM25
 const ENTITY_RECENCY_TIEBREAK_WEIGHT = 0.10; // Secondary recency tie-breaker for same-seed entity links
@@ -1855,11 +1854,12 @@ function findEntitySeeds(
   db: ReturnType<typeof getDb>,
   ctx: FilterContext,
   safeFtsQuery: string | null,
-  strictFtsQuery: string | null,
-  mode: 'hybrid' | 'bm25',
-  queryVec: number[],
-  denseScoresMap: Map<string, number>
+  strictFtsQuery: string | null
 ): Map<string, EntitySeed> {
+  if (!safeFtsQuery) {
+    return new Map();
+  }
+
   const scopeSql = buildHierarchicalScopeSql({
     tableAlias: 'e',
     scope: ctx.params.scope,
@@ -1880,99 +1880,61 @@ function findEntitySeeds(
 
   const nameById = new Map<string, string>();
   const ftsScoreById = new Map<string, number>();
-  if (safeFtsQuery) {
-    const entFtsStmt = db.prepare(
-      `
-      SELECT e.id, e.name, -bm25(fts_entities, ${FTS_BM25_WEIGHTS.entity}) AS fts_bm25
-      FROM fts_entities
-      JOIN entities e ON e.id = fts_entities.record_id
-      WHERE fts_entities MATCH ? AND ${conditions.join(' AND ')}
-      ORDER BY fts_bm25 DESC
-      LIMIT ${ENTITY_SEED_FTS_LIMIT}
-      `
-    );
-    const ftsRows = entFtsStmt.all(safeFtsQuery, ...queryParams) as Array<{
+  const entFtsStmt = db.prepare(
+    `
+    SELECT e.id, e.name, -bm25(fts_entities, ${FTS_BM25_WEIGHTS.entity}) AS fts_bm25
+    FROM fts_entities
+    JOIN entities e ON e.id = fts_entities.record_id
+    WHERE fts_entities MATCH ? AND ${conditions.join(' AND ')}
+    ORDER BY fts_bm25 DESC
+    LIMIT ${ENTITY_SEED_FTS_LIMIT}
+    `
+  );
+  const ftsRows = entFtsStmt.all(safeFtsQuery, ...queryParams) as Array<{
+    id: string;
+    name: string;
+    fts_bm25: number;
+  }>;
+
+  for (const r of ftsRows) {
+    nameById.set(r.id, r.name);
+    ftsScoreById.set(r.id, Math.max(Number(r.fts_bm25) || 0, 1e-6));
+  }
+
+  if (strictFtsQuery) {
+    const strictEntRows = entFtsStmt.all(strictFtsQuery, ...queryParams) as Array<{
       id: string;
       name: string;
       fts_bm25: number;
     }>;
-
-    for (const r of ftsRows) {
+    for (const r of strictEntRows) {
       nameById.set(r.id, r.name);
-      ftsScoreById.set(r.id, Math.max(Number(r.fts_bm25) || 0, 1e-6));
-    }
-
-    if (strictFtsQuery) {
-      const strictEntRows = entFtsStmt.all(strictFtsQuery, ...queryParams) as Array<{
-        id: string;
-        name: string;
-        fts_bm25: number;
-      }>;
-      for (const r of strictEntRows) {
-        nameById.set(r.id, r.name);
-        const strictBm25 = Math.max(Number(r.fts_bm25) || 0, 1e-6);
-        const relaxedBm25 = ftsScoreById.get(r.id) ?? 0;
-        ftsScoreById.set(
-          r.id,
-          Math.max(
-            strictBm25 * FTS_STRICT_BM25_MULT,
-            relaxedBm25 * FTS_RELAXED_BM25_OVERLAP_MULT
-          )
-        );
-      }
-    }
-  }
-  const ftsHits: Array<{ id: string; score: number }> = Array.from(ftsScoreById.entries()).map(
-    ([id, score]) => ({ id, score })
-  );
-
-  const denseHitsMap = new Map<string, number>();
-  if (mode === 'hybrid' && queryVec.length > 0) {
-    const embRows = db
-      .prepare(
-        `
-        SELECT e.id, e.name, e.embedding
-        FROM entities e
-        WHERE e.embedding IS NOT NULL AND ${conditions.join(' AND ')}
-        ORDER BY e.updated_at DESC
-        LIMIT ${EMBEDDED_SCAN_LIMIT}
-        `
-      )
-      .all(...queryParams) as Array<{ id: string; name: string; embedding: Buffer }>;
-
-    if (embRows.length > 0) {
-      const queryNorm = vectorNorm(queryVec);
-      for (const r of embRows) {
-        const qdrantScore = denseScoresMap.get(docKey('entity', r.id));
-        const sim =
-          qdrantScore !== undefined
-            ? qdrantScore
-            : cosineSimilarity(queryVec, deserializeEmbeddingFloat32(r.embedding), queryNorm);
-        if (sim >= MIN_ENTITY_DENSE_SIM) {
-          nameById.set(r.id, r.name);
-          denseHitsMap.set(r.id, sim);
-        }
-      }
+      const strictBm25 = Math.max(Number(r.fts_bm25) || 0, 1e-6);
+      const relaxedBm25 = ftsScoreById.get(r.id) ?? 0;
+      ftsScoreById.set(
+        r.id,
+        Math.max(
+          strictBm25 * FTS_STRICT_BM25_MULT,
+          relaxedBm25 * FTS_RELAXED_BM25_OVERLAP_MULT
+        )
+      );
     }
   }
 
-  if (ftsHits.length === 0 && denseHitsMap.size === 0) {
+  if (ftsScoreById.size === 0) {
     return new Map();
   }
 
+  const ftsHits: Array<{ id: string; score: number }> = Array.from(ftsScoreById.entries()).map(
+    ([id, score]) => ({ id, score })
+  );
   const ftsRankMap = assignCompetitionRanks(ftsHits, (x) => x.id, (x) => x.score);
-  const denseHits = Array.from(denseHitsMap.entries()).map(([id, score]) => ({ id, score }));
-  const denseRankMap = assignCompetitionRanks(denseHits, (x) => x.id, (x) => x.score);
 
   const scored: Array<{ id: string; entityName: string; entityScore: number }> = [];
   for (const [id, entityName] of nameById.entries()) {
     const rFts = ftsRankMap.get(id);
-    const rDense = denseRankMap.get(id);
-    const entityScore =
-      (rFts !== undefined ? 1 / (RRF_K + rFts) : 0) +
-      (rDense !== undefined ? 1 / (RRF_K + rDense) : 0);
-    if (entityScore > 0) {
-      scored.push({ id, entityName, entityScore });
+    if (rFts !== undefined) {
+      scored.push({ id, entityName, entityScore: 1 / (RRF_K + rFts) });
     }
   }
 
@@ -2894,19 +2856,13 @@ async function gatherDenseCandidates(
 function gatherEntityGraphCandidates(
   db: ReturnType<typeof getDb>,
   parsed: ParsedSearchQuery,
-  mode: 'hybrid' | 'bm25',
-  queryVec: number[],
-  denseScoresMap: Map<string, number>,
   candidateMap: Map<string, CandidateDoc>
 ): void {
   const entitySeeds = findEntitySeeds(
     db,
     parsed.ctx,
     parsed.safeFtsQuery,
-    parsed.strictFtsQuery,
-    mode,
-    queryVec,
-    denseScoresMap
+    parsed.strictFtsQuery
   );
   pruneStopEntitySeeds(db, parsed.ctx, entitySeeds);
   if (entitySeeds.size === 0) return;
@@ -3077,7 +3033,7 @@ async function gatherSearchCandidates(
 
   // Signal 3: Entity-Graph 1-hop discovery & boosting
   const tEntity = performance.now();
-  gatherEntityGraphCandidates(db, parsed, mode, queryVec, denseScoresMap, candidateMap);
+  gatherEntityGraphCandidates(db, parsed, candidateMap);
   timings.entity_graph = roundMs(performance.now() - tEntity);
 
   return {
