@@ -180,12 +180,22 @@ const DEFAULT_RESPONSE_MAX_KIND_SHARE = 0.6; // Cap response share to 60% when l
 const DEFAULT_KIND_SHARE_MIN_LIMIT = 5;
 
 // -- Cross-encoder reranker stage (A4, coupled to BRAIN_EMBED) ----------------
+// 2026-12-14 LoCoMo 1,540-query sweep (Qwen/Qwen3-Embedding-0.6B + BAAI/bge-reranker-v2-m3, 0 timeouts;
+// GPU reranker only — CPU and vendor tiers inherit these constants untested):
+// - weight: 0.72 -> 0.80 -> 0.85 -> 0.90 lifted S4 R@10 68.2 -> 69.5 -> 70.2 -> 70.9% (+2.8 pts),
+//   R@20 73.9 -> 75.6% (+1.7), R@50 79.6 -> 80.6% (+0.9), and S1 R@10 65.4 -> 66.8% (+1.4)
+//   (no added compute; latency within run noise; 0.10 RRF floor retained for lexical/entity tie-breaks).
+// - min (25/30/40/50): at w=0.90, min=40 cuts S1 p50 147 -> 118 ms (-29 ms, -20%) but costs -1.7 pts
+//   S1 R@10 (65.1 vs 66.8%); 1D sweep (at w=0.72) min <= 30 loses -1.5..-1.9 pts.
+// - max (60/75/100): at w=0.90, max=75 cuts S4 p50 800 -> 600 ms (-25%) but costs -1.1 pts R@50
+//   (79.4 vs 80.6%); 1D sweep (at w=0.72) max=60 costs -2.0 pts R@50.
+// - chars (250/320/380, 1D sweep at w=0.72): 320 saves 0% latency; 250 saves 5% latency at -0.8 pts R@10.
 const RERANK_MIN_CANDIDATES = 50; // Minimum top-N RRF pool sent to cross-encoder
 const RERANK_MAX_CANDIDATES = 100; // Hard cap on candidates scored by cross-encoder
 const RERANK_LIMIT_MULT = 2; // Score max(limit * 2, 50) capped at 100
 const RERANK_PASSAGE_MAX_CHARS = 380; // Crisp 150-400 char passage budget per candidate
-const RERANK_SCORE_WEIGHT = 0.72; // Calibrated cross-encoder score weight in blended score
-const RERANK_RRF_WEIGHT = 0.28; // Normalized RRF weight (preserves lexical/entity tie-breaks)
+const RERANK_SCORE_WEIGHT = 0.90; // Calibrated cross-encoder score weight in blended score
+const RERANK_RRF_WEIGHT = 0.10; // Normalized RRF weight (preserves lexical/entity tie-breaks)
 const RERANK_TAIL_CEILING_FACTOR = 0.99; // Keep un-reranked tail candidates strictly below reranked pool
 
 // -- Dialogue-pair & session-sibling expansion (A5) ---------------------------
