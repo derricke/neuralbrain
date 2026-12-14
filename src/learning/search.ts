@@ -3065,8 +3065,14 @@ function gatherReplacementCandidates(
     seedIds.push(topSeeds[i].id);
   }
 
-  // Filter target observations by full query scope/user/time predicates BEFORE capping
+  // Filter target observations by full query scope/user/time predicates and order by
+  // source seed rank in SQL BEFORE LIMIT so lower-ranked seeds can never evict seed #1.
   const placeholders = seedIds.map(() => '?').join(',');
+  const seedRankCase = seedIds.map(() => 'WHEN ? THEN ?').join(' ');
+  const seedRankCaseParams: unknown[] = [];
+  for (let i = 0; i < seedIds.length; i++) {
+    seedRankCaseParams.push(seedIds[i], i + 1);
+  }
   const edges = db
     .prepare(
       `
@@ -3079,11 +3085,18 @@ function gatherReplacementCandidates(
         AND ee.source_id IN (${placeholders})
         AND ee.target_id != ee.source_id
         AND ${obsBuilt.conditions.join(' AND ')}
-      ORDER BY ee.created_at DESC, ee.rowid DESC
+      ORDER BY CASE ee.source_id ${seedRankCase} ELSE ${REPLACEMENT_SEED_LIMIT + 1} END ASC,
+               ee.created_at DESC,
+               ee.rowid DESC
       LIMIT ?
       `
     )
-    .all(...seedIds, ...obsBuilt.queryParams, REPLACEMENT_EDGE_FETCH_LIMIT) as Array<{
+    .all(
+      ...seedIds,
+      ...obsBuilt.queryParams,
+      ...seedRankCaseParams,
+      REPLACEMENT_EDGE_FETCH_LIMIT
+    ) as Array<{
     source_id: string;
     target_id: string;
     created_at: number;
@@ -3091,15 +3104,6 @@ function gatherReplacementCandidates(
   }>;
 
   if (edges.length === 0) return;
-
-  // Prioritize by best source seed rank first, then newest edge, before capping distinct targets
-  edges.sort((a, b) => {
-    const rankA = seedRankById.get(a.source_id) ?? REPLACEMENT_SEED_LIMIT + 1;
-    const rankB = seedRankById.get(b.source_id) ?? REPLACEMENT_SEED_LIMIT + 1;
-    if (rankA !== rankB) return rankA - rankB;
-    if (b.created_at !== a.created_at) return b.created_at - a.created_at;
-    return b.edge_rowid - a.edge_rowid;
-  });
 
   const bestSeedRankByTarget = new Map<string, number>();
   const missingTargetIds: string[] = [];
