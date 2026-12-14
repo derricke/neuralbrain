@@ -199,15 +199,26 @@ const RERANK_RRF_WEIGHT = 0.10; // Normalized RRF weight (preserves lexical/enti
 const RERANK_TAIL_CEILING_FACTOR = 0.99; // Keep un-reranked tail candidates strictly below reranked pool
 
 // -- Dialogue-pair & session-sibling expansion (A5) ---------------------------
+// Tuned on 2026-12-14 LoCoMo 1,540-query hybrid sweep with session_id (Qwen3-Embedding-0.6B +
+// bge-reranker-v2-m3, RERANK_SCORE_WEIGHT=0.90; BM25_ONLY_SESSION_NEIGHBOR_WEIGHT untouched/unmeasured):
+// - `observations` has no SQLite embedding column (vectors live in Qdrant), so `passesDense` is
+//   unreachable for newly fetched siblings (while active for already-gathered siblings via denseScoresMap).
+// - Adjacent ±2 prior + boosting already-gathered siblings with w=0.30 lifts S1 R@10
+//   66.72 -> 68.08% (+1.36, zero category regressions), S4 R@10 71.09 -> 71.51% (+0.42; Cat 2 -0.80,
+//   Cat 3 -0.48), R@20 75.71 -> 76.56% (+0.85), R@50 80.67 -> 81.77% (+1.10) at +6 ms S1 / +12 ms S4.
+// - w=0.65 had higher S4 R@50 (+1.82) / S1 R@10 (+1.87) but dipped S4 R@10 Cat 2 by -2.14.
 const SESSION_NEIGHBOR_SEED_LIMIT = 10; // Top-K observation seeds expanded per query
 const SESSION_NEIGHBOR_SEED_AUX_WEIGHT = 0.5; // Auxiliary entity/temporal signal weight when selecting sibling seeds
 const SESSION_NEIGHBOR_TURN_RADIUS = 3; // Fetch sibling observations within ±3 turns of each seed
+const SESSION_NEIGHBOR_ADJACENT_RADIUS = 2; // Admit ±2 turns without lexical/dense overlap (observations have no SQLite embedding column)
+const SESSION_NEIGHBOR_ADJACENT_PRIOR = 0.20; // Base relevance prior for adjacent turns, scaled by seed rank
+const SESSION_NEIGHBOR_SEED_RANK_DECAY = 0.15; // Seed-rank decay: 1 / (1 + decay * bestSeedRank)
 const SESSION_NEIGHBOR_MAX_PROMOTED = 20; // Cap promoted siblings per search
 const SESSION_NEIGHBOR_MIN_OVERLAP = 0.15; // Minimum query content-token overlap ratio to promote
-const SESSION_NEIGHBOR_MIN_DENSE_SIM = 0.45; // Minimum dense similarity fallback when available
-const SESSION_NEIGHBOR_DIST_DECAY = 0.2; // Distance decay: 1 / (1 + decay * turnDist)
-const RRF_SESSION_NEIGHBOR_WEIGHT = 0.65; // Auxiliary session-sibling rank weight in hybrid RRF
-const BM25_ONLY_SESSION_NEIGHBOR_WEIGHT = 0.35; // Session-sibling boost in BM25-only mode
+const SESSION_NEIGHBOR_MIN_DENSE_SIM = 0.45; // Minimum dense similarity fallback when available (denseScoresMap / SQLite embedding)
+const SESSION_NEIGHBOR_DIST_DECAY = 0.35; // Distance decay: 1 / (1 + decay * turnDist) so ±1 clearly outranks ±2
+const RRF_SESSION_NEIGHBOR_WEIGHT = 0.30; // Auxiliary session-sibling rank weight in hybrid RRF (2026-12-14 LoCoMo sweep)
+const BM25_ONLY_SESSION_NEIGHBOR_WEIGHT = 0.35; // Session-sibling boost in BM25-only mode (unmeasured in 2026-12-14 hybrid sweep)
 const PARTNER_PREVIEW_MAX_CHARS = 160; // Condensed 1-line partner preview char cap
 
 // -- Chronological timeline clustering (A8 / #13) -----------------------------
@@ -3355,7 +3366,8 @@ async function gatherSubQueryCandidates(
 /**
  * Stage 2b (opt-in): Expand top-K observation seeds to ±3-turn sibling observations
  * in the same (scope, project_id, session_id). Respects user_id and observation filters
- * (never filters on agent_id per Rule 7) and promotes siblings exceeding relevance threshold.
+ * (never filters on agent_id per Rule 7), boosts already-gathered siblings in place,
+ * and promotes new siblings passing lexical, dense, or ±2 adjacent proximity gates.
  */
 function expandSessionNeighborCandidates(
   db: ReturnType<typeof getDb>,
@@ -3370,9 +3382,10 @@ function expandSessionNeighborCandidates(
   const extra = obsSpec.buildExtraConditions(parsed.ctx);
   if (extra.impossible) return;
 
-  const existingKeys = new Set<string>(
-    gathered.candidates.map((c) => docKey(c.record_type, c.id))
-  );
+  const existingByKey = new Map<string, CandidateDoc>();
+  for (const c of gathered.candidates) {
+    existingByKey.set(docKey(c.record_type, c.id), c);
+  }
 
   // Pick top-K observation seeds with valid session_id and turn_index
   const seeds = gathered.candidates
@@ -3402,15 +3415,24 @@ function expandSessionNeighborCandidates(
 
   if (seeds.length === 0) return;
 
+  const seedKeySet = new Set<string>(
+    seeds.map(({ doc }) => docKey(doc.record_type, doc.id))
+  );
+
   // Group seeds by (scope, project_id, session_id) and merge overlapping ±radius ranges
+  interface SessionSeed {
+    turn: number;
+    rank: number;
+  }
   interface SessionGroup {
     scope: string;
     projectId: string | null;
     sessionId: string;
-    seedTurns: number[];
+    seeds: SessionSeed[];
   }
   const groups = new Map<string, SessionGroup>();
-  for (const { doc } of seeds) {
+  for (let rank = 0; rank < seeds.length; rank++) {
+    const { doc } = seeds[rank];
     const scope = String(doc.record.scope);
     const projectId =
       typeof doc.record.project_id === 'string' ? doc.record.project_id : null;
@@ -3419,10 +3441,10 @@ function expandSessionNeighborCandidates(
     const groupKey = `${scope}\u0000${projectId ?? ''}\u0000${sessionId}`;
     let grp = groups.get(groupKey);
     if (!grp) {
-      grp = { scope, projectId, sessionId, seedTurns: [] };
+      grp = { scope, projectId, sessionId, seeds: [] };
       groups.set(groupKey, grp);
     }
-    grp.seedTurns.push(turnIndex);
+    grp.seeds.push({ turn: turnIndex, rank });
   }
 
   // Build shared filter tail (user_id, temporal bounds, observation filters; never agent_id)
@@ -3458,11 +3480,12 @@ function expandSessionNeighborCandidates(
       ? vectorNorm(gathered.queryVec)
       : undefined;
 
+  const seenSiblingKeys = new Set<string>();
   const promoted: CandidateDoc[] = [];
 
   for (const grp of groups.values()) {
-    const intervals = grp.seedTurns
-      .map((t) => [Math.max(0, t - SESSION_NEIGHBOR_TURN_RADIUS), t + SESSION_NEIGHBOR_TURN_RADIUS] as [number, number])
+    const intervals = grp.seeds
+      .map((s) => [Math.max(0, s.turn - SESSION_NEIGHBOR_TURN_RADIUS), s.turn + SESSION_NEIGHBOR_TURN_RADIUS] as [number, number])
       .sort((a, b) => a[0] - b[0]);
 
     const merged: Array<[number, number]> = [];
@@ -3475,7 +3498,8 @@ function expandSessionNeighborCandidates(
       }
     }
 
-    const fetchedRows: any[] = [];
+    const existingSiblings: CandidateDoc[] = [];
+    const fetchedNewRows: any[] = [];
     for (const [lo, hi] of merged) {
       const sql =
         grp.projectId !== null
@@ -3488,17 +3512,27 @@ function expandSessionNeighborCandidates(
       const rows = db.prepare(sql).all(...bindParams) as any[];
       for (const r of rows) {
         const key = docKey('observation', r.id);
-        if (!existingKeys.has(key)) {
-          existingKeys.add(key);
-          fetchedRows.push(r);
+        if (seedKeySet.has(key) || seenSiblingKeys.has(key)) {
+          continue;
+        }
+        seenSiblingKeys.add(key);
+        const existing = existingByKey.get(key);
+        if (existing) {
+          existingSiblings.push(existing);
+        } else {
+          fetchedNewRows.push(r);
         }
       }
     }
 
-    if (fetchedRows.length === 0) continue;
+    if (existingSiblings.length === 0 && fetchedNewRows.length === 0) continue;
 
-    const hydrated = obsSpec.hydrate(db, fetchedRows);
-    for (const sib of hydrated) {
+    const siblings: CandidateDoc[] =
+      fetchedNewRows.length > 0
+        ? [...existingSiblings, ...obsSpec.hydrate(db, fetchedNewRows)]
+        : existingSiblings;
+
+    for (const sib of siblings) {
       const sibKey = docKey(sib.record_type, sib.id);
       let overlapRatio = 0;
       let matchedCount = 0;
@@ -3528,24 +3562,43 @@ function expandSessionNeighborCandidates(
         }
       }
 
-      const passesLexical = matchedCount >= 1 && overlapRatio >= SESSION_NEIGHBOR_MIN_OVERLAP;
-      const passesDense = denseSim >= SESSION_NEIGHBOR_MIN_DENSE_SIM;
-      if (!passesLexical && !passesDense) {
-        continue;
-      }
-
       const sibTurn =
         typeof sib.record.turn_index === 'number' && Number.isFinite(sib.record.turn_index)
           ? Math.trunc(sib.record.turn_index)
-          : grp.seedTurns[0];
+          : grp.seeds[0].turn;
       let minDist = SESSION_NEIGHBOR_TURN_RADIUS;
-      for (const st of grp.seedTurns) {
+      let bestSeedRank = seeds.length;
+      for (const { turn: st, rank: sr } of grp.seeds) {
         const d = Math.abs(sibTurn - st);
-        if (d < minDist) minDist = d;
+        if (d <= SESSION_NEIGHBOR_TURN_RADIUS) {
+          if (d < minDist) minDist = d;
+          if (sr < bestSeedRank) bestSeedRank = sr;
+        }
       }
+
+      const passesLexical = matchedCount >= 1 && overlapRatio >= SESSION_NEIGHBOR_MIN_OVERLAP;
+      const passesDense = denseSim >= SESSION_NEIGHBOR_MIN_DENSE_SIM;
+      const passesAdjacent = minDist <= SESSION_NEIGHBOR_ADJACENT_RADIUS;
+      if (!passesLexical && !passesDense && !passesAdjacent) {
+        continue;
+      }
+
       const turnProximity = 1 / (1 + SESSION_NEIGHBOR_DIST_DECAY * Math.max(1, minDist));
-      sib.sessionNeighborScore = Math.max(overlapRatio, denseSim) * turnProximity;
-      promoted.push(sib);
+      const seedRankWeight = 1 / (1 + SESSION_NEIGHBOR_SEED_RANK_DECAY * bestSeedRank);
+      const baseRel = Math.max(
+        overlapRatio,
+        denseSim,
+        passesAdjacent ? SESSION_NEIGHBOR_ADJACENT_PRIOR * seedRankWeight : 0
+      );
+      const score = baseRel * turnProximity;
+
+      const existing = existingByKey.get(sibKey);
+      if (existing) {
+        existing.sessionNeighborScore = Math.max(existing.sessionNeighborScore ?? 0, score);
+      } else {
+        sib.sessionNeighborScore = score;
+        promoted.push(sib);
+      }
     }
   }
 

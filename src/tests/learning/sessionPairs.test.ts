@@ -540,6 +540,175 @@ describe('A5 Dialogue-Pair & Session-Coherence Schema', () => {
       // Different user_id -> MUST NOT be promoted
       expect(ids).not.toContain('u-sib-other-user');
     });
+
+    it('promotes adjacent ±1/±2 siblings with zero lexical overlap and ±3 siblings with lexical overlap, while excluding ±3 without overlap', async () => {
+      // Seed 210 fillers matching "failover" so FTS5's 200-row cap excludes the low-BM25 -3 sibling
+      // unless session-sibling expansion runs and admits it via the lexical gate at ±3.
+      const fillers = Array.from({ length: 210 }, (_, i) => ({
+        id: `adj-filler-${i}`,
+        scope: 'project' as const,
+        project_id: 'alpha',
+        session_id: `sess-adj-filler-${i}`,
+        kind: 'prompt' as const,
+        input: `failover failover failover runbook step ${i}`,
+      }));
+      captureObservations(fillers);
+
+      captureObservations([
+        {
+          id: 'adj-minus3-lexical',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-adj',
+          kind: 'prompt',
+          input:
+            'After checking forty background worker logs across twenty staging regions, the failover alert cleared cleanly with zero retries.',
+        },
+        {
+          id: 'adj-minus2',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-adj',
+          kind: 'prompt',
+          input: 'Unrelated status check two turns earlier.',
+        },
+        {
+          id: 'adj-minus1',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-adj',
+          kind: 'prompt',
+          input: 'Unrelated status check one turn earlier.',
+        },
+        {
+          id: 'adj-seed',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-adj',
+          kind: 'prompt',
+          input: 'Investigating albatross failover anomaly.',
+        },
+        {
+          id: 'adj-plus1',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-adj',
+          kind: 'prompt',
+          input: 'Yes, restarting the background worker cleared the stall.',
+        },
+        {
+          id: 'adj-plus2',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-adj',
+          kind: 'prompt',
+          input: 'Monitoring dashboards look steady now.',
+        },
+        {
+          id: 'adj-plus3',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-adj',
+          kind: 'prompt',
+          input: 'Great, heading out for lunch.',
+        },
+      ]);
+
+      const offRes = await hybridSearch({
+        q: 'albatross failover',
+        record_types: ['observation'],
+        project_id: 'alpha',
+        scope: 'project',
+        include_global: false,
+        expand_session_neighbors: false,
+        limit: 15,
+      });
+      const offIds = offRes.results.map((r) => r.id);
+      expect(offIds).toContain('adj-seed');
+      expect(offIds).not.toContain('adj-minus3-lexical');
+      expect(offIds).not.toContain('adj-plus1');
+      expect(offIds).not.toContain('adj-plus2');
+      expect(offIds).not.toContain('adj-plus3');
+
+      const onRes = await hybridSearch({
+        q: 'albatross failover',
+        record_types: ['observation'],
+        project_id: 'alpha',
+        scope: 'project',
+        include_global: false,
+        expand_session_neighbors: true,
+        limit: 15,
+      });
+      const onIds = onRes.results.map((r) => r.id);
+      expect(onIds).toContain('adj-seed');
+      expect(onIds).toContain('adj-minus3-lexical');
+      expect(onIds).toContain('adj-plus1');
+      expect(onIds).toContain('adj-plus2');
+      expect(onIds).not.toContain('adj-plus3');
+      // ±1 distance decay (0.35) should rank adj-plus1 ahead of adj-plus2
+      expect(onIds.indexOf('adj-plus1')).toBeLessThan(onIds.indexOf('adj-plus2'));
+    });
+
+    it('boosts an already-gathered lower-ranked candidate within ±2 turns of a top seed without duplicating it', async () => {
+      // 12 decoys matching "quartz" fill the remaining seed slots (top-10) and outrank boost-existing by BM25 alone.
+      const decoys = Array.from({ length: 12 }, (_, i) => ({
+        id: `boost-decoy-${i}`,
+        scope: 'project' as const,
+        project_id: 'alpha',
+        session_id: `sess-boost-decoy-${i}`,
+        kind: 'prompt' as const,
+        input: `quartz quartz quartz scheduler configuration item ${i}`,
+      }));
+      captureObservations(decoys);
+
+      captureObservations([
+        {
+          id: 'boost-seed',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-boost',
+          kind: 'prompt',
+          input: 'obsidian obsidian obsidian quartz primary root cause',
+        },
+        {
+          id: 'boost-existing',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-boost',
+          kind: 'prompt',
+          input:
+            'After reviewing all logs across thirty regions and forty background workers, a minor quartz note appeared once.',
+        },
+      ]);
+
+      const baseRes = await hybridSearch({
+        q: 'obsidian quartz',
+        record_types: ['observation'],
+        project_id: 'alpha',
+        scope: 'project',
+        include_global: false,
+        expand_session_neighbors: false,
+        limit: 20,
+      });
+      const baseIds = baseRes.results.map((r) => r.id);
+      const baseIdx = baseIds.indexOf('boost-existing');
+      expect(baseIdx).toBeGreaterThan(10);
+
+      const boostedRes = await hybridSearch({
+        q: 'obsidian quartz',
+        record_types: ['observation'],
+        project_id: 'alpha',
+        scope: 'project',
+        include_global: false,
+        expand_session_neighbors: true,
+        limit: 20,
+      });
+      const boostedIds = boostedRes.results.map((r) => r.id);
+      const boostedIdx = boostedIds.indexOf('boost-existing');
+      expect(boostedIdx).toBeGreaterThanOrEqual(0);
+      expect(boostedIdx).toBeLessThan(baseIdx);
+      expect(boostedIds.filter((id) => id === 'boost-existing')).toHaveLength(1);
+    });
   });
 
   describe('same-pair deduplication / bundling (opt-in dedupe_pairs)', () => {
