@@ -10,6 +10,7 @@ import {
 import { drainEmbedQueue } from '../../learning/embedWorker';
 import {
   hybridSearch,
+  MAX_ENTITY_EDGES_PER_SEED,
   STOP_ENTITY_MAX_RATIO,
   STOP_ENTITY_MIN_CORPUS,
 } from '../../learning/search';
@@ -699,5 +700,105 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
     expect(res.results.map((r) => r.id)).toEqual(['obs-tie-bm25', 'obs-tie-new', 'obs-tie-old']);
     expect(res.results[0].score).toBeGreaterThan(res.results[1].score);
     expect(res.results[1].score).toBeGreaterThan(res.results[2].score);
+  });
+
+  it('caps entity_edges loaded per seed newest-first at MAX_ENTITY_EDGES_PER_SEED', async () => {
+    const db = getDb();
+    const totalObs = 220; // 220 * 0.30 = 66 > 60 linked edges, so seed is not stop-pruned
+    const linkedCount = MAX_ENTITY_EDGES_PER_SEED + 10;
+    captureObservations(
+      Array.from({ length: totalObs }, (_, i) => ({
+        id: `obs-cap-${i}`,
+        scope: 'project' as const,
+        project_id: 'nb-edge-cap',
+        kind: 'prompt' as const,
+        input: `generic log entry ${i}`,
+      }))
+    );
+
+    db.prepare(`
+      INSERT INTO entities (id, scope, project_id, entity_type, name)
+      VALUES ('ent_cap_seed', 'project', 'nb-edge-cap', 'topic', 'QuasarBoundedSeed')
+    `).run();
+
+    const insertEdge = db.prepare(`
+      INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation, created_at)
+      VALUES (?, 'entity', 'ent_cap_seed', 'observation', ?, 'mentions', ?)
+    `);
+    for (let i = 0; i < linkedCount; i++) {
+      insertEdge.run(`edge_cap_${i}`, `obs-cap-${i}`, 1_700_000_000 + i);
+    }
+
+    const res = await hybridSearch({
+      q: 'QuasarBoundedSeed',
+      project_id: 'nb-edge-cap',
+      record_types: ['observation'],
+      limit: 100,
+    });
+
+    const ids = new Set(res.results.map((r) => r.id));
+    expect(res.results.length).toBe(MAX_ENTITY_EDGES_PER_SEED);
+    // Newest linked edge is included; oldest 10 are excluded
+    expect(ids.has(`obs-cap-${linkedCount - 1}`)).toBe(true);
+    expect(ids.has('obs-cap-0')).toBe(false);
+    expect(ids.has('obs-cap-9')).toBe(false);
+    expect(ids.has('obs-cap-10')).toBe(true);
+  });
+
+  it('counts entity degree within the query scope/user when pruning stop-entity hubs', async () => {
+    const db = getDb();
+    // 20 observations in proj-clean (corpus >= STOP_ENTITY_MIN_CORPUS), 20 in proj-noisy
+    captureObservations([
+      ...Array.from({ length: 20 }, (_, i) => ({
+        id: `obs-clean-${i}`,
+        scope: 'project' as const,
+        project_id: 'proj-clean',
+        kind: 'prompt' as const,
+        input: `clean telemetry ${i}`,
+      })),
+      ...Array.from({ length: 20 }, (_, i) => ({
+        id: `obs-noisy-${i}`,
+        scope: 'project' as const,
+        project_id: 'proj-noisy',
+        kind: 'prompt' as const,
+        input: `noisy telemetry ${i}`,
+      })),
+    ]);
+
+    // Global entity linked to 20 obs in proj-noisy (100%) and only 2 obs in proj-clean (10%)
+    db.prepare(`
+      INSERT INTO entities (id, scope, project_id, entity_type, name)
+      VALUES ('ent_global_mesh', 'global', NULL, 'tool', 'MeshGateway')
+    `).run();
+
+    const insertEdge = db.prepare(`
+      INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation)
+      VALUES (?, 'entity', 'ent_global_mesh', 'observation', ?, 'mentions')
+    `);
+    for (let i = 0; i < 20; i++) {
+      insertEdge.run(`edge_noisy_${i}`, `obs-noisy-${i}`);
+    }
+    insertEdge.run('edge_clean_0', 'obs-clean-0');
+    insertEdge.run('edge_clean_1', 'obs-clean-1');
+
+    // In proj-clean, scoped degree is 2/20 = 10% (<= 30%), so MeshGateway must NOT be pruned
+    const cleanRes = await hybridSearch({
+      q: 'MeshGateway',
+      project_id: 'proj-clean',
+      include_global: true,
+      record_types: ['observation'],
+      limit: 10,
+    });
+    expect(cleanRes.results.map((r) => r.id).sort()).toEqual(['obs-clean-0', 'obs-clean-1']);
+
+    // In proj-noisy, scoped degree is 20/20 = 100% (> 30%), so MeshGateway MUST be pruned
+    const noisyRes = await hybridSearch({
+      q: 'MeshGateway',
+      project_id: 'proj-noisy',
+      include_global: true,
+      record_types: ['observation'],
+      limit: 10,
+    });
+    expect(noisyRes.results).toEqual([]);
   });
 });

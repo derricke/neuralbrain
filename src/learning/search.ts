@@ -142,6 +142,7 @@ const FTS_SPEC_TINY_PENALTY = 1.0;
 
 // -- Signal 3: Entity-Graph discovery & stop-entity suppression ---------------
 const MAX_ENTITY_SEEDS = 15;
+export const MAX_ENTITY_EDGES_PER_SEED = 50; // Cap newest-first edges loaded per seed so latency stays O(1)
 const ENTITY_SEED_FTS_LIMIT = 30;
 const MIN_ENTITY_DENSE_SIM = 0.55; // Minimum cosine similarity for entity seed match
 const ENTITY_EXTRA_MATCH_WEIGHT = 0.65; // Diminishing weight for 2nd+ matched entity on a doc
@@ -1983,7 +1984,10 @@ function findEntitySeeds(
   return seeds;
 }
 
-function countScopedCorpusSize(db: ReturnType<typeof getDb>, ctx: FilterContext): number {
+function buildScopedCorpusSql(ctx: FilterContext): {
+  obsScopeSql: { clause: string; params: unknown[] };
+  noteScopeSql: { clause: string; params: unknown[] };
+} {
   const projectId = cleanOptionalString(ctx.params.project_id);
   const scopeOpts = {
     scope: ctx.params.scope,
@@ -1993,9 +1997,17 @@ function countScopedCorpusSize(db: ReturnType<typeof getDb>, ctx: FilterContext)
     includeGlobal: ctx.includeGlobal,
     userId: ctx.userId,
   };
-  const obsScopeSql = buildHierarchicalScopeSql({ tableAlias: 'o', ...scopeOpts });
-  const noteScopeSql = buildHierarchicalScopeSql({ tableAlias: 'n', ...scopeOpts });
+  return {
+    obsScopeSql: buildHierarchicalScopeSql({ tableAlias: 'o', ...scopeOpts }),
+    noteScopeSql: buildHierarchicalScopeSql({ tableAlias: 'n', ...scopeOpts }),
+  };
+}
 
+function countScopedCorpusSize(
+  db: ReturnType<typeof getDb>,
+  obsScopeSql: { clause: string; params: unknown[] },
+  noteScopeSql: { clause: string; params: unknown[] }
+): number {
   const row = db
     .prepare(
       `SELECT
@@ -2013,25 +2025,42 @@ function pruneStopEntitySeeds(
 ): void {
   if (entitySeeds.size === 0) return;
 
+  const { obsScopeSql, noteScopeSql } = buildScopedCorpusSql(ctx);
   const seedIds = Array.from(entitySeeds.keys());
   const seedPlaceholders = seedIds.map(() => '?').join(',');
+  // Count distinct in-scope neighbors (matching countScopedCorpusSize) so edges
+  // belonging to other projects or users never inflate a seed's local degree.
   const degreeRows = db
     .prepare(
       `
-      SELECT seed_id, COUNT(DISTINCT neighbor_id) AS degree
-      FROM (
-        SELECT source_id AS seed_id, target_id AS neighbor_id
+      WITH raw_neighbors AS (
+        SELECT source_id AS seed_id, target_type AS neighbor_type, target_id AS neighbor_id
         FROM entity_edges
         WHERE source_id IN (${seedPlaceholders}) AND target_id != source_id
         UNION ALL
-        SELECT target_id AS seed_id, source_id AS neighbor_id
+        SELECT target_id AS seed_id, source_type AS neighbor_type, source_id AS neighbor_id
         FROM entity_edges
         WHERE target_id IN (${seedPlaceholders}) AND source_id != target_id
+      )
+      SELECT seed_id, COUNT(DISTINCT neighbor_id) AS degree
+      FROM (
+        SELECT rn.seed_id, rn.neighbor_id
+        FROM raw_neighbors rn
+        JOIN observations o ON rn.neighbor_type = 'observation' AND o.id = rn.neighbor_id
+        WHERE ${obsScopeSql.clause}
+        UNION ALL
+        SELECT rn.seed_id, rn.neighbor_id
+        FROM raw_neighbors rn
+        JOIN notes n ON rn.neighbor_type IN ('note', 'lesson') AND n.id = rn.neighbor_id
+        WHERE ${noteScopeSql.clause}
       )
       GROUP BY seed_id
       `
     )
-    .all(...seedIds, ...seedIds) as Array<{ seed_id: string; degree: number }>;
+    .all(...seedIds, ...seedIds, ...obsScopeSql.params, ...noteScopeSql.params) as Array<{
+    seed_id: string;
+    degree: number;
+  }>;
 
   for (const row of degreeRows) {
     const seed = entitySeeds.get(row.seed_id);
@@ -2047,7 +2076,7 @@ function pruneStopEntitySeeds(
     return;
   }
 
-  const corpusSize = countScopedCorpusSize(db, ctx);
+  const corpusSize = countScopedCorpusSize(db, obsScopeSql, noteScopeSql);
   if (corpusSize < STOP_ENTITY_MIN_CORPUS) return;
 
   const maxDegree = corpusSize * STOP_ENTITY_MAX_RATIO;
@@ -2882,22 +2911,39 @@ function gatherEntityGraphCandidates(
   pruneStopEntitySeeds(db, parsed.ctx, entitySeeds);
   if (entitySeeds.size === 0) return;
 
-  const seedIds = Array.from(entitySeeds.keys());
-  const seedPlaceholders = seedIds.map(() => '?').join(',');
-  const edges = db
-    .prepare(
-      `
-      SELECT source_type, source_id, target_type, target_id
+  const edgesPerSeedStmt = db.prepare(
+    `
+    SELECT source_type, source_id, target_type, target_id
+    FROM (
+      SELECT source_type, source_id, target_type, target_id, created_at, rowid AS edge_rowid
       FROM entity_edges
-      WHERE source_id IN (${seedPlaceholders}) OR target_id IN (${seedPlaceholders})
-      `
+      WHERE source_id = ? AND target_id != source_id
+      UNION ALL
+      SELECT source_type, source_id, target_type, target_id, created_at, rowid AS edge_rowid
+      FROM entity_edges
+      WHERE target_id = ? AND source_id != target_id
     )
-    .all(...seedIds, ...seedIds) as Array<{
+    ORDER BY created_at DESC, edge_rowid DESC
+    LIMIT ?
+    `
+  );
+  const edges: Array<{
     source_type: string;
     source_id: string;
     target_type: string;
     target_id: string;
-  }>;
+  }> = [];
+  for (const seedId of entitySeeds.keys()) {
+    const seedEdges = edgesPerSeedStmt.all(seedId, seedId, MAX_ENTITY_EDGES_PER_SEED) as Array<{
+      source_type: string;
+      source_id: string;
+      target_type: string;
+      target_id: string;
+    }>;
+    for (const edge of seedEdges) {
+      edges.push(edge);
+    }
+  }
 
   const recordTypeSet = new Set<MemoryRecordType>(parsed.recordTypes);
   const linksByDocKey = new Map<string, Map<string, EntitySeed>>();
