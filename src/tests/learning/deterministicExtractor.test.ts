@@ -14,6 +14,7 @@ import { drainEmbedQueue } from '../../learning/embedWorker';
 import {
   hybridSearch,
   MAX_ENTITY_EDGES_PER_SEED,
+  REPLACEMENT_MAX_PROMOTED,
   STOP_ENTITY_MAX_RATIO,
   STOP_ENTITY_MIN_CORPUS,
 } from '../../learning/search';
@@ -1008,7 +1009,8 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
     expect(capEdges).toHaveLength(MAX_REPLACED_BY_EDGES_PER_OBS);
   });
 
-  it('additively surfaces replacement observations via replaced_by edges without hiding the original record', async () => {
+  it('additively surfaces replacement observations via replaced_by edges under BRAIN_EMBED=none, respects before/scope/cap, and passes coding-phrase fixture', async () => {
+    process.env.BRAIN_EMBED = 'none';
     const db = getDb();
     captureObservations([
       {
@@ -1027,8 +1029,26 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
         input: 'Switched embedder-gpu from michaelf34/infinity to llama-server.',
         event_at: '2026-12-10T10:00:00.000Z',
       },
+      {
+        id: 'obs-read-neg',
+        scope: 'project',
+        project_id: 'nb-rep-read',
+        kind: 'prompt',
+        input: 'We have not yet migrated from michaelf34/infinity to vllm.',
+        event_at: '2026-12-11T10:00:00.000Z',
+      },
     ]);
 
+    // Control BEFORE extraction (no replaced_by edge): querying "port 7997" only finds obs-read-old
+    const beforeEdges = await hybridSearch({
+      q: 'port 7997',
+      project_id: 'nb-rep-read',
+      record_types: ['observation'],
+      limit: 5,
+    });
+    expect(beforeEdges.results.map((r) => r.id)).toEqual(['obs-read-old']);
+
+    // Run deterministic extractor -> emits replaced_by to obs-read-new, NOT to negated obs-read-neg
     const rows = db
       .prepare("SELECT * FROM observations WHERE project_id = 'nb-rep-read' ORDER BY event_at ASC")
       .all() as any[];
@@ -1036,18 +1056,62 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
       extractAndLinkObservationEntities(db, r);
     }
 
-    // Query only mentions "port 7997" (present in old obs, absent from new obs)
+    // Additive: both original observation and its newer replacement are returned; negated obs is NOT
     const res = await hybridSearch({
       q: 'port 7997',
       project_id: 'nb-rep-read',
       record_types: ['observation'],
       limit: 5,
     });
-
     const ids = res.results.map((r) => r.id);
-    // Additive: both original observation and its newer replacement are returned
     expect(ids).toContain('obs-read-old');
     expect(ids).toContain('obs-read-new');
+    expect(ids).not.toContain('obs-read-neg');
+
+    // Time filter (`before`) must prevent newer replacement from leaking into historical queries
+    const beforeRes = await hybridSearch({
+      q: 'port 7997',
+      project_id: 'nb-rep-read',
+      record_types: ['observation'],
+      before: '2026-12-05T00:00:00.000Z',
+      limit: 5,
+    });
+    expect(beforeRes.results.map((r) => r.id)).toEqual(['obs-read-old']);
+
+    // Promotion cap (REPLACEMENT_MAX_PROMOTED): 13 distinct replacement targets on one seed -> capped at 10
+    captureObservations([
+      {
+        id: 'obs-pcap-src',
+        scope: 'project',
+        project_id: 'nb-rep-pcap',
+        kind: 'prompt',
+        input: 'UniquePromotionAnchorToken configuration',
+        event_at: '2026-12-01T10:00:00.000Z',
+      },
+      ...Array.from({ length: REPLACEMENT_MAX_PROMOTED + 3 }, (_, i) => ({
+        id: `obs-pcap-tgt-${i}`,
+        scope: 'project' as const,
+        project_id: 'nb-rep-pcap',
+        kind: 'prompt' as const,
+        input: `Replacement update ${i} without anchor keyword`,
+        event_at: `2026-12-10T10:${String(i).padStart(2, '0')}:00.000Z`,
+      })),
+    ]);
+    const insertRep = db.prepare(`
+      INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation, created_at)
+      VALUES (?, 'observation', 'obs-pcap-src', 'observation', ?, 'replaced_by', ?)
+    `);
+    for (let i = 0; i < REPLACEMENT_MAX_PROMOTED + 3; i++) {
+      insertRep.run(`edge_pcap_${i}`, `obs-pcap-tgt-${i}`, 1_800_000_000 + i);
+    }
+    const pcapRes = await hybridSearch({
+      q: 'UniquePromotionAnchorToken',
+      project_id: 'nb-rep-pcap',
+      record_types: ['observation'],
+      limit: 50,
+    });
+    // 1 source observation + at most REPLACEMENT_MAX_PROMOTED replacement targets
+    expect(pcapRes.results.length).toBe(1 + REPLACEMENT_MAX_PROMOTED);
   });
 
   it('handles mixed event_at/created_at timestamps, late arrivals, FTS fallback, fenced code/diffs, and degree/obs caps', () => {
