@@ -11,6 +11,7 @@ import {
 import {
   extractDeterministicEntities,
   extractAndLinkObservationEntities,
+  extractReplacementTransitions,
 } from '../learning/deterministicExtractor';
 
 const DEFAULT_REDERIVE_BATCH_SIZE = 200;
@@ -446,6 +447,15 @@ export function rederiveObservations(options?: RederiveOptions): RederiveResult 
        AND ee.relation = 'mentions'`
   );
 
+  const existingReplacedByEdgesStmt = db.prepare(
+    `SELECT id AS edge_id, metadata_json AS edge_metadata_json
+     FROM entity_edges
+     WHERE source_type = 'observation'
+       AND target_type = 'observation'
+       AND target_id = ?
+       AND relation = 'replaced_by'`
+  );
+
   const deleteEdgeStmt = db.prepare(`DELETE FROM entity_edges WHERE id = ?`);
   const pruneOrphanAutoEntityStmt = db.prepare(
     `DELETE FROM entities
@@ -548,7 +558,65 @@ export function rederiveObservations(options?: RederiveOptions): RederiveResult 
         }
       }
 
-      if (missingCount > 0) {
+      // Reconcile deterministic 'replaced_by' edges targeting this observation
+      // (preserves manual/curated replaced_by edges lacking deterministic_extractor source).
+      const replacements = scoped.ok
+        ? extractReplacementTransitions({
+            kind: row.kind,
+            input: row.input,
+            output: row.output,
+          })
+        : [];
+      const desiredReplacementKeys = new Set(
+        replacements.map((r) => `${r.oldSubject.toLowerCase()}\0${r.newSubject.toLowerCase()}`)
+      );
+      const existingRepEdges = existingReplacedByEdgesStmt.all(row.id) as Array<{
+        edge_id: string;
+        edge_metadata_json: string | null;
+      }>;
+      const keptReplacementKeys = new Set<string>();
+      const staleRepEdgeIds: string[] = [];
+
+      for (const repEdge of existingRepEdges) {
+        if (
+          typeof repEdge.edge_metadata_json !== 'string' ||
+          !repEdge.edge_metadata_json.includes('"source":"deterministic_extractor"')
+        ) {
+          continue;
+        }
+        let edgeKey: string | null = null;
+        try {
+          const parsedMeta = JSON.parse(repEdge.edge_metadata_json) as {
+            old?: unknown;
+            new?: unknown;
+          };
+          if (typeof parsedMeta.old === 'string' && typeof parsedMeta.new === 'string') {
+            edgeKey = `${parsedMeta.old.toLowerCase()}\0${parsedMeta.new.toLowerCase()}`;
+          }
+        } catch {
+          // Malformed metadata on auto-extracted edge -> treat as stale
+        }
+        if (edgeKey && desiredReplacementKeys.has(edgeKey)) {
+          keptReplacementKeys.add(edgeKey);
+        } else {
+          staleRepEdgeIds.push(repEdge.edge_id);
+        }
+      }
+
+      if (staleRepEdgeIds.length > 0) {
+        staleEdgesRemoved += staleRepEdgeIds.length;
+        if (!dryRun) {
+          for (const edgeId of staleRepEdgeIds) {
+            deleteEdgeStmt.run(edgeId);
+          }
+        }
+      }
+
+      const missingReplacements = replacements.filter(
+        (r) => !keptReplacementKeys.has(`${r.oldSubject.toLowerCase()}\0${r.newSubject.toLowerCase()}`)
+      ).length;
+
+      if (missingCount > 0 || missingReplacements > 0) {
         entitiesRelinked += missingCount;
         if (!dryRun) {
           extractAndLinkObservationEntities(db, {
