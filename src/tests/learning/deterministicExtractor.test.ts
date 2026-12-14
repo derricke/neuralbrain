@@ -1124,6 +1124,7 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
         input: [
           'We have not yet migrated from Passport to BetterAuth.',
           "The queue wasn't migrated from Redis to Valkey.",
+          'We may already have migrated from Passport to BetterAuth.',
           'We should have replaced Redis with Valkey.',
           'If we eventually decide to switch from Nomic to Qwen3, let me know.',
           '```ts',
@@ -1137,11 +1138,12 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
       })
     ).toEqual([]);
 
-    // Plain markdown bullets, month "May", and lines after a one-line triple-backtick span must STILL match
+    // Plain markdown bullets (even after a horizontal rule ---), month "May", and lines after a one-line triple-backtick span must STILL match
     expect(
       extractReplacementTransitions({
         kind: 'prompt',
         input: [
+          '---',
           '- Replaced Redis with Valkey.',
           'In May we migrated from Passport to BetterAuth.',
           '```npm test```',

@@ -655,14 +655,14 @@ const REPLACEMENT_INTERROGATIVE_START_RE =
 // Full pre-match clause guard: rejects negation (including any *n't contraction), conditionals,
 // and modals/planned intent anywhere in the clause before the transition verb.
 const REPLACEMENT_BLOCKED_CLAUSE_RE =
-  /\b(?:if|whether|unless|not|never|no|none|cannot|[a-z]+n['’]t|should|would|could|might|may\s+(?:have|be|not|switch|migrate|replace|move|transition)|plan(?:ning)?\s+to|going\s+to|want\s+to|need\s+to|consider(?:ing)?|thinking\s+(?:of|about)|about\s+to|trying\s+to)\b/i;
+  /\b(?:if|whether|unless|not|never|no|none|cannot|[a-z]+n['’]t|should|would|could|might|may(?:['’]ve|\s+(?:(?:already|also|well|even|actually|possibly|just)\s+){0,2}(?:have|be|not|switch|migrate|replace|move|transition))|plan(?:ning)?\s+to|going\s+to|want\s+to|need\s+to|consider(?:ing)?|thinking\s+(?:of|about)|about\s+to|trying\s+to)\b/i;
 const REPLACEMENT_FROM_TO_RE =
   /\b(?:switched|migrated|transitioned|moved)\s{1,3}(?:(?:[a-zA-Z0-9_./:@`'\"-]{1,40})\s{1,3})?from\s{1,3}([`'\"a-zA-Z0-9_./:@-]{2,64})\s{1,3}to\s{1,3}([`'\"a-zA-Z0-9_./:@-]{2,64})/gi;
 const REPLACEMENT_WITH_RE =
   /\breplaced\s{1,3}([`'\"a-zA-Z0-9_./:@-]{2,64})\s{1,3}with\s{1,3}([`'\"a-zA-Z0-9_./:@-]{2,64})/gi;
 const REPLACEMENT_FENCE_LINE_RE = /^\s*(```|~~~)/;
-const REPLACEMENT_DIFF_HEADER_OR_ADD_RE = /^(?:diff --git |@@\s|\+\+\+\s|---\s|\+|-(?!\s))/;
-const REPLACEMENT_DIFF_EVIDENCE_RE = /^(?:diff --git |@@\s|\+\+\+\s|---\s|\+)/m;
+const REPLACEMENT_DIFF_HEADER_OR_ADD_RE = /^(?:diff --git |@@ |\+\+\+ |--- |\+|-(?!\s))/;
+const REPLACEMENT_DIFF_EVIDENCE_RE = /^(?:diff --git |@@ |\+\+\+ |--- |\+)/m;
 const REPLACEMENT_TECH_CHAR_RE = /[/.:_\-@]/;
 const REPLACEMENT_UPPER_RE = /[A-Z]/;
 const REPLACEMENT_GENERIC_SUBJECTS = new Set([
