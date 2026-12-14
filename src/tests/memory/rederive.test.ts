@@ -380,19 +380,21 @@ describe('Rederive Derived Observation Fields (rederiveObservations + POST /main
       eventAt: '2026-12-07T10:00:00.000Z',
     });
 
-    // Stale auto-extracted replaced_by edge (from older looser rules) + a manual replaced_by edge
+    // Stale auto-extracted replaced_by edge + backwards auto-extracted edge + manual replaced_by edge
     db.prepare(
       `INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation, metadata_json)
        VALUES
          ('edge_rep_stale_auto', 'observation', 'obs_rep_src', 'observation', 'obs_rep_stale_tgt', 'replaced_by', '{"source":"deterministic_extractor","old":"LegacyBroker","new":"ModernBroker"}'),
+         ('edge_rep_backwards', 'observation', 'obs_rep_manual_tgt', 'observation', 'obs_rep_valid_tgt', 'replaced_by', '{"source":"deterministic_extractor","old":"LegacyBroker","new":"ModernBroker"}'),
          ('edge_rep_manual', 'observation', 'obs_rep_src', 'observation', 'obs_rep_manual_tgt', 'replaced_by', '{"source":"manual"}')`
     ).run();
 
     const res = rederiveObservations();
-    expect(res.stale_edges_removed).toBeGreaterThanOrEqual(1);
+    expect(res.stale_edges_removed).toBeGreaterThanOrEqual(2);
 
-    // Stale auto edge removed, manual edge preserved, valid replaced_by edge built
+    // Stale & backwards auto edges removed, manual edge preserved, valid replaced_by edge built
     expect(db.prepare('SELECT id FROM entity_edges WHERE id = ?').get('edge_rep_stale_auto')).toBeUndefined();
+    expect(db.prepare('SELECT id FROM entity_edges WHERE id = ?').get('edge_rep_backwards')).toBeUndefined();
     expect(db.prepare('SELECT id FROM entity_edges WHERE id = ?').get('edge_rep_manual')).toBeDefined();
     expect(
       db

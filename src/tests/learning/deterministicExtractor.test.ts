@@ -1123,6 +1123,7 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
         kind: 'prompt',
         input: [
           'We have not yet migrated from Passport to BetterAuth.',
+          "The queue wasn't migrated from Redis to Valkey.",
           'We should have replaced Redis with Valkey.',
           'If we eventually decide to switch from Nomic to Qwen3, let me know.',
           '```ts',
@@ -1135,6 +1136,23 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
         ].join('\n'),
       })
     ).toEqual([]);
+
+    // Plain markdown bullets, month "May", and lines after a one-line triple-backtick span must STILL match
+    expect(
+      extractReplacementTransitions({
+        kind: 'prompt',
+        input: [
+          '- Replaced Redis with Valkey.',
+          'In May we migrated from Passport to BetterAuth.',
+          '```npm test```',
+          'Switched from Nomic to Qwen3.',
+        ].join('\n'),
+      })
+    ).toEqual([
+      { oldSubject: 'Redis', newSubject: 'Valkey' },
+      { oldSubject: 'Passport', newSubject: 'BetterAuth' },
+      { oldSubject: 'Nomic', newSubject: 'Qwen3' },
+    ]);
 
     // 2. Mixed event_at vs NULL event_at (created_at fallback) on the SAME calendar date
     const sameDay0900Epoch = Math.floor(Date.parse('2026-12-01T09:00:00.000Z') / 1000);

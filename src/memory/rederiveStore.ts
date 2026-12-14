@@ -448,12 +448,19 @@ export function rederiveObservations(options?: RederiveOptions): RederiveResult 
   );
 
   const existingReplacedByEdgesStmt = db.prepare(
-    `SELECT id AS edge_id, metadata_json AS edge_metadata_json
-     FROM entity_edges
-     WHERE source_type = 'observation'
-       AND target_type = 'observation'
-       AND target_id = ?
-       AND relation = 'replaced_by'`
+    `SELECT ee.id AS edge_id,
+            ee.metadata_json AS edge_metadata_json,
+            src.rowid AS src_rowid,
+            COALESCE(src.event_at, strftime('%Y-%m-%dT%H:%M:%fZ', src.created_at, 'unixepoch')) AS src_ts,
+            tgt.rowid AS tgt_rowid,
+            COALESCE(tgt.event_at, strftime('%Y-%m-%dT%H:%M:%fZ', tgt.created_at, 'unixepoch')) AS tgt_ts
+     FROM entity_edges ee
+     LEFT JOIN observations src ON src.id = ee.source_id
+     LEFT JOIN observations tgt ON tgt.id = ee.target_id
+     WHERE ee.source_type = 'observation'
+       AND ee.target_type = 'observation'
+       AND ee.target_id = ?
+       AND ee.relation = 'replaced_by'`
   );
 
   const deleteEdgeStmt = db.prepare(`DELETE FROM entity_edges WHERE id = ?`);
@@ -573,6 +580,10 @@ export function rederiveObservations(options?: RederiveOptions): RederiveResult 
       const existingRepEdges = existingReplacedByEdgesStmt.all(row.id) as Array<{
         edge_id: string;
         edge_metadata_json: string | null;
+        src_rowid: number | null;
+        src_ts: string | null;
+        tgt_rowid: number | null;
+        tgt_ts: string | null;
       }>;
       const keptReplacementKeys = new Set<string>();
       const staleRepEdgeIds: string[] = [];
@@ -584,6 +595,14 @@ export function rederiveObservations(options?: RederiveOptions): RederiveResult 
         ) {
           continue;
         }
+        // Reject dangling or chronologically backwards edges (e.g. from pre-fix mixed timestamps)
+        const isChronologicallyValid =
+          repEdge.src_ts !== null &&
+          repEdge.tgt_ts !== null &&
+          repEdge.src_rowid !== null &&
+          repEdge.tgt_rowid !== null &&
+          (repEdge.src_ts < repEdge.tgt_ts ||
+            (repEdge.src_ts === repEdge.tgt_ts && repEdge.src_rowid < repEdge.tgt_rowid));
         let edgeKey: string | null = null;
         try {
           const parsedMeta = JSON.parse(repEdge.edge_metadata_json) as {
@@ -596,7 +615,7 @@ export function rederiveObservations(options?: RederiveOptions): RederiveResult 
         } catch {
           // Malformed metadata on auto-extracted edge -> treat as stale
         }
-        if (edgeKey && desiredReplacementKeys.has(edgeKey)) {
+        if (isChronologicallyValid && edgeKey && desiredReplacementKeys.has(edgeKey)) {
           keptReplacementKeys.add(edgeKey);
         } else {
           staleRepEdgeIds.push(repEdge.edge_id);

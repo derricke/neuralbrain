@@ -652,16 +652,17 @@ export function extractDeterministicEntities(input: {
 
 const REPLACEMENT_INTERROGATIVE_START_RE =
   /^(?:what|which|who|where|when|why|how|do|does|did|is|are|was|were|can|could|should|would|will|have|has)\b/i;
-// Full pre-match clause guard: rejects negation, conditionals, and modals/planned intent
-// anywhere in the clause before the transition verb (e.g. "have not yet migrated", "should have replaced").
+// Full pre-match clause guard: rejects negation (including any *n't contraction), conditionals,
+// and modals/planned intent anywhere in the clause before the transition verb.
 const REPLACEMENT_BLOCKED_CLAUSE_RE =
-  /\b(?:if|whether|unless|not|never|no|none|don['’]t|didn['’]t|doesn['’]t|won['’]t|wouldn['’]t|shouldn['’]t|couldn['’]t|can['’]t|cannot|haven['’]t|hasn['’]t|hadn['’]t|should|would|could|might|may|plan(?:ning)?\s+to|going\s+to|want\s+to|need\s+to|consider(?:ing)?|thinking\s+(?:of|about)|about\s+to|trying\s+to)\b/i;
+  /\b(?:if|whether|unless|not|never|no|none|cannot|[a-z]+n['’]t|should|would|could|might|may\s+(?:have|be|not|switch|migrate|replace|move|transition)|plan(?:ning)?\s+to|going\s+to|want\s+to|need\s+to|consider(?:ing)?|thinking\s+(?:of|about)|about\s+to|trying\s+to)\b/i;
 const REPLACEMENT_FROM_TO_RE =
   /\b(?:switched|migrated|transitioned|moved)\s{1,3}(?:(?:[a-zA-Z0-9_./:@`'\"-]{1,40})\s{1,3})?from\s{1,3}([`'\"a-zA-Z0-9_./:@-]{2,64})\s{1,3}to\s{1,3}([`'\"a-zA-Z0-9_./:@-]{2,64})/gi;
 const REPLACEMENT_WITH_RE =
   /\breplaced\s{1,3}([`'\"a-zA-Z0-9_./:@-]{2,64})\s{1,3}with\s{1,3}([`'\"a-zA-Z0-9_./:@-]{2,64})/gi;
-const REPLACEMENT_FENCE_LINE_RE = /^\s*(?:```|~~~)/;
-const REPLACEMENT_DIFF_LINE_RE = /^(?:diff --git |@@\s|\+\+\+\s|---\s|[+-](?!\s))|^[+-]\s/;
+const REPLACEMENT_FENCE_LINE_RE = /^\s*(```|~~~)/;
+const REPLACEMENT_DIFF_HEADER_OR_ADD_RE = /^(?:diff --git |@@\s|\+\+\+\s|---\s|\+|-(?!\s))/;
+const REPLACEMENT_DIFF_EVIDENCE_RE = /^(?:diff --git |@@\s|\+\+\+\s|---\s|\+)/m;
 const REPLACEMENT_TECH_CHAR_RE = /[/.:_\-@]/;
 const REPLACEMENT_UPPER_RE = /[A-Z]/;
 const REPLACEMENT_GENERIC_SUBJECTS = new Set([
@@ -745,24 +746,33 @@ function isValidReplacementSubject(value: string, wasQuoted: boolean, requireTec
 }
 
 function stripFencedBlocksAndDiffLines(text: string): string {
+  const hasDiffEvidence = REPLACEMENT_DIFF_EVIDENCE_RE.test(text);
   const lines = text.split(/\r?\n/);
   const kept: string[] = [];
   let inFence = false;
-  let fenceChar = '';
+  let fenceSeq = '';
   for (const line of lines) {
-    if (REPLACEMENT_FENCE_LINE_RE.test(line)) {
-      const marker = line.trim().startsWith('~~~') ? '~' : '`';
+    const fenceMatch = REPLACEMENT_FENCE_LINE_RE.exec(line);
+    if (fenceMatch) {
+      const seq = fenceMatch[1];
       if (!inFence) {
+        const restAfterOpen = line.slice(fenceMatch[0].length);
+        // One-line triple-backtick span (e.g. ```npm test```) closes on the same line
+        if (restAfterOpen.includes(seq)) {
+          continue;
+        }
         inFence = true;
-        fenceChar = marker;
-      } else if (marker === fenceChar) {
+        fenceSeq = seq;
+      } else if (seq === fenceSeq) {
         inFence = false;
-        fenceChar = '';
+        fenceSeq = '';
       }
       continue;
     }
     if (inFence) continue;
-    if (REPLACEMENT_DIFF_LINE_RE.test(line)) continue;
+    if (REPLACEMENT_DIFF_HEADER_OR_ADD_RE.test(line)) continue;
+    // Only drop "- " lines when the text has unified-diff evidence so plain markdown bullets are preserved
+    if (hasDiffEvidence && line.startsWith('- ')) continue;
     kept.push(line);
   }
   return kept.join('\n');
@@ -1029,7 +1039,21 @@ export function extractAndLinkObservationEntities(
         );
 
         const degreeProbeLimit = MAX_REPLACEMENT_SOURCE_DEGREE + 1;
-        let replacedByRemaining = MAX_REPLACED_BY_EDGES_PER_OBS;
+        const existingDetRow = db
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+             FROM entity_edges
+             WHERE source_type = 'observation'
+               AND target_type = 'observation'
+               AND target_id = ?
+               AND relation = 'replaced_by'
+               AND metadata_json LIKE '%"source":"deterministic_extractor"%'`
+          )
+          .get(obs.id) as { cnt: number } | undefined;
+        let replacedByRemaining = Math.max(
+          0,
+          MAX_REPLACED_BY_EDGES_PER_OBS - (existingDetRow?.cnt ?? 0)
+        );
 
         for (const rep of replacements) {
           if (replacedByRemaining <= 0) break;
@@ -1121,8 +1145,8 @@ export function extractAndLinkObservationEntities(
               );
               if (info.changes > 0) {
                 linkedCount++;
+                replacedByRemaining--;
               }
-              replacedByRemaining--;
             }
           }
         }
