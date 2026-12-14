@@ -142,7 +142,7 @@ const FTS_SPEC_TINY_PENALTY = 1.0;
 
 // -- Signal 3: Entity-Graph discovery & stop-entity suppression ---------------
 const MAX_ENTITY_SEEDS = 15;
-export const MAX_ENTITY_EDGES_PER_SEED = 50; // Cap newest-first edges loaded per seed so latency stays O(1)
+export const MAX_ENTITY_EDGES_PER_SEED = 50; // Cap newest-first in-scope edges loaded per seed to bound candidate hydration
 const ENTITY_SEED_FTS_LIMIT = 30;
 const ENTITY_EXTRA_MATCH_WEIGHT = 0.65; // Diminishing weight for 2nd+ matched entity on a doc
 const ENTITY_BM25_TIEBREAK_WEIGHT = 0.25; // Break same-seed entity ties using normalized record BM25
@@ -2054,13 +2054,6 @@ function pruneStopEntitySeeds(
   }
 }
 
-function normalizeEdgeRecordType(edgeNodeType: string): MemoryRecordType | null {
-  if (edgeNodeType === 'lesson') return 'note';
-  return VALID_RECORD_TYPES.has(edgeNodeType as MemoryRecordType)
-    ? (edgeNodeType as MemoryRecordType)
-    : null;
-}
-
 function collectChildProjectIds(db: ReturnType<typeof getDb>, normalizedProjectId: string): string[] {
   const range = getProjectChildRange(normalizedProjectId);
   const tables = ['notes', 'trajectories', 'observations', 'summaries', 'entities', 'actions'];
@@ -2872,74 +2865,80 @@ function gatherEntityGraphCandidates(
   pruneStopEntitySeeds(db, parsed.ctx, entitySeeds);
   if (entitySeeds.size === 0) return;
 
+  // Build one parameterized per-seed query that joins to each requested record type's table
+  // and applies full scope/user/type/time predicates (buildWhereForType) BEFORE LIMIT so
+  // out-of-scope or out-of-window edges can never starve the querying project's cap.
+  const typeBranches: string[] = [];
+  const typeBranchParams: unknown[] = [];
+  for (const rType of parsed.recordTypes) {
+    const spec = RECORD_SPECS[rType];
+    if (!spec) continue;
+    const built = buildWhereForType(spec, parsed.ctx);
+    if (built.impossible) continue;
+    const edgeTypeCond =
+      rType === 'note'
+        ? "re.neighbor_type IN ('note', 'lesson')"
+        : `re.neighbor_type = '${rType}'`;
+    typeBranches.push(
+      `SELECT '${rType}' AS record_type, re.neighbor_id, re.created_at, re.edge_rowid
+       FROM raw_edges re
+       JOIN ${spec.table} ${spec.alias} ON ${spec.alias}.id = re.neighbor_id
+       WHERE ${edgeTypeCond} AND ${built.conditions.join(' AND ')}`
+    );
+    typeBranchParams.push(...built.queryParams);
+  }
+  if (typeBranches.length === 0) return;
+
   const edgesPerSeedStmt = db.prepare(
     `
-    SELECT source_type, source_id, target_type, target_id
-    FROM (
-      SELECT source_type, source_id, target_type, target_id, created_at, rowid AS edge_rowid
+    WITH raw_edges AS (
+      SELECT target_type AS neighbor_type, target_id AS neighbor_id, created_at, rowid AS edge_rowid
       FROM entity_edges
       WHERE source_id = ? AND target_id != source_id
       UNION ALL
-      SELECT source_type, source_id, target_type, target_id, created_at, rowid AS edge_rowid
+      SELECT source_type AS neighbor_type, source_id AS neighbor_id, created_at, rowid AS edge_rowid
       FROM entity_edges
       WHERE target_id = ? AND source_id != target_id
+    )
+    SELECT record_type, neighbor_id
+    FROM (
+      ${typeBranches.join('\n      UNION ALL\n      ')}
     )
     ORDER BY created_at DESC, edge_rowid DESC
     LIMIT ?
     `
   );
-  const edges: Array<{
-    source_type: string;
-    source_id: string;
-    target_type: string;
-    target_id: string;
-  }> = [];
-  for (const seedId of entitySeeds.keys()) {
-    const seedEdges = edgesPerSeedStmt.all(seedId, seedId, MAX_ENTITY_EDGES_PER_SEED) as Array<{
-      source_type: string;
-      source_id: string;
-      target_type: string;
-      target_id: string;
-    }>;
-    for (const edge of seedEdges) {
-      edges.push(edge);
-    }
-  }
 
-  const recordTypeSet = new Set<MemoryRecordType>(parsed.recordTypes);
   const linksByDocKey = new Map<string, Map<string, EntitySeed>>();
   const missingByType = new Map<MemoryRecordType, Set<string>>();
 
-  const recordLink = (targetTypeRaw: string, targetId: string, seedId: string, seed: EntitySeed) => {
-    if (targetId === seedId) return;
-    const targetType = normalizeEdgeRecordType(targetTypeRaw);
-    if (!targetType || !recordTypeSet.has(targetType)) return;
-    const key = docKey(targetType, targetId);
-    let linkedSeeds = linksByDocKey.get(key);
-    if (!linkedSeeds) {
-      linkedSeeds = new Map();
-      linksByDocKey.set(key, linkedSeeds);
-    }
-    linkedSeeds.set(seedId, seed);
+  for (const [seedId, seed] of entitySeeds.entries()) {
+    const seedNeighbors = edgesPerSeedStmt.all(
+      seedId,
+      seedId,
+      ...typeBranchParams,
+      MAX_ENTITY_EDGES_PER_SEED
+    ) as Array<{ record_type: MemoryRecordType; neighbor_id: string }>;
 
-    if (!candidateMap.has(key)) {
-      let missing = missingByType.get(targetType);
-      if (!missing) {
-        missing = new Set();
-        missingByType.set(targetType, missing);
+    for (const row of seedNeighbors) {
+      const targetType = row.record_type;
+      const targetId = row.neighbor_id;
+      const key = docKey(targetType, targetId);
+      let linkedSeeds = linksByDocKey.get(key);
+      if (!linkedSeeds) {
+        linkedSeeds = new Map();
+        linksByDocKey.set(key, linkedSeeds);
       }
-      missing.add(targetId);
-    }
-  };
+      linkedSeeds.set(seedId, seed);
 
-  for (const edge of edges) {
-    const srcSeed = entitySeeds.get(edge.source_id);
-    if (srcSeed) {
-      recordLink(edge.target_type, edge.target_id, edge.source_id, srcSeed);
-    }
-    const tgtSeed = entitySeeds.get(edge.target_id);
-    if (tgtSeed) {
-      recordLink(edge.source_type, edge.source_id, edge.target_id, tgtSeed);
+      if (!candidateMap.has(key)) {
+        let missing = missingByType.get(targetType);
+        if (!missing) {
+          missing = new Set();
+          missingByType.set(targetType, missing);
+        }
+        missing.add(targetId);
+      }
     }
   }
 

@@ -803,6 +803,33 @@ describe('Deterministic Entity Extraction & Signal 3 RRF Activation', () => {
       limit: 10,
     });
     expect(noisyRes.results).toEqual([]);
+
+    // 55 newer out-of-scope edges (> MAX_ENTITY_EDGES_PER_SEED) must NOT starve proj-clean
+    const extraNoisyCount = MAX_ENTITY_EDGES_PER_SEED + 5;
+    captureObservations(
+      Array.from({ length: extraNoisyCount }, (_, i) => ({
+        id: `obs-noisy-newer-${i}`,
+        scope: 'project' as const,
+        project_id: 'proj-noisy',
+        kind: 'prompt' as const,
+        input: `newer noisy telemetry ${i}`,
+      }))
+    );
+    const insertTimedEdge = db.prepare(`
+      INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation, created_at)
+      VALUES (?, 'entity', 'ent_global_mesh', 'observation', ?, 'mentions', ?)
+    `);
+    for (let i = 0; i < extraNoisyCount; i++) {
+      insertTimedEdge.run(`edge_noisy_newer_${i}`, `obs-noisy-newer-${i}`, 2_000_000_000 + i);
+    }
+    const cleanAfterFlood = await hybridSearch({
+      q: 'MeshGateway',
+      project_id: 'proj-clean',
+      include_global: true,
+      record_types: ['observation'],
+      limit: 10,
+    });
+    expect(cleanAfterFlood.results.map((r) => r.id).sort()).toEqual(['obs-clean-0', 'obs-clean-1']);
   });
 
   it('extractReplacementTransitions matches narrow coding transitions and ignores casual/interrogative/negated text', () => {
