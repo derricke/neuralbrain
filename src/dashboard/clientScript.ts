@@ -486,7 +486,7 @@ export const dashboardJs = `
         updateAuthStatusUI();
         if (isSessionAuthenticated || !authRequiredFlag) {
           connectLiveFeed();
-          fetchStats();
+          await fetchStats();
           if (activeTab !== 'overview') {
             refreshActiveTab();
           }
@@ -1308,16 +1308,26 @@ export const dashboardJs = `
   }
 
   function switchTab(tabKey, pushHistory = true) {
-    if (pushHistory && tabHistoryStack[tabHistoryStack.length - 1] !== tabKey) {
-      tabHistoryStack.push(tabKey);
-      if (tabHistoryStack.length > 20) tabHistoryStack.shift();
-      if (window.history && typeof window.history.pushState === 'function') {
+    const targetHash = '#tab-' + tabKey;
+    if (pushHistory) {
+      if (tabHistoryStack[tabHistoryStack.length - 1] !== tabKey) {
+        tabHistoryStack.push(tabKey);
+        if (tabHistoryStack.length > 20) tabHistoryStack.shift();
+      }
+      if (
+        window.location.hash !== targetHash &&
+        window.history &&
+        typeof window.history.pushState === 'function'
+      ) {
         try {
-          window.history.pushState({ tab: tabKey }, '', '#tab-' + tabKey);
+          window.history.pushState({ tab: tabKey }, '', targetHash);
         } catch {
           // ignore
         }
       }
+    } else if (tabHistoryStack[tabHistoryStack.length - 1] !== tabKey) {
+      tabHistoryStack.push(tabKey);
+      if (tabHistoryStack.length > 20) tabHistoryStack.shift();
     }
 
     activeTab = tabKey;
@@ -1431,6 +1441,10 @@ export const dashboardJs = `
       syncKnownProjects();
       syncTaskTypes();
       renderHeaderAndOverview(false);
+      if (activeTab === 'conformance') {
+        renderFailurePatternsTable();
+        renderDeadLettersSection();
+      }
     } catch (err) {
       if (swrCache.stats) renderHeaderAndOverview(false);
       showToast('Error fetching dashboard stats: ' + err.message, 'rose');
@@ -9625,6 +9639,8 @@ export const dashboardJs = `
     initLiveFeed();
     const initialTab = getTabFromHash();
     if (initialTab && initialTab !== 'overview') {
+      tabHistoryStack.length = 0;
+      tabHistoryStack.push(initialTab);
       switchTab(initialTab, false);
     }
     checkAuthStatus();
