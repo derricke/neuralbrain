@@ -84,6 +84,13 @@ export function createDirectBrainMcpHandlers(
   return {
     brainSearch: async (args) => {
       try {
+        const resolvedQuery = (args.q ?? args.query ?? '').trim();
+        if (!resolvedQuery) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'brain_search requires a non-empty `q` (or `query`) string.' }],
+          };
+        }
         const targetProjectId = args.project_id || defaultProjectId;
         const filters: Record<string, any> = {};
         if (args.type && args.type.length > 0) filters.type = args.type;
@@ -94,7 +101,7 @@ export function createDirectBrainMcpHandlers(
         if (args.user_id) filters.user_id = args.user_id;
 
         const data = await hybridSearch({
-          q: args.q,
+          q: resolvedQuery,
           record_types: (args.record_types && args.record_types.length > 0
             ? args.record_types
             : ['note', 'trajectory']) as any,

@@ -81,7 +81,8 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
   }
 
   const brainSearch = async (args: {
-    q: string;
+    q?: string;
+    query?: string;
     record_types?: string[];
     project_id?: string;
     include_ancestors?: boolean;
@@ -115,9 +116,21 @@ export function createBrainMcpHandlers(options: BrainMcpServerOptions = {}) {
     dedupe_pairs?: boolean;
     limit?: number;
   }) => {
+    const resolvedQuery = (args.q ?? args.query ?? '').trim();
+    if (!resolvedQuery) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text' as const,
+            text: 'brain_search requires a non-empty `q` (or `query`) string.',
+          },
+        ],
+      };
+    }
     const targetProjectId = args.project_id || defaultProjectId;
     const body: Record<string, any> = {
-      q: args.q,
+      q: resolvedQuery,
       record_types:
         args.record_types && args.record_types.length > 0 ? args.record_types : ['note', 'trajectory'],
       include_ancestors: args.include_ancestors !== false,
@@ -821,7 +834,8 @@ export function createBrainMcpServer(options: BrainMcpServerOptions = {}): McpSe
     'brain_search',
     'Search across memories, trajectories, observations, summaries, entities, and actions with 3-signal hybrid dense + FTS5 BM25 + Entity-Graph RRF retrieval. Surfaces "degraded" verbatim when vector search is unavailable so the agent can tell BM25-only results from hybrid ones. Call before starting non-trivial work.',
     {
-      q: z.string().describe('Search query text'),
+      q: z.string().optional().describe('Search query text'),
+      query: z.string().optional().describe('Alias for q (search query text)'),
       record_types: z
         .array(z.string())
         .default(['note', 'trajectory'])
