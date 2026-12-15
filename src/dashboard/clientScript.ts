@@ -4747,6 +4747,14 @@ export const dashboardJs = `
     if (btnClearDl) {
       btnClearDl.addEventListener('click', confirmClearDeadLetters);
     }
+    const btnPruneFp = document.getElementById('btnPruneFailurePatterns');
+    if (btnPruneFp) {
+      btnPruneFp.addEventListener('click', () => handlePruneFailurePatterns(false));
+    }
+    const btnClearFp = document.getElementById('btnClearFailurePatterns');
+    if (btnClearFp) {
+      btnClearFp.addEventListener('click', () => handlePruneFailurePatterns(true));
+    }
   }
 
   async function runConformanceDiagnostics() {
@@ -4846,11 +4854,61 @@ export const dashboardJs = `
     resultsContainer.replaceChildren(table);
   }
 
+  async function dismissFailurePattern(id, btnEl) {
+    if (!id) return;
+    if (btnEl) btnEl.disabled = true;
+    try {
+      const resp = await apiFetch('/dashboard/api/failure-patterns/' + encodeURIComponent(id), {
+        method: 'DELETE',
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error?.message || 'Failed to dismiss failure pattern');
+      showToast('Failure pattern dismissed.', 'emerald');
+      await fetchStats();
+    } catch (err) {
+      showToast('Dismiss failed: ' + (err && err.message ? err.message : String(err)), 'rose');
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
+  async function handlePruneFailurePatterns(clearAll) {
+    const btnPrune = document.getElementById('btnPruneFailurePatterns');
+    const btnClear = document.getElementById('btnClearFailurePatterns');
+    if (btnPrune) btnPrune.disabled = true;
+    if (btnClear) btnClear.disabled = true;
+    try {
+      const resp = await apiFetch('/dashboard/api/failure-patterns/prune', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ all: Boolean(clearAll) }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error?.message || 'Failed to prune failure patterns');
+      const count = typeof data.deleted === 'number' ? data.deleted : 0;
+      showToast(
+        count > 0
+          ? 'Removed ' + count + ' failure pattern' + (count === 1 ? '' : 's') + '.'
+          : 'No matching noise or stale failure patterns to remove.',
+        count > 0 ? 'emerald' : 'subtle'
+      );
+      await fetchStats();
+    } catch (err) {
+      showToast('Prune failed: ' + (err && err.message ? err.message : String(err)), 'rose');
+    } finally {
+      renderFailurePatternsTable();
+    }
+  }
+
   function renderFailurePatternsTable() {
     const container = document.getElementById('failurePatternsContainer');
     if (!container || !statsData) return;
 
     const list = statsData.failure_patterns || [];
+    const btnPrune = document.getElementById('btnPruneFailurePatterns');
+    const btnClear = document.getElementById('btnClearFailurePatterns');
+    if (btnPrune) btnPrune.disabled = list.length === 0;
+    if (btnClear) btnClear.disabled = list.length === 0;
+
     container.replaceChildren();
 
     if (list.length === 0) {
@@ -4869,17 +4927,33 @@ export const dashboardJs = `
           el('th', {}, 'Task Type'),
           el('th', {}, 'Occurrences (SQL UPSERT)'),
           el('th', {}, 'Last Seen'),
-          el('th', {}, 'Error Verbatim Pattern')
+          el('th', {}, 'Error Verbatim Pattern'),
+          el('th', {}, 'Action')
         )
       ),
       el('tbody', {},
         ...list.map((fp) => {
+          const dismissBtn = el('button', {
+            type: 'button',
+            className: 'btn',
+            style: { padding: '4px 10px', fontSize: '12px' },
+            onClick: () => dismissFailurePattern(fp.id, dismissBtn),
+          }, 'Dismiss');
+          const statusTags = [];
+          if (fp.is_noise) statusTags.push(createBadge('noise', 'amber', true));
+          if (fp.is_stale) statusTags.push(createBadge('stale', 'subtle', true));
           return el('tr', {},
             el('td', {}, createBadge(fp.project_id || 'global', 'subtle', true)),
             el('td', {}, el('span', { className: 'code-pill' }, fp.task_type)),
-            el('td', {}, createBadge(String(fp.count), 'rose', true)),
+            el('td', {},
+              el('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+                createBadge(String(fp.count), 'rose', true),
+                ...statusTags
+              )
+            ),
             el('td', {}, el('span', { className: 'text-mono', style: { fontSize: '12px' } }, formatTimestamp(fp.last_seen_at))),
-            el('td', {}, el('pre', { className: 'code-block', style: { padding: '6px 10px', fontSize: '12px', margin: 0 }, textContent: fp.error_text }))
+            el('td', {}, el('pre', { className: 'code-block', style: { padding: '6px 10px', fontSize: '12px', margin: 0 }, textContent: fp.error_text })),
+            el('td', {}, dismissBtn)
           );
         })
       )

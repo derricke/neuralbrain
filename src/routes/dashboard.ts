@@ -29,6 +29,12 @@ import { listNotes } from '../memory/noteStore';
 import { listTrajectories } from '../memory/trajectoryStore';
 import { listObservations } from '../memory/observationStore';
 import {
+  deleteFailurePattern,
+  isTransientFailureError,
+  pruneFailurePatterns,
+  resolveFailurePatternTtlDays,
+} from '../memory/failurePatternStore';
+import {
   getKnowledgeGraph,
   linkEntities,
   listEntities,
@@ -332,9 +338,26 @@ dashboardRouter.get('/api/stats', async (_req: Request, res: Response, next: Nex
       `)
       .get() as any;
 
-    // Failure patterns count
-    const fpRow = db.prepare('SELECT COUNT(*) as count FROM failure_patterns').get() as any;
-    const fpTotal = fpRow?.count ?? 0;
+    // Failure patterns (count only active non-transient, non-stale patterns for health score)
+    const ttlDays = resolveFailurePatternTtlDays();
+    const fpCutoffEpoch =
+      ttlDays > 0 ? Math.floor(Date.now() / 1000) - Math.floor(ttlDays * 86400) : null;
+    const rawFailurePatterns = db
+      .prepare('SELECT * FROM failure_patterns ORDER BY count DESC, last_seen_at DESC LIMIT 50')
+      .all() as any[];
+    const failurePatterns = rawFailurePatterns.map((fp) => ({
+      ...fp,
+      is_noise: isTransientFailureError(String(fp.error_text ?? '')),
+      is_stale: fpCutoffEpoch !== null && Number(fp.last_seen_at) < fpCutoffEpoch,
+    }));
+    const allFpMeta = db
+      .prepare('SELECT error_text, last_seen_at FROM failure_patterns')
+      .all() as Array<{ error_text: string; last_seen_at: number }>;
+    const fpTotal = allFpMeta.filter(
+      (fp) =>
+        !isTransientFailureError(String(fp.error_text ?? '')) &&
+        (fpCutoffEpoch === null || Number(fp.last_seen_at) >= fpCutoffEpoch)
+    ).length;
 
     // Dead letters count
     const dlRow = db.prepare('SELECT COUNT(*) as count FROM dead_letters').get() as any;
@@ -455,10 +478,7 @@ dashboardRouter.get('/api/stats', async (_req: Request, res: Response, next: Nex
       }));
     }
 
-    // 10. Failure Patterns
-    const failurePatterns = db
-      .prepare('SELECT * FROM failure_patterns ORDER BY count DESC, last_seen_at DESC LIMIT 50')
-      .all() as any[];
+    // 10. Failure Patterns (already queried and annotated above)
 
     // 11. Dead Letters
     const dlItems = db
@@ -770,6 +790,39 @@ dashboardRouter.get('/api/dead-letters', (req: Request, res: Response, next: Nex
       limit,
       offset,
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /dashboard/api/failure-patterns/:id: Dismiss a single failure pattern
+dashboardRouter.delete('/api/failure-patterns/:id', checkDashboardCsrf, (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    if (!id) {
+      res.status(400).json({ error: { code: 'INVALID_ID', message: 'Failure pattern id is required' } });
+      return;
+    }
+    const result = deleteFailurePattern(id);
+    if (!result.deleted) {
+      res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Failure pattern not found' } });
+      return;
+    }
+    logger.info({ id }, 'failure pattern dismissed via dashboard');
+    res.json({ success: true, id, deleted: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /dashboard/api/failure-patterns/prune: Prune transient noise and stale failure patterns (or all)
+dashboardRouter.post('/api/failure-patterns/prune', checkDashboardCsrf, (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rawBody = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const clearAll = rawBody.all === true;
+    const result = pruneFailurePatterns({ includeStale: true, clearAll });
+    logger.info({ clearAll, deleted: result.deleted }, 'failure patterns pruned via dashboard');
+    res.json({ success: true, deleted: result.deleted });
   } catch (err) {
     next(err);
   }

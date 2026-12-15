@@ -1096,6 +1096,23 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
             </h2>
             <div class="card-subtitle">Grouped by (project_id, task_type, error_text) with atomic SQL UPSERT counter</div>
           </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button id="btnPruneFailurePatterns" type="button" class="btn">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <path d="M3 6h18"></path>
+                <path d="M8 6V4h8v2"></path>
+                <path d="M19 6l-1 14H6L5 6"></path>
+              </svg>
+              <span class="btn-label">Prune Noise &amp; Stale</span>
+            </button>
+            <button id="btnClearFailurePatterns" type="button" class="btn btn-rose">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <polyline points="3 6 5 6 21 6"></polyline>
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+              </svg>
+              <span class="btn-label">Clear All</span>
+            </button>
+          </div>
         </div>
         <div id="failurePatternsContainer" class="table-responsive"></div>
       </div>

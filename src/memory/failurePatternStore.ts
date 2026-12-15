@@ -51,11 +51,37 @@ const TRANSIENT_FAILURE_PATTERNS: RegExp[] = [
   /\b(SCHEMA_INVALID|SCOPE_REQUIRED)\b/,
   /\bfile does not exist\b/i,
   /\bno such file or directory\b/i,
+  /^Task failed$/i,
+  /\btarget content not found in the file\b/i,
+  /\btask is not running\b/i,
+  /\bLease ['"][^'"]+['"] has expired\b/i,
+  /\bMCP Transport Error:\s*fetch failed\b/i,
 ];
+
+export const DEFAULT_FAILURE_PATTERN_TTL_DAYS = 30;
+
+/**
+ * Returns the configured TTL (in days) after which unseen failure patterns expire
+ * from push-injection and active counts. Set `BRAIN_FAILURE_PATTERN_TTL_DAYS=0` to disable.
+ */
+export function resolveFailurePatternTtlDays(override?: number): number {
+  if (typeof override === 'number' && Number.isFinite(override) && override >= 0) {
+    return override;
+  }
+  const raw = process.env.BRAIN_FAILURE_PATTERN_TTL_DAYS?.trim();
+  if (raw !== undefined && raw !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  }
+  return DEFAULT_FAILURE_PATTERN_TTL_DAYS;
+}
 
 /**
  * Returns true for transient agent/tool mistakes (schema validation errors,
- * missing-file probes) that should not be persisted or surfaced as failure patterns.
+ * missing-file probes, edit target misses, expired leases, generic task wrappers)
+ * that should not be persisted or surfaced as failure patterns.
  */
 export function isTransientFailureError(errorText: string): boolean {
   return TRANSIENT_FAILURE_PATTERNS.some((re) => re.test(errorText));
@@ -198,6 +224,7 @@ export function getFailurePatterns(params: {
   includeChildren?: boolean;
   includeGlobal?: boolean;
   userId?: string | null;
+  maxAgeDays?: number;
   limit?: number;
 }): FailurePattern[] {
   const db = getDb();
@@ -217,6 +244,13 @@ export function getFailurePatterns(params: {
   if (params.taskType) {
     conditions.push('task_type = ?');
     queryParams.push(params.taskType.trim());
+  }
+
+  const ttlDays = resolveFailurePatternTtlDays(params.maxAgeDays);
+  if (ttlDays > 0) {
+    const cutoffEpoch = Math.floor(Date.now() / 1000) - Math.floor(ttlDays * 86400);
+    conditions.push('last_seen_at >= ?');
+    queryParams.push(cutoffEpoch);
   }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -252,6 +286,62 @@ export function getFailurePatterns(params: {
     );
     throw error;
   }
+}
+
+export function deleteFailurePattern(id: string): { deleted: boolean } {
+  const cleanId = id.trim();
+  if (!cleanId) return { deleted: false };
+  const db = getDb();
+  const res = db.prepare('DELETE FROM failure_patterns WHERE id = ?').run(cleanId);
+  return { deleted: (res.changes ?? 0) > 0 };
+}
+
+export function pruneFailurePatterns(options?: {
+  includeStale?: boolean;
+  maxAgeDays?: number;
+  clearAll?: boolean;
+}): { deleted: number } {
+  const db = getDb();
+  if (options?.clearAll) {
+    const res = db.prepare('DELETE FROM failure_patterns').run();
+    return { deleted: Number(res.changes ?? 0) };
+  }
+
+  const includeStale = options?.includeStale !== false;
+  const ttlDays = resolveFailurePatternTtlDays(options?.maxAgeDays);
+  const cutoffEpoch =
+    includeStale && ttlDays > 0
+      ? Math.floor(Date.now() / 1000) - Math.floor(ttlDays * 86400)
+      : null;
+
+  const rows = db
+    .prepare('SELECT id, error_text, last_seen_at FROM failure_patterns')
+    .all() as Array<{ id: string; error_text: string; last_seen_at: number }>;
+
+  const idsToDelete: string[] = [];
+  for (const row of rows) {
+    const isNoise = isTransientFailureError(row.error_text);
+    const isStale = cutoffEpoch !== null && Number(row.last_seen_at) < cutoffEpoch;
+    if (isNoise || isStale) {
+      idsToDelete.push(row.id);
+    }
+  }
+
+  if (idsToDelete.length === 0) {
+    return { deleted: 0 };
+  }
+
+  const delStmt = db.prepare('DELETE FROM failure_patterns WHERE id = ?');
+  const tx = transaction(db, () => {
+    let deleted = 0;
+    for (const id of idsToDelete) {
+      const res = delStmt.run(id);
+      deleted += Number(res.changes ?? 0);
+    }
+    return deleted;
+  });
+
+  return { deleted: tx() };
 }
 
 export function formatCriticalWarnings(
