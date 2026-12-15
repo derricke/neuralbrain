@@ -70,7 +70,7 @@ import {
 } from './consolidation/candidates';
 import { verifyAndStoreSummary } from './consolidation/gate';
 import { runAiConformanceDiagnostics } from './consolidation/fixtures';
-import { runConsolidation } from './consolidation/runner';
+import { releaseLease, runConsolidation } from './consolidation/runner';
 import { describeAiConfig } from './ai/config';
 import { getBreakerStatus } from './ai/circuitBreaker';
 import { memoriesRouter } from './routes/memories';
@@ -1148,12 +1148,39 @@ export function createApp(): express.Application {
         ? rawLeaseDuration
         : undefined;
 
+    const rawExclude = req.query.exclude_sessions;
+    const excludeSessionIds =
+      typeof rawExclude === 'string' && rawExclude.trim() !== ''
+        ? rawExclude
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .slice(0, 200)
+        : undefined;
+
     const result = getConsolidationCandidates({
       projectId,
       limit,
       leaseDurationSec,
+      excludeSessionIds,
     });
     res.json(result);
+  });
+
+  app.post('/consolidate/leases/:leaseId/release', (req: Request, res: Response) => {
+    const leaseId = String(req.params.leaseId || '').trim();
+    if (!leaseId) {
+      res.status(400).json({
+        error: {
+          code: 'BAD_REQUEST',
+          message: 'leaseId is required',
+          trace_id: getCorrelationId(req),
+        },
+      });
+      return;
+    }
+    const released = releaseLease(leaseId);
+    res.json({ ok: true, lease_id: leaseId, released });
   });
 
   app.post('/consolidate/summaries', (req: Request, res: Response) => {
