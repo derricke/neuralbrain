@@ -71,7 +71,7 @@ services:
           memory: 1536M
 
   qdrant:
-    image: qdrant/qdrant:v1.18.1
+    image: qdrant/qdrant:v1.20.3
     container_name: neuralbrain-qdrant
     volumes:
       - ${BRAIN_QDRANT_DIR:-${HOME}/.neuralbrain/qdrant}:/qdrant/storage
