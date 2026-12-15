@@ -1573,6 +1573,9 @@ export const dashboardJs = `
       const fpCount = counts.failure_patterns || 0;
       const eqPending = health.embed_queue_pending || 0;
       const eqStats = health.embed_queue_stats || {};
+      const consolidation = health.consolidation || {};
+      const unconsolidatedSessions = consolidation.unconsolidated_sessions || 0;
+      const unconsolidatedObs = consolidation.unconsolidated_observations || 0;
       const eqFailed = eqStats.failed || 0;
       const dlCount = counts.dead_letters || 0;
       const entitiesCount = typeof statsData.entities_count === 'number' ? statsData.entities_count : 0;
@@ -1600,6 +1603,71 @@ export const dashboardJs = `
         switchTab('notes');
         const btnRepair = document.getElementById('btnShowRepairQueue');
         if (btnRepair) btnRepair.click();
+      };
+
+      const openConsolidationModal = () => {
+        const autoCfg = consolidation.auto_consolidate || {};
+        const autoStatusText = autoCfg.enabled
+          ? 'Enabled' + (autoCfg.provider ? ' (' + autoCfg.provider + ')' : '')
+          : 'Disabled';
+
+        const summaryText = unconsolidatedSessions > 0
+          ? unconsolidatedSessions +
+            ' unconsolidated ' +
+            (unconsolidatedSessions === 1 ? 'session' : 'sessions') +
+            ' (' +
+            unconsolidatedObs +
+            ' observations) are waiting to be consolidated into verified summaries.'
+          : 'All sessions are currently consolidated (0 pending).';
+
+        const bodyNodes = [
+          el('p', { className: 'modal-note', style: { marginBottom: '12px' } }, summaryText),
+          el(
+            'div',
+            { className: 'card', style: { padding: '12px', marginBottom: '12px' } },
+            el('div', { style: { fontWeight: '600', marginBottom: '6px' } }, '1. Ask your agent to consolidate'),
+            el(
+              'p',
+              { className: 'modal-note', style: { margin: '0 0 8px 0' } },
+              'Open a new chat with your coding agent and ask:'
+            ),
+            el(
+              'code',
+              { className: 'badge badge-subtle badge-mono', style: { display: 'block', padding: '8px 10px', whiteSpace: 'normal' } },
+              'Consolidate the brain observations for this project.'
+            )
+          ),
+          el(
+            'div',
+            { className: 'card', style: { padding: '12px' } },
+            el(
+              'div',
+              { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' } },
+              el('span', { style: { fontWeight: '600' } }, '2. Or enable Auto-Consolidate in .env'),
+              el(
+                'span',
+                { className: 'badge ' + (autoCfg.enabled ? 'badge-emerald' : 'badge-subtle') },
+                'Auto: ' + autoStatusText
+              )
+            ),
+            el(
+              'p',
+              { className: 'modal-note', style: { margin: '0 0 8px 0' } },
+              'Set BRAIN_AUTO_CONSOLIDATE=1 and BRAIN_AUTO_CONSOLIDATE_PROVIDER=vendor|remote|claude|gemini|codex in your .env file. For host CLIs with Docker, run "neuralbrain consolidate --if-enabled" on the host.'
+            )
+          )
+        ];
+
+        showModal('Pending Consolidation', bodyNodes, [
+          {
+            label: 'View Summaries',
+            variant: 'primary',
+            onClick: (_e, close) => {
+              close();
+              switchTab('trajectories');
+            }
+          }
+        ]);
       };
 
       // Compute transparent Brain Health Score (0-100) from real telemetry
@@ -1687,6 +1755,21 @@ export const dashboardJs = `
           delta: '-4',
           tone: 'amber',
           onClick: () => switchTab('conformance')
+        });
+      }
+      if (unconsolidatedSessions >= 3 || unconsolidatedObs >= 50) {
+        score -= 3;
+        factors.push({
+          label:
+            unconsolidatedSessions +
+            ' unconsolidated ' +
+            (unconsolidatedSessions === 1 ? 'session' : 'sessions') +
+            ' (' +
+            unconsolidatedObs +
+            ' obs)',
+          delta: '-3',
+          tone: 'amber',
+          onClick: openConsolidationModal
         });
       }
 
@@ -1829,6 +1912,15 @@ export const dashboardJs = `
         { label: 'Summaries', value: String(sumTotal), tone: '', onClick: () => switchTab('trajectories') },
         { label: 'Graph Entities', value: String(entitiesCount), tone: '', onClick: () => switchTab('graph') },
         { label: 'Embed Queue', value: eqPending + ' pending', tone: eqFailed > 0 ? 'rose' : eqPending > 0 ? 'amber' : '', onClick: openEmbedQueueView },
+        {
+          label: 'Pending Consolidation',
+          value:
+            unconsolidatedSessions > 0
+              ? unconsolidatedSessions + ' sess · ' + unconsolidatedObs + ' obs'
+              : '0 pending',
+          tone: unconsolidatedSessions >= 3 || unconsolidatedObs >= 50 ? 'amber' : '',
+          onClick: openConsolidationModal
+        },
         { label: 'Failure Patterns', value: String(fpCount), tone: fpCount > 0 ? 'amber' : '', onClick: () => switchTab('conformance') },
         { label: 'Dead Letters', value: String(dlCount), tone: dlCount > 0 ? 'rose' : '', onClick: openDeadLettersView }
       ];

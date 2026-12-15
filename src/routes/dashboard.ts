@@ -23,6 +23,8 @@ import {
   listEmbedQueueItems,
 } from '../memory/embedQueueStore';
 import { drainEmbedQueue, getReembedStatus, probeQdrant } from '../learning/embedWorker';
+import { getConsolidationStatus } from '../consolidation/candidates';
+import { describeAutoConsolidateConfig } from '../consolidation/autoConsolidator';
 import { listNotes } from '../memory/noteStore';
 import { listTrajectories } from '../memory/trajectoryStore';
 import { listObservations } from '../memory/observationStore';
@@ -234,6 +236,18 @@ dashboardRouter.get('/api/stats', async (_req: Request, res: Response, next: Nex
       logger.warn({ error: e }, 'failed to query embed_queue stats');
     }
 
+    let consolidationStatus = {
+      unconsolidated_sessions: 0,
+      unconsolidated_observations: 0,
+      oldest_unconsolidated_at: null as number | null,
+      last_consolidated_at: null as number | null,
+    };
+    try {
+      consolidationStatus = getConsolidationStatus();
+    } catch (e) {
+      logger.warn({ error: e }, 'failed to query consolidation status');
+    }
+
     const health = {
       status: dbStatus === 'ok' && verification.match ? 'ok' : 'degraded',
       version: getAppVersion(),
@@ -242,6 +256,10 @@ dashboardRouter.get('/api/stats', async (_req: Request, res: Response, next: Nex
       embed_queue_pending: pendingEmbedCount,
       embed_queue_stats: eqStats,
       reembed_status: getReembedStatus(),
+      consolidation: {
+        ...consolidationStatus,
+        auto_consolidate: describeAutoConsolidateConfig(),
+      },
       store_meta: {
         match: verification.match,
         embed_tier: verification.recipe.embed_tier,

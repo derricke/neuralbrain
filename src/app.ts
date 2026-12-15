@@ -71,6 +71,7 @@ import {
 import { verifyAndStoreSummary } from './consolidation/gate';
 import { runAiConformanceDiagnostics } from './consolidation/fixtures';
 import { releaseLease, runConsolidation } from './consolidation/runner';
+import { describeAutoConsolidateConfig } from './consolidation/autoConsolidator';
 import { describeAiConfig } from './ai/config';
 import { getBreakerStatus } from './ai/circuitBreaker';
 import { memoriesRouter } from './routes/memories';
@@ -1215,12 +1216,24 @@ export function createApp(): express.Application {
   app.post('/consolidate/run', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const body = req.body ?? {};
+      const rawTier = typeof body.tier === 'string' ? body.tier.trim().toLowerCase() : undefined;
+      if (rawTier !== undefined && rawTier !== '' && rawTier !== 'vendor' && rawTier !== 'remote') {
+        res.status(400).json({
+          error: {
+            code: 'SCHEMA_INVALID',
+            message: `Invalid tier '${body.tier}': expected 'vendor' or 'remote'`,
+            trace_id: getCorrelationId(req),
+          },
+        });
+        return;
+      }
       const report = await runConsolidation({
         projectId: body.project_id ?? body.projectId,
         limit: body.limit ? parseInt(String(body.limit), 10) : undefined,
         leaseDurationSec: body.lease_duration_sec
           ? parseInt(String(body.lease_duration_sec), 10)
           : undefined,
+        tier: rawTier === 'vendor' || rawTier === 'remote' ? rawTier : undefined,
       });
       res.status(report.status === 'misconfigured' ? 400 : 200).json(report);
     } catch (err) {
@@ -1575,6 +1588,7 @@ export function createApp(): express.Application {
   app.get('/diagnostics/ai-config', (_req: Request, res: Response) => {
     res.json({
       ...describeAiConfig(),
+      auto_consolidate: describeAutoConsolidateConfig(),
       circuit_breakers: getBreakerStatus(),
     });
   });

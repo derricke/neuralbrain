@@ -261,8 +261,11 @@ function resolveFallbackTiers(fn: GenerativeFunction, primary: GenerativeTier): 
   });
 }
 
-export function resolveChatConfig(fn: GenerativeFunction): ResolvedChatConfig {
-  const tier = resolveGenerativeTier(fn);
+export function resolveChatConfig(
+  fn: GenerativeFunction,
+  tierOverride?: GenerativeTier
+): ResolvedChatConfig {
+  const tier = tierOverride ?? resolveGenerativeTier(fn);
   const producer = resolveProducer(tier, fn);
 
   return {
