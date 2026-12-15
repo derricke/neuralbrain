@@ -1356,7 +1356,7 @@ export const dashboardJs = `
     } else if (tabKey === 'conformance') {
       renderFailurePatternsTable();
       renderDeadLettersSection();
-      renderEmbedQueueSection();
+      loadEmbedQueueInspector();
     }
   }
 
@@ -1372,7 +1372,7 @@ export const dashboardJs = `
     } else if (activeTab === 'conformance') {
       renderFailurePatternsTable();
       renderDeadLettersSection();
-      renderEmbedQueueSection();
+      loadEmbedQueueInspector();
     }
   }
 
@@ -4743,6 +4743,14 @@ export const dashboardJs = `
         }
       });
     }
+    const btnRetryFailedEq = document.getElementById('btnRetryFailedEmbedQueue');
+    if (btnRetryFailedEq) {
+      btnRetryFailedEq.addEventListener('click', handleRetryFailedEmbedQueue);
+    }
+    const btnClearFailedEq = document.getElementById('btnClearFailedEmbedQueue');
+    if (btnClearFailedEq) {
+      btnClearFailedEq.addEventListener('click', handleClearFailedEmbedQueue);
+    }
     const btnClearDl = document.getElementById('btnClearDeadLetters');
     if (btnClearDl) {
       btnClearDl.addEventListener('click', confirmClearDeadLetters);
@@ -4968,7 +4976,7 @@ export const dashboardJs = `
   async function loadEmbedQueueInspector() {
     const statusFilter = document.getElementById('embedQueueStatusFilter');
     const statusVal = statusFilter ? statusFilter.value : '';
-    const params = new URLSearchParams({ limit: '100' });
+    const params = new URLSearchParams({ limit: statusVal ? '100' : '15' });
     if (statusVal) params.set('status', statusVal);
 
     try {
@@ -4997,6 +5005,52 @@ export const dashboardJs = `
     }
   }
 
+  async function handleRetryFailedEmbedQueue() {
+    const btn = document.getElementById('btnRetryFailedEmbedQueue');
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await apiFetch('/dashboard/api/embed-queue/retry-failed', { method: 'POST' });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error?.message || 'Failed to retry embed queue items');
+      const count = typeof data.requeued === 'number' ? data.requeued : 0;
+      showToast(
+        count > 0
+          ? 'Requeued ' + count + ' failed embed item' + (count === 1 ? '' : 's') + ' to pending.'
+          : 'No failed embed queue items to retry.',
+        count > 0 ? 'emerald' : 'subtle'
+      );
+      await fetchStats();
+      await loadEmbedQueueInspector();
+    } catch (err) {
+      showToast('Retry failed: ' + (err && err.message ? err.message : String(err)), 'rose');
+    } finally {
+      renderEmbedQueueSection();
+    }
+  }
+
+  async function handleClearFailedEmbedQueue() {
+    const btn = document.getElementById('btnClearFailedEmbedQueue');
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await apiFetch('/dashboard/api/embed-queue/failed', { method: 'DELETE' });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error?.message || 'Failed to clear failed embed queue items');
+      const count = typeof data.deleted === 'number' ? data.deleted : 0;
+      showToast(
+        count > 0
+          ? 'Cleared ' + count + ' failed embed item' + (count === 1 ? '' : 's') + '.'
+          : 'No failed embed queue items to clear.',
+        count > 0 ? 'emerald' : 'subtle'
+      );
+      await fetchStats();
+      await loadEmbedQueueInspector();
+    } catch (err) {
+      showToast('Clear failed: ' + (err && err.message ? err.message : String(err)), 'rose');
+    } finally {
+      renderEmbedQueueSection();
+    }
+  }
+
   function renderEmbedQueueSection() {
     const breakdownContainer = document.getElementById('embedQueueBreakdownContainer');
     const tableContainer = document.getElementById('embedQueueContainer');
@@ -5015,6 +5069,12 @@ export const dashboardJs = `
       done: fallbackStats.done || 0,
       failed: fallbackStats.failed || 0
     };
+
+    const failedCount = countsObj.failed || 0;
+    const btnRetryFailed = document.getElementById('btnRetryFailedEmbedQueue');
+    const btnClearFailed = document.getElementById('btnClearFailedEmbedQueue');
+    if (btnRetryFailed) btnRetryFailed.disabled = failedCount === 0;
+    if (btnClearFailed) btnClearFailed.disabled = failedCount === 0;
 
     const pills = el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } });
     pills.appendChild(el('span', { className: 'text-muted', style: { fontSize: '12px', fontWeight: '600' } }, 'QUEUE STATUS:'));

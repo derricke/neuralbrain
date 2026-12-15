@@ -1154,6 +1154,20 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
               </svg>
               <span class="btn-label">Drain Queue</span>
             </button>
+            <button id="btnRetryFailedEmbedQueue" type="button" class="btn">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <path d="M3 12a9 9 0 0 1 15.36-6.36L21 8"></path>
+                <path d="M21 3v5h-5"></path>
+              </svg>
+              <span class="btn-label">Retry Failed</span>
+            </button>
+            <button id="btnClearFailedEmbedQueue" type="button" class="btn btn-rose">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <polyline points="3 6 5 6 21 6"></polyline>
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+              </svg>
+              <span class="btn-label">Clear Failed</span>
+            </button>
           </div>
         </div>
         <div id="embedQueueBreakdownContainer" class="dead-letters-breakdown"></div>

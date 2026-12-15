@@ -16,11 +16,13 @@ import { clampLimit, parseBoundedLimit } from '../lib/validation';
 import { getAppVersion } from '../lib/version';
 import { verifyOrCreateStoreMeta } from '../learning/storeMeta';
 import {
+  clearFailedEmbeds,
   EmbedRecordType,
   EmbedStatus,
   getEmbedQueueSummary,
   getPendingEmbedCount,
   listEmbedQueueItems,
+  retryFailedEmbeds,
 } from '../memory/embedQueueStore';
 import { drainEmbedQueue, getReembedStatus, probeQdrant } from '../learning/embedWorker';
 import { getConsolidationStatus } from '../consolidation/candidates';
@@ -790,6 +792,28 @@ dashboardRouter.get('/api/dead-letters', (req: Request, res: Response, next: Nex
       limit,
       offset,
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /dashboard/api/embed-queue/retry-failed: Requeue failed embed_queue items back to pending
+dashboardRouter.post('/api/embed-queue/retry-failed', checkDashboardCsrf, (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const result = retryFailedEmbeds('*');
+    logger.info({ requeued: result.requeued }, 'failed embed queue items requeued via dashboard');
+    res.json({ success: true, requeued: result.requeued });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /dashboard/api/embed-queue/failed: Permanently remove failed embed_queue rows
+dashboardRouter.delete('/api/embed-queue/failed', checkDashboardCsrf, (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const result = clearFailedEmbeds('*');
+    logger.info({ deleted: result.deleted }, 'failed embed queue items cleared via dashboard');
+    res.json({ success: true, deleted: result.deleted });
   } catch (err) {
     next(err);
   }

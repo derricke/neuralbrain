@@ -1211,6 +1211,10 @@ describe('Web Operator Dashboard & UI Route Tests', () => {
       expect(htmlRes.text).toContain('id="embedQueueCard"');
       expect(htmlRes.text).toContain('id="embedQueueStatusFilter"');
       expect(htmlRes.text).toContain('id="btnDrainEmbedQueueInspector"');
+
+      const jsRes = await request(app).get('/dashboard/app.js');
+      expect(jsRes.status).toBe(200);
+      expect(jsRes.text).toContain("limit: statusVal ? '100' : '15'");
     });
 
     it('renders Live Feed SSE markup, styles, EventSource handler, and omits timer-based stats polling', async () => {
