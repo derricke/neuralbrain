@@ -58,7 +58,7 @@ BRAIN_EMBED_MODEL=nomic           # model recipe: nomic | minilm | custom endpoi
 | Tier | Runtime Engine | Default Model | Dimensions | Description |
 |---|---|---|---|---|
 | `local` *(default)* | `@huggingface/transformers` (ONNX in-process) | `nomic-ai/nomic-embed-text-v1.5` | 512 | Zero-dependency, zero-network, in-process CPU inference. |
-| `local-gpu` | `embedder-gpu` sidecar (Docker Compose `gpu` profile) | `nomic-ai/nomic-embed-text-v1.5` | 512 | Out-of-process ONNX/Infinity GPU inference managed by `neuralbrain` (`docker` / `qdrant-docker` modes). |
+| `local-gpu` | `embedder-gpu` sidecar (Docker Compose `gpu` profile) | `Qwen/Qwen3-Embedding-0.6B` (`qwen3`) | 512 | Out-of-process `llama-server` (`Q8_0` GGUF) GPU inference hosting `Qwen3-Embedding-0.6B` (32k native context, Matryoshka → 512d) and `BAAI/bge-reranker-v2-m3` in one container (`docker` / `qdrant-docker` modes). `BRAIN_EMBED_MODEL=nomic` is also supported on demand. |
 | `remote` | OpenAI-compatible endpoint (`BRAIN_ENDPOINT`) | e.g. `nomic-embed-text-v1.5` | 768 / 512 | Offloaded to external local/LAN GPU server (LM Studio / Ollama). |
 | `vendor` | Cloud API (`BRAIN_VENDOR=google\|openai`) | `gemini-embedding-001` / `text-embedding-3-small` | 3072 / 1536 | Hosted cloud API with key authentication and egress. |
 | `none` | Disabled | None | 0 | Pure BM25 + SQL lexical store. 0 MB model RAM overhead. |
@@ -76,9 +76,9 @@ Setting `BRAIN_EMBED=local-gpu` (or installing with `neuralbrain install --gpu`)
 3. **Docker Compose Runtime Mode**: `local-gpu` is supported in `docker` and `qdrant-docker` modes. In `local-only` mode, `neuralbrain` does not manage Docker containers, so `local-gpu` will only work if you manually point `BRAIN_GPU_ENDPOINT` at a running GPU embedder.
 
 **Operational Restrictions & Notes:**
-- **Cold Start & Image Pull**: The first `neuralbrain start` with `local-gpu` pulls `michaelf34/infinity:latest` (several GB) and downloads `nomic-ai/nomic-embed-text-v1.5` into `~/.neuralbrain/data/models`. Expect a 30–120s initial startup while the model loads into VRAM (~1–2 GB VRAM).
-- **Re-embed on Tier Switch**: Switching between `local` (CPU Q8 ONNX) and `local-gpu` (GPU ONNX/FP16) changes `store_meta.embed_tier` and produces slightly different vector spaces; `neuralbrain` will loudly require `POST /maintenance/reembed`.
-- **Overrides**: `BRAIN_GPU_PORT` (default `7997`), `BRAIN_GPU_ENDPOINT`, `BRAIN_GPU_IMAGE`, `BRAIN_GPU_MODEL_ID`, and `BRAIN_GPU_ENGINE` (`torch` default for CUDA GPU; `optimum` uses ONNX Runtime, which runs on CPU in `michaelf34/infinity:latest`) can be customized in `~/.neuralbrain/.env`.
+- **Cold Start & Image Pull**: The first `neuralbrain start` with `local-gpu` pulls `ghcr.io/ggml-org/llama.cpp:server-cuda` (~2.5 GB) and auto-downloads the `Q8_0` GGUF weights for `Qwen/Qwen3-Embedding-0.6B` (~610 MB) and `BAAI/bge-reranker-v2-m3` (~635 MB) into `~/.neuralbrain/data/models/llama-cpp`. Warm startups load both models onto GPU in ~1–2 seconds (~1.25 GB weights VRAM). Setting `BRAIN_EMBED_MODEL=nomic` loads `nomic-ai/nomic-embed-text-v1.5` on demand.
+- **Re-embed on Tier Switch**: Switching between `local` (CPU Q8 ONNX) and `local-gpu` (GPU `llama-server` Q8_0 GGUF) changes `store_meta.embed_tier` and produces slightly different vector spaces; `neuralbrain` will loudly require `POST /maintenance/reembed`.
+- **Overrides**: `BRAIN_GPU_PORT` (default `7997`), `BRAIN_GPU_ENDPOINT` (default `http://embedder-gpu:7997/v1` in Docker, `http://127.0.0.1:7997/v1` on host), `BRAIN_GPU_IMAGE`, `BRAIN_GPU_MODELS_DIR` (default `./docker`), and `BRAIN_GPU_MODELS_PRESET` (default `embedder-gpu.models.ini`) can be customized in `~/.neuralbrain/.env`.
 
 ---
 
