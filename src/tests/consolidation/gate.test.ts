@@ -430,4 +430,56 @@ describe('consolidation gate', () => {
     });
     expect(arcRes.ok).toBe(true);
   });
+
+  it('matches JSON-escaped backslashes in raw tool input/output without allowing fabricated quotes', () => {
+    const db = getDb();
+    const now = Math.floor(Date.now() / 1000);
+    db.prepare(`
+      INSERT INTO observations (
+        id, scope, project_id, session_id, kind, tool_name,
+        file_path, input, output, duration_ms, failed, created_at
+      ) VALUES (
+        'obs_win_1', 'project', 'p-win', 'sess-win', 'tool_call', 'Bash',
+        NULL, ?, ?, 50, 1, ?
+      )
+    `).run(
+      JSON.stringify({ command: '.\\.venv\\Scripts\\python.exe tiktok_parse.py --help' }),
+      JSON.stringify({ stderr: 'File "C:\\app\\run.py", line 1\nSyntaxError: bad' }),
+      now - 10
+    );
+
+    db.prepare(`
+      INSERT INTO consolidation_leases (
+        lease_id, kind, scope, project_id, session_id, observation_ids, created_at, expires_at, completed_at
+      ) VALUES ('l-win-ok', 'session', 'project', 'p-win', 'sess-win', '["obs_win_1"]', ?, ?, NULL)
+    `).run(now - 5, now + 300);
+
+    // Fabricated/abbreviated quote must still be rejected
+    const badRes = verifyAndStoreSummary({
+      lease_id: 'l-win-ok',
+      claims: [
+        {
+          text: 'Ran ".\\.venv\\Scripts\\python.exe ..."',
+          source_ids: ['obs_win_1'],
+        },
+      ],
+    });
+    expect(badRes.ok).toBe(false);
+    if (!badRes.ok) {
+      expect(badRes.reason).toBe('not_verbatim');
+    }
+
+    // Exact unescaped Windows command + error_verbatim must pass against JSON-encoded obs
+    const okRes = verifyAndStoreSummary({
+      lease_id: 'l-win-ok',
+      error_verbatim: 'File "C:\\app\\run.py", line 1\nSyntaxError: bad',
+      claims: [
+        {
+          text: 'Ran ".\\.venv\\Scripts\\python.exe tiktok_parse.py --help"',
+          source_ids: ['obs_win_1'],
+        },
+      ],
+    });
+    expect(okRes.ok).toBe(true);
+  });
 });
