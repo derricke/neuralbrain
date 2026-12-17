@@ -3,6 +3,9 @@ import {
   getFailurePatterns,
   formatCriticalWarnings,
   sanitizeErrorText,
+  isTransientFailureError,
+  deleteFailurePattern,
+  pruneFailurePatterns,
 } from '../../memory/failurePatternStore';
 import { getDb, resetDb } from '../../lib/db';
 
@@ -229,5 +232,52 @@ describe('failurePatternStore', () => {
     const patterns = getFailurePatterns({ projectId: 'proj-filter', includeGlobal: false });
     expect(patterns).toHaveLength(1);
     expect(patterns[0].error_text).toBe('TypeError: Cannot read properties of undefined');
+  });
+
+  test('filters generic harness tool errors, enforces TTL, and supports dismiss/prune', () => {
+    expect(isTransientFailureError('Task failed')).toBe(true);
+    expect(
+      isTransientFailureError('target content not found in the file; the Target must exactly match')
+    ).toBe(true);
+    expect(isTransientFailureError('cannot kill task "abc": task is not running (status: DONE)')).toBe(true);
+    expect(isTransientFailureError('{"error":{"message":"Lease \'l-123\' has expired"}}')).toBe(true);
+    expect(isTransientFailureError('MCP Transport Error: fetch failed')).toBe(true);
+
+    const activeId = upsertFailurePattern({
+      scope: 'project',
+      projectId: 'proj-prune',
+      taskType: 'build',
+      errorText: 'TS2322: Type string is not assignable to number',
+    });
+    expect(activeId).not.toBeNull();
+
+    // Insert a stale row (45 days old) and a legacy noise row
+    const oldTs = Math.floor(Date.now() / 1000) - 45 * 86400;
+    getDb()
+      .prepare(
+        `INSERT INTO failure_patterns (id, scope, project_id, task_type, error_text, count, first_seen_at, last_seen_at)
+         VALUES (?, 'project', 'proj-prune', 'build', ?, 3, ?, ?)`
+      )
+      .run('stale-fp-1', 'ECONNREFUSED 127.0.0.1:6333', oldTs, oldTs);
+    getDb()
+      .prepare(
+        `INSERT INTO failure_patterns (id, scope, project_id, task_type, error_text, count, first_seen_at, last_seen_at)
+         VALUES (?, 'project', 'proj-prune', 'unknown', ?, 6, unixepoch(), unixepoch())`
+      )
+      .run('noise-fp-1', 'Task failed');
+
+    // Default TTL (30d) hides stale and noise rows from getFailurePatterns
+    const visible = getFailurePatterns({ projectId: 'proj-prune', includeGlobal: false });
+    expect(visible).toHaveLength(1);
+    expect(visible[0].id).toBe(activeId);
+
+    // Prune removes stale + noise rows while keeping active row
+    const pruned = pruneFailurePatterns({ includeStale: true, maxAgeDays: 30 });
+    expect(pruned.deleted).toBe(2);
+
+    // Dismiss removes the remaining active row
+    const dismissed = deleteFailurePattern(activeId!);
+    expect(dismissed.deleted).toBe(true);
+    expect(getFailurePatterns({ projectId: 'proj-prune', includeGlobal: false })).toHaveLength(0);
   });
 });

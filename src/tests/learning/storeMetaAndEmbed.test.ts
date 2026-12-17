@@ -10,7 +10,9 @@ import {
   resetOpenAIClients,
   queryRemoteModelId,
   boundLocalEmbedText,
+  boundGpuEmbedText,
   MAX_LOCAL_EMBED_CHARS,
+  MAX_GPU_EMBED_CHARS,
   resolveLocalGpuEndpoint,
 } from '../../learning/embedding';
 import {
@@ -328,16 +330,42 @@ describe('storeMetaAndEmbed', () => {
       delete process.env.BRAIN_GPU_ENDPOINT;
       delete process.env.BRAIN_EMBED_ENDPOINT;
       delete process.env.BRAIN_GPU_PORT;
-      expect(resolveLocalGpuEndpoint()).toBe('http://127.0.0.1:7997');
+      expect(resolveLocalGpuEndpoint()).toBe('http://127.0.0.1:7997/v1');
 
       process.env.BRAIN_GPU_PORT = '8999';
-      expect(resolveLocalGpuEndpoint()).toBe('http://127.0.0.1:8999');
+      expect(resolveLocalGpuEndpoint()).toBe('http://127.0.0.1:8999/v1');
 
       process.env.BRAIN_EMBED_ENDPOINT = 'http://localhost:8111/';
       expect(resolveLocalGpuEndpoint()).toBe('http://localhost:8111');
 
       process.env.BRAIN_GPU_ENDPOINT = 'http://embedder-gpu:7997/';
       expect(resolveLocalGpuEndpoint()).toBe('http://embedder-gpu:7997');
+    });
+
+    it('defaults local (CPU) to nomic and local-gpu to qwen3 with query instruction prefix and 24k GPU char cap', () => {
+      delete process.env.BRAIN_EMBED_MODEL;
+      delete process.env.BRAIN_EMBED_DIM;
+
+      process.env.BRAIN_EMBED = 'local';
+      const cpuRecipe = resolveEmbedderRecipe();
+      expect(cpuRecipe.embed_model_id).toBe('nomic-ai/nomic-embed-text-v1.5');
+      expect(cpuRecipe.embed_dim).toBe(512);
+      expect(cpuRecipe.pooling).toBe('mean');
+      expect(cpuRecipe.query_prefix).toBe('search_query: ');
+
+      process.env.BRAIN_EMBED = 'local-gpu';
+      const gpuRecipe = resolveEmbedderRecipe();
+      expect(gpuRecipe.embed_model_id).toBe('Qwen/Qwen3-Embedding-0.6B');
+      expect(gpuRecipe.embed_dim).toBe(512);
+      expect(gpuRecipe.pooling).toBe('last');
+      expect(gpuRecipe.doc_prefix).toBe('');
+      expect(gpuRecipe.query_prefix).toContain('Instruct:');
+      expect(gpuRecipe.query_prefix).toContain('Query: ');
+
+      const longText = 'x'.repeat(MAX_GPU_EMBED_CHARS + 500);
+      expect(boundLocalEmbedText(longText).length).toBe(MAX_LOCAL_EMBED_CHARS);
+      expect(boundGpuEmbedText(longText, gpuRecipe).length).toBe(MAX_GPU_EMBED_CHARS);
+      expect(boundGpuEmbedText(longText, cpuRecipe).length).toBe(MAX_LOCAL_EMBED_CHARS);
     });
 
     it('batches embedDocuments and drainEmbedQueue into a single local-gpu HTTP request and falls back per-item on batch error', async () => {

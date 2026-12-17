@@ -9,6 +9,7 @@ import {
   getBrainHooksDir,
   getBrainMcpDir,
 } from '../lib/brainHome';
+import { getAppVersion } from '../lib/version';
 
 export interface InstallAgentOptions {
   homeDir?: string; // defaults to os.homedir() (overridable in tests)
@@ -745,7 +746,7 @@ export function installAgentIntegration(options: InstallAgentOptions = {}): Inst
       {
         name: 'neuralbrain',
         displayName: 'neuralbrain',
-        version: '0.1.0',
+        version: getAppVersion(),
         description: 'neuralbrain persistent memory service integration for Antigravity',
       },
       dryRun,

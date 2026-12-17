@@ -25,9 +25,13 @@ Output ONLY this JSON, no prose, no markdown fence:
 HARD RULES — a violation makes the output invalid:
 - Every string in "error_verbatim" and every path in "files_touched" MUST appear
   verbatim in the log. Copy, never paraphrase.
+- Do not put double quotes around paraphrased or abbreviated text (e.g. with
+  "..."); only quote strings copied character-for-character from the log.
 - "files_touched" means a path that appeared as a tool call's TARGET file_path.
   A path merely mentioned in command output does NOT count.
 - Every claim MUST cite the ids of the observations supporting it.
+- Cite every observation id in the log in at least one claim (group routine
+  reads/searches into a brief factual claim) so no observation is left uncited.
 - If the log does not state a cause, DO NOT supply one.
 - If the log does not state why something matters, DO NOT say why it matters.
 - No importance scores. No confidence scores. No narrative. No outcome.`;
@@ -85,6 +89,17 @@ export function computeArithmeticOutcome(
   }
 
   return 'success';
+}
+
+/**
+ * Checks whether `needle` appears verbatim in `haystack`, accounting for raw
+ * JSON-escaped tool inputs/outputs (e.g. Windows backslashes `\\`, `\n`, `\"`).
+ */
+function containsVerbatim(haystack: string | null | undefined, needle: string): boolean {
+  if (!haystack) return false;
+  if (haystack.includes(needle)) return true;
+  const jsonEscaped = JSON.stringify(needle).slice(1, -1);
+  return jsonEscaped !== needle && haystack.includes(jsonEscaped);
 }
 
 export function verifyAndStoreSummary(
@@ -293,11 +308,9 @@ export function verifyAndStoreSummary(
       // 7. not_verbatim on error_verbatim
       if (errorVerbatim && typeof errorVerbatim === 'string' && errorVerbatim.trim() !== '') {
         const errorStr = errorVerbatim.trim();
-        const appearsInLog = sourceObservations.some((obs) => {
-          const inInput = obs.input ? obs.input.includes(errorStr) : false;
-          const inOutput = obs.output ? obs.output.includes(errorStr) : false;
-          return inInput || inOutput;
-        });
+        const appearsInLog = sourceObservations.some(
+          (obs) => containsVerbatim(obs.input, errorStr) || containsVerbatim(obs.output, errorStr)
+        );
 
         if (!appearsInLog) {
           return reject(
@@ -336,12 +349,12 @@ export function verifyAndStoreSummary(
           for (const q of quotes) {
             const quoteContent = q.slice(1, -1);
             if (quoteContent.length > 5) {
-              const found = sourceObservations.some((obs) => {
-                const inInput = obs.input ? obs.input.includes(quoteContent) : false;
-                const inOutput = obs.output ? obs.output.includes(quoteContent) : false;
-                const inFile = obs.file_path ? obs.file_path.includes(quoteContent) : false;
-                return inInput || inOutput || inFile;
-              });
+              const found = sourceObservations.some(
+                (obs) =>
+                  containsVerbatim(obs.input, quoteContent) ||
+                  containsVerbatim(obs.output, quoteContent) ||
+                  containsVerbatim(obs.file_path, quoteContent)
+              );
               if (!found) {
                 return reject(
                   'not_verbatim',

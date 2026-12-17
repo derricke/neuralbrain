@@ -294,3 +294,33 @@ export function getEmbedQueueSummary(target = 'live'): EmbedQueueSummary {
 
   return { counts, by_record_type: byRecordType };
 }
+
+export function retryFailedEmbeds(target: string = 'live'): { requeued: number } {
+  const db = getDb();
+  const res =
+    target === '*'
+      ? db
+          .prepare(
+            `UPDATE embed_queue
+             SET status = 'pending', attempts = 0, last_error = NULL, queued_at = unixepoch()
+             WHERE status = 'failed'`
+          )
+          .run()
+      : db
+          .prepare(
+            `UPDATE embed_queue
+             SET status = 'pending', attempts = 0, last_error = NULL, queued_at = unixepoch()
+             WHERE target = ? AND status = 'failed'`
+          )
+          .run(target);
+  return { requeued: Number(res.changes ?? 0) };
+}
+
+export function clearFailedEmbeds(target: string = 'live'): { deleted: number } {
+  const db = getDb();
+  const res =
+    target === '*'
+      ? db.prepare(`DELETE FROM embed_queue WHERE status = 'failed'`).run()
+      : db.prepare(`DELETE FROM embed_queue WHERE target = ? AND status = 'failed'`).run(target);
+  return { deleted: Number(res.changes ?? 0) };
+}

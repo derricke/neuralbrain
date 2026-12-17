@@ -22,6 +22,11 @@ import { parseDurationMs } from './lib/recurrence';
 import { normalizeProjectId } from './lib/scope';
 import { formatVersionSummary, getInstallInfo, readPackageVersion } from './lib/version';
 import {
+  formatCliConsolidateReport,
+  parseConsolidateArgs,
+  runCliConsolidate,
+} from './consolidation/cliConsolidate';
+import {
   LOCAL_RERANK_MODEL_ID,
   REMOTE_RERANK_MODEL_ID,
   VENDOR_RERANK_MODELS,
@@ -421,7 +426,7 @@ function runCompose(
 ): number {
   const composeFile = path.join(packageRoot, 'docker-compose.yml');
   const fileFlags = [composeFile, ...extraComposeFiles].flatMap((file) => ['-f', file]);
-  const version = process.env.NEURALBRAIN_VERSION || readPackageVersion(packageRoot) || '0.1.0';
+  const version = process.env.NEURALBRAIN_VERSION || readPackageVersion(packageRoot) || '0.3.1';
   const res = spawnSync(
     'docker',
     ['compose', '-p', COMPOSE_PROJECT_NAME, ...fileFlags, '--env-file', envPath, ...args],
@@ -1723,6 +1728,33 @@ export async function runRemindersCheck(
   };
 }
 
+async function cmdConsolidate(argv: string[]): Promise<void> {
+  if (argv[0] === '-h' || argv[0] === '--help' || argv[0] === 'help') {
+    printHelp();
+    return;
+  }
+  loadBrainEnv();
+  const opts = parseConsolidateArgs(argv);
+  const packageRoot = getPackageRoot();
+  const apiUrl = resolveApiUrl({}, packageRoot, process.cwd(), os.homedir());
+  const apiKey = resolveApiKey({}, packageRoot, process.cwd(), os.homedir());
+  const report = await runCliConsolidate({
+    ...opts,
+    apiUrl,
+    apiKey,
+    fetchFn: createLocalTlsFetch(),
+    onProgress: opts.json ? undefined : (line) => console.error(line),
+  });
+  if (opts.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(formatCliConsolidateReport(report));
+  }
+  if (report.status === 'unavailable') {
+    process.exit(1);
+  }
+}
+
 async function cmdReminders(argv: string[]): Promise<void> {
   const action = argv[0];
   if (!action || action === '-h' || action === '--help' || action === 'help') {
@@ -1766,6 +1798,14 @@ Commands:
     --force, -f     Replace an existing .brainrc
     --auto-subproject Derive subproject segments from subfolder path below .brainrc
     --max-depth <n> Limit auto-subproject depth below .brainrc
+  consolidate     Run session consolidation via vendor/remote server or host CLI (HTTP-only)
+    --provider <p>  Provider: vendor | remote | claude | gemini | codex (alias: --cli)
+    --model <name>  Model override for host CLI (claude defaults to haiku)
+    --effort <lvl>  Claude effort level: low|medium|high|xhigh|max (default: low)
+    --project <id>  Consolidate only sessions for project_id
+    --limit <n>     Max sessions to consolidate (default: 5, max: 50)
+    --if-enabled    Exit immediately unless BRAIN_AUTO_CONSOLIDATE=1|true in .env
+    --json          Print machine-readable JSON output
   reminders check Check due/overdue action reminders via Brain HTTP API
     --json          Print machine-readable JSON output
     --webhook <url> POST due reminders payload to http(s) webhook before acking
@@ -1850,6 +1890,10 @@ async function main(): Promise<void> {
     cmdInit(args.slice(1));
     return;
   }
+  if (sub === 'consolidate') {
+    await cmdConsolidate(args.slice(1));
+    return;
+  }
   if (sub === 'reminders') {
     await cmdReminders(args.slice(1));
     return;
@@ -1912,7 +1956,9 @@ async function main(): Promise<void> {
 
 if (require.main === module) {
   main().catch((err) => {
-    console.error('[ERROR]', err?.message || err);
+    const cause = err?.cause?.message || err?.cause?.code;
+    const msg = err?.message || String(err);
+    console.error('[ERROR]', cause ? `${msg} (${cause})` : msg);
     process.exit(1);
   });
 }

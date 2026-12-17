@@ -11,6 +11,7 @@ import { getAppVersion } from './lib/version';
 import { verifyOrCreateStoreMeta } from './learning/storeMeta';
 import { drainEmbedQueue, ensureInitialEmbeddingsSync } from './learning/embedWorker';
 import { probeReasoningTokens } from './consolidation/fixtures';
+import { startAutoConsolidator } from './consolidation/autoConsolidator';
 import { sweepIdleSessions } from './memory/rollupSweeper';
 import { ensureBootstrapApiKey } from './middleware/auth';
 import { closeAllSseClients } from './routes/dashboard';
@@ -90,6 +91,10 @@ async function startServer() {
       logger.info({ intervalMs: sweepIntervalMs }, 'idle rollup sweeper started');
     }
 
+    // Opt-in background auto-consolidation loop (controlled by BRAIN_AUTO_CONSOLIDATE=1).
+    const autoConsolidator =
+      process.env.BRAIN_DISABLE_AUTO_CONSOLIDATE !== '1' ? startAutoConsolidator() : null;
+
     const useHttps =
       process.env.BRAIN_HTTPS === '1' ||
       process.env.BRAIN_HTTPS === 'true' ||
@@ -119,6 +124,7 @@ async function startServer() {
       isShuttingDown = true;
       if (workerTimer) clearTimeout(workerTimer);
       if (sweepInterval) clearInterval(sweepInterval);
+      if (autoConsolidator) autoConsolidator.stop();
       closeAllSseClients();
       server.close(() => {
         resetDb();

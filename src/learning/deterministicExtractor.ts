@@ -1,16 +1,26 @@
 import { randomUUID } from 'crypto';
+import { splitIntoPassages } from '../lib/condenser';
 import { redactSecrets } from '../lib/redactSecrets';
 import { resolveScope } from '../lib/scope';
 import { Database, transaction } from '../lib/sqlite';
 import { MONTH_NAMES } from '../lib/temporal';
-import { safeUtf16Slice } from '../lib/textTokens';
+import { STOPWORDS, safeUtf16Slice } from '../lib/textTokens';
 
 export const MAX_EXTRACT_INPUT_CHARS = 8_000;
 export const MAX_ENTITIES_PER_OBS = 12;
+export const MAX_REPLACEMENT_TRANSITIONS_PER_OBS = 4;
+export const MAX_REPLACED_BY_EDGES_PER_OBS = 5;
+export const MAX_REPLACEMENT_SOURCE_DEGREE = 25;
+const MAX_REPLACEMENT_RESPONSE_CHARS = 400;
 
 export interface ExtractedEntity {
   name: string;
   entity_type: 'document' | 'tool' | 'topic';
+}
+
+export interface ReplacementTransition {
+  oldSubject: string;
+  newSubject: string;
 }
 
 const KNOWN_FILE_EXTS = new Set([
@@ -640,10 +650,218 @@ export function extractDeterministicEntities(input: {
   return candidates;
 }
 
+const REPLACEMENT_INTERROGATIVE_START_RE =
+  /^(?:what|which|who|where|when|why|how|do|does|did|is|are|was|were|can|could|should|would|will|have|has)\b/i;
+// Full pre-match clause guard: rejects negation (including any *n't contraction), conditionals,
+// and modals/planned intent anywhere in the clause before the transition verb.
+const REPLACEMENT_BLOCKED_CLAUSE_RE =
+  /\b(?:if|whether|unless|not|never|no|none|cannot|[a-z]+n['’]t|should|would|could|might|may(?:['’]ve|\s+(?:(?:already|also|well|even|actually|possibly|just)\s+){0,2}(?:have|be|not|switch|migrate|replace|move|transition))|plan(?:ning)?\s+to|going\s+to|want\s+to|need\s+to|consider(?:ing)?|thinking\s+(?:of|about)|about\s+to|trying\s+to)\b/i;
+const REPLACEMENT_FROM_TO_RE =
+  /\b(?:switched|migrated|transitioned|moved)\s{1,3}(?:(?:[a-zA-Z0-9_./:@`'\"-]{1,40})\s{1,3})?from\s{1,3}([`'\"a-zA-Z0-9_./:@-]{2,64})\s{1,3}to\s{1,3}([`'\"a-zA-Z0-9_./:@-]{2,64})/gi;
+const REPLACEMENT_WITH_RE =
+  /\breplaced\s{1,3}([`'\"a-zA-Z0-9_./:@-]{2,64})\s{1,3}with\s{1,3}([`'\"a-zA-Z0-9_./:@-]{2,64})/gi;
+const REPLACEMENT_FENCE_LINE_RE = /^\s*(```|~~~)/;
+const REPLACEMENT_DIFF_HEADER_OR_ADD_RE = /^(?:diff --git |@@ |\+\+\+ |--- |\+|-(?!\s))/;
+const REPLACEMENT_DIFF_EVIDENCE_RE = /^(?:diff --git |@@ |\+\+\+ |--- |\+)/m;
+const REPLACEMENT_TECH_CHAR_RE = /[/.:_\-@]/;
+const REPLACEMENT_UPPER_RE = /[A-Z]/;
+const REPLACEMENT_GENERIC_SUBJECTS = new Set([
+  'it',
+  'this',
+  'that',
+  'them',
+  'here',
+  'there',
+  'old',
+  'new',
+  'current',
+  'previous',
+  'before',
+  'after',
+  'default',
+  'local',
+  'remote',
+  'dev',
+  'prod',
+  'staging',
+  'v1',
+  'v2',
+  'v3',
+  'main',
+  'master',
+  'branch',
+  'code',
+  'file',
+  'files',
+  'config',
+  'server',
+  'client',
+  'app',
+  'service',
+  'api',
+  'db',
+  'database',
+  'model',
+  'system',
+  'tool',
+  'package',
+  'library',
+  'version',
+  'home',
+  'work',
+  'office',
+  'city',
+  'town',
+  'state',
+]);
+
+function stripReplacementToken(raw: string): { value: string; wasQuoted: boolean } {
+  const trimmed = raw.trim().replace(/[,.;:!?]+$/, '');
+  const wasQuoted =
+    (trimmed.startsWith('`') && trimmed.endsWith('`')) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"));
+  const unquoted = trimmed.replace(/^[`'"]+|[`'"]+$/g, '').replace(/[,.;:!?]+$/, '');
+  return { value: unquoted, wasQuoted };
+}
+
+function isValidReplacementSubject(value: string, wasQuoted: boolean, requireTechShape: boolean): boolean {
+  if (value.length < 2 || value.length > 64) return false;
+  if (PURE_NUM_OR_DATE_RE.test(value) || /^\d+$/.test(value)) return false;
+  if (REDACTED_ONLY_RE.test(value)) return false;
+  const lower = value.toLowerCase();
+  if (
+    STOPWORDS.has(lower) ||
+    TOOL_STOPWORDS.has(lower) ||
+    QUOTED_STOP_PHRASES.has(lower) ||
+    REPLACEMENT_GENERIC_SUBJECTS.has(lower) ||
+    DAY_MONTH_WORDS.has(lower)
+  ) {
+    return false;
+  }
+  if (!requireTechShape) return true;
+  // Require a concrete technical identifier, capitalized proper noun, or explicitly quoted/backticked token
+  // so plain conversational phrases ("switched from tea to coffee") never trigger false edges.
+  return wasQuoted || REPLACEMENT_TECH_CHAR_RE.test(value) || REPLACEMENT_UPPER_RE.test(value);
+}
+
+function stripFencedBlocksAndDiffLines(text: string): string {
+  const hasDiffEvidence = REPLACEMENT_DIFF_EVIDENCE_RE.test(text);
+  const lines = text.split(/\r?\n/);
+  const kept: string[] = [];
+  let inFence = false;
+  let fenceSeq = '';
+  for (const line of lines) {
+    const fenceMatch = REPLACEMENT_FENCE_LINE_RE.exec(line);
+    if (fenceMatch) {
+      const seq = fenceMatch[1];
+      if (!inFence) {
+        const restAfterOpen = line.slice(fenceMatch[0].length);
+        // One-line triple-backtick span (e.g. ```npm test```) closes on the same line
+        if (restAfterOpen.includes(seq)) {
+          continue;
+        }
+        inFence = true;
+        fenceSeq = seq;
+      } else if (seq === fenceSeq) {
+        inFence = false;
+        fenceSeq = '';
+      }
+      continue;
+    }
+    if (inFence) continue;
+    if (REPLACEMENT_DIFF_HEADER_OR_ADD_RE.test(line)) continue;
+    // Only drop "- " lines when the text has unified-diff evidence so plain markdown bullets are preserved
+    if (hasDiffEvidence && line.startsWith('- ')) continue;
+    kept.push(line);
+  }
+  return kept.join('\n');
+}
+
+function getPreMatchClause(sentence: string, matchIndex: number): string {
+  const before = sentence.slice(0, matchIndex);
+  const lastBoundary = Math.max(before.lastIndexOf(';'), before.lastIndexOf('\n'));
+  return lastBoundary >= 0 ? before.slice(lastBoundary + 1) : before;
+}
+
+/**
+ * Narrow deterministic extractor for explicit technical replacement transitions:
+ *   - "switched/migrated/transitioned/moved [target] from X to Y"
+ *   - "replaced X with Y"
+ * Skips tool_call outputs, verbose assistant essays (>400 chars), fenced code blocks
+ * (including unterminated fences), diff lines, interrogatives, conditionals/negations/modals,
+ * and non-technical generic words.
+ */
+export function extractReplacementTransitions(input: {
+  kind?: string;
+  input?: string | null;
+  output?: string | null;
+}): ReplacementTransition[] {
+  const kind = typeof input.kind === 'string' ? input.kind : '';
+  if (kind === 'tool_call') return [];
+
+  let sourceText = '';
+  if (kind === 'prompt' || kind === '') {
+    sourceText = typeof input.input === 'string' ? input.input : '';
+  } else {
+    const candidate =
+      typeof input.output === 'string' && input.output.trim() !== ''
+        ? input.output.trim()
+        : typeof input.input === 'string'
+          ? input.input.trim()
+          : '';
+    if (!candidate || candidate.length > MAX_REPLACEMENT_RESPONSE_CHARS) return [];
+    sourceText = candidate;
+  }
+
+  if (!sourceText.trim()) return [];
+  const bounded =
+    sourceText.length > MAX_EXTRACT_INPUT_CHARS
+      ? safeUtf16Slice(sourceText, 0, MAX_EXTRACT_INPUT_CHARS)
+      : sourceText;
+  const proseOnly = stripFencedBlocksAndDiffLines(redactSecrets(bounded));
+  if (!proseOnly.trim()) return [];
+
+  const passages = splitIntoPassages(proseOnly);
+  const results: ReplacementTransition[] = [];
+  const seen = new Set<string>();
+
+  for (const passage of passages) {
+    const sentence = passage.text.trim();
+    if (!sentence || sentence.endsWith('?') || REPLACEMENT_INTERROGATIVE_START_RE.test(sentence)) {
+      continue;
+    }
+
+    for (const re of [REPLACEMENT_FROM_TO_RE, REPLACEMENT_WITH_RE]) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(sentence)) !== null) {
+        if (results.length >= MAX_REPLACEMENT_TRANSITIONS_PER_OBS) return results;
+        const clausePrefix = getPreMatchClause(sentence, m.index);
+        if (REPLACEMENT_BLOCKED_CLAUSE_RE.test(clausePrefix)) continue;
+
+        const oldTok = stripReplacementToken(m[1]);
+        const newTok = stripReplacementToken(m[2]);
+        if (!isValidReplacementSubject(oldTok.value, oldTok.wasQuoted, true)) continue;
+        if (!isValidReplacementSubject(newTok.value, newTok.wasQuoted, false)) continue;
+        if (oldTok.value.toLowerCase() === newTok.value.toLowerCase()) continue;
+
+        const key = `${oldTok.value.toLowerCase()}\0${newTok.value.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        results.push({ oldSubject: oldTok.value, newSubject: newTok.value });
+      }
+    }
+  }
+
+  return results;
+}
+
 /**
  * Extracts deterministic entities from an observation, deduplicates them against `entities`
  * using `idx_entities_dedup_user`, inserts missing rows directly (FTS5 triggers sync `fts_entities`
- * without enqueueing embeddings), and links `entity_edges` (`relation = 'mentions'`) idempotently.
+ * without enqueueing embeddings), links `entity_edges` (`relation = 'mentions'`) idempotently,
+ * and emits narrow `replaced_by` edges for explicit technical transitions.
  */
 export function extractAndLinkObservationEntities(
   db: Database,
@@ -670,7 +888,12 @@ export function extractAndLinkObservationEntities(
     input: obs.input,
     output: obs.output,
   });
-  if (extracted.length === 0) {
+  const replacements = extractReplacementTransitions({
+    kind: obs.kind,
+    input: obs.input,
+    output: obs.output,
+  });
+  if (extracted.length === 0 && replacements.length === 0) {
     return 0;
   }
 
@@ -738,6 +961,196 @@ export function extractAndLinkObservationEntities(
         obs.id
       );
       linkedCount++;
+    }
+
+    if (replacements.length > 0) {
+      // Canonical UTC ISO expression matching search.ts temporalExpr so event_at and created_at compare identically
+      const obsEffectiveTsSql = (alias: string) =>
+        `COALESCE(${alias}.event_at, strftime('%Y-%m-%dT%H:%M:%fZ', ${alias}.created_at, 'unixepoch'))`;
+
+      const currentMeta = db
+        .prepare(
+          `SELECT rowid AS cur_rowid, ${obsEffectiveTsSql('observations')} AS cur_ts
+           FROM observations WHERE id = ?`
+        )
+        .get(obs.id) as { cur_rowid: number; cur_ts: string } | undefined;
+
+      if (currentMeta) {
+        const findEntityByNameStmt = db.prepare(
+          `
+          SELECT id
+          FROM entities
+          WHERE COALESCE(project_id, '__SCOPE__:' || scope) = ?
+            AND COALESCE(user_id, '') = ?
+            AND lower(name) = lower(?)
+          `
+        );
+        const findPriorByEntityStmt = db.prepare(
+          `
+          SELECT DISTINCT o.id, o.rowid AS obs_rowid,
+            ${obsEffectiveTsSql('o')} AS obs_ts
+          FROM entity_edges ee
+          JOIN observations o ON o.id = ee.target_id
+          WHERE ee.source_type = 'entity'
+            AND ee.source_id = ?
+            AND ee.target_type = 'observation'
+            AND ee.relation = 'mentions'
+            AND o.id != ?
+            AND COALESCE(o.project_id, '__SCOPE__:' || o.scope) = ?
+            AND COALESCE(o.user_id, '') = ?
+            AND (
+              ${obsEffectiveTsSql('o')} < ?
+              OR (
+                ${obsEffectiveTsSql('o')} = ?
+                AND o.rowid < ?
+              )
+            )
+          ORDER BY obs_ts DESC, obs_rowid DESC
+          LIMIT ?
+          `
+        );
+        const findPriorByFtsStmt = db.prepare(
+          `
+          SELECT o.id, o.rowid AS obs_rowid,
+            ${obsEffectiveTsSql('o')} AS obs_ts
+          FROM fts_observations
+          JOIN observations o ON o.id = fts_observations.record_id
+          WHERE fts_observations MATCH ?
+            AND o.id != ?
+            AND COALESCE(o.project_id, '__SCOPE__:' || o.scope) = ?
+            AND COALESCE(o.user_id, '') = ?
+            AND (
+              ${obsEffectiveTsSql('o')} < ?
+              OR (
+                ${obsEffectiveTsSql('o')} = ?
+                AND o.rowid < ?
+              )
+            )
+          ORDER BY obs_ts DESC, obs_rowid DESC
+          LIMIT ?
+          `
+        );
+        const insertReplacedByStmt = db.prepare(
+          `
+          INSERT OR IGNORE INTO entity_edges (
+            id, source_type, source_id, target_type, target_id, relation, metadata_json
+          ) VALUES (?, 'observation', ?, 'observation', ?, 'replaced_by', ?)
+          `
+        );
+
+        const degreeProbeLimit = MAX_REPLACEMENT_SOURCE_DEGREE + 1;
+        const existingDetRow = db
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+             FROM entity_edges
+             WHERE source_type = 'observation'
+               AND target_type = 'observation'
+               AND target_id = ?
+               AND relation = 'replaced_by'
+               AND metadata_json LIKE '%"source":"deterministic_extractor"%'`
+          )
+          .get(obs.id) as { cnt: number } | undefined;
+        let replacedByRemaining = Math.max(
+          0,
+          MAX_REPLACED_BY_EDGES_PER_OBS - (existingDetRow?.cnt ?? 0)
+        );
+
+        for (const rep of replacements) {
+          if (replacedByRemaining <= 0) break;
+
+          let priorIds: string[] = [];
+          let hitDegreeCap = false;
+          const matchingEntities = findEntityByNameStmt.all(
+            dedupScopeKey,
+            userId ?? '',
+            rep.oldSubject
+          ) as Array<{ id: string }>;
+
+          if (matchingEntities.length > 0) {
+            const priorById = new Map<string, { id: string; obs_ts: string; obs_rowid: number }>();
+            for (const entRow of matchingEntities) {
+              const rows = findPriorByEntityStmt.all(
+                entRow.id,
+                obs.id,
+                dedupScopeKey,
+                userId ?? '',
+                currentMeta.cur_ts,
+                currentMeta.cur_ts,
+                currentMeta.cur_rowid,
+                degreeProbeLimit
+              ) as Array<{ id: string; obs_ts: string; obs_rowid: number }>;
+              if (rows.length > MAX_REPLACEMENT_SOURCE_DEGREE) {
+                hitDegreeCap = true;
+                priorById.clear();
+                break;
+              }
+              for (const r of rows) {
+                if (!priorById.has(r.id)) {
+                  priorById.set(r.id, r);
+                }
+              }
+              if (priorById.size > MAX_REPLACEMENT_SOURCE_DEGREE) {
+                hitDegreeCap = true;
+                priorById.clear();
+                break;
+              }
+            }
+            if (!hitDegreeCap && priorById.size > 0) {
+              priorIds = Array.from(priorById.values())
+                .sort((a, b) => b.obs_ts.localeCompare(a.obs_ts) || b.obs_rowid - a.obs_rowid)
+                .slice(0, replacedByRemaining)
+                .map((r) => r.id);
+            }
+          }
+
+          // Fall back to FTS5 when entity lookup yielded 0 prior rows (e.g. current obs just
+          // created the entity row, or prior obs was never entity-linked), unless degree-capped.
+          if (!hitDegreeCap && priorIds.length === 0) {
+            const safePhrase = rep.oldSubject.replace(/"/g, '""');
+            try {
+              const ftsRows = findPriorByFtsStmt.all(
+                `"${safePhrase}"`,
+                obs.id,
+                dedupScopeKey,
+                userId ?? '',
+                currentMeta.cur_ts,
+                currentMeta.cur_ts,
+                currentMeta.cur_rowid,
+                degreeProbeLimit
+              ) as Array<{ id: string; obs_ts: string; obs_rowid: number }>;
+              if (ftsRows.length <= MAX_REPLACEMENT_SOURCE_DEGREE) {
+                priorIds = ftsRows.slice(0, replacedByRemaining).map((r) => r.id);
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (!/fts5|syntax error|no such column|unterminated/i.test(msg)) {
+                throw err;
+              }
+            }
+          }
+
+          if (priorIds.length > 0) {
+            const metaJson = JSON.stringify({
+              source: 'deterministic_extractor',
+              old: rep.oldSubject,
+              new: rep.newSubject,
+            });
+            for (const oldObsId of priorIds) {
+              if (replacedByRemaining <= 0) break;
+              const info = insertReplacedByStmt.run(
+                `edge_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
+                oldObsId,
+                obs.id,
+                metaJson
+              );
+              if (info.changes > 0) {
+                linkedCount++;
+                replacedByRemaining--;
+              }
+            }
+          }
+        }
+      }
     }
 
     return linkedCount;

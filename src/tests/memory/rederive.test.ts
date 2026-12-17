@@ -352,6 +352,61 @@ describe('Rederive Derived Observation Fields (rederiveObservations + POST /main
     expect(db.prepare('SELECT id FROM entity_edges WHERE id = ?').get('edge_ext_with_meta')).toBeDefined();
   });
 
+  test('reconciles stale deterministic replaced_by edges while preserving manual replaced_by edges and rebuilding valid ones', () => {
+    const db = getDb();
+    insertLegacyObservation({
+      id: 'obs_rep_src',
+      kind: 'prompt',
+      input: 'Using LegacyBroker on port 5672.',
+      eventAt: '2026-12-01T10:00:00.000Z',
+    });
+    insertLegacyObservation({
+      id: 'obs_rep_stale_tgt',
+      kind: 'prompt',
+      input: 'We have not yet migrated from LegacyBroker to ModernBroker.',
+      eventAt: '2026-12-05T10:00:00.000Z',
+    });
+    insertLegacyObservation({
+      id: 'obs_rep_valid_tgt',
+      kind: 'prompt',
+      input: 'Replaced LegacyBroker with ModernBroker.',
+      eventAt: '2026-12-06T10:00:00.000Z',
+    });
+
+    insertLegacyObservation({
+      id: 'obs_rep_manual_tgt',
+      kind: 'prompt',
+      input: 'Manual architecture note.',
+      eventAt: '2026-12-07T10:00:00.000Z',
+    });
+
+    // Stale auto-extracted replaced_by edge + backwards auto-extracted edge + manual replaced_by edge
+    db.prepare(
+      `INSERT INTO entity_edges (id, source_type, source_id, target_type, target_id, relation, metadata_json)
+       VALUES
+         ('edge_rep_stale_auto', 'observation', 'obs_rep_src', 'observation', 'obs_rep_stale_tgt', 'replaced_by', '{"source":"deterministic_extractor","old":"LegacyBroker","new":"ModernBroker"}'),
+         ('edge_rep_backwards', 'observation', 'obs_rep_manual_tgt', 'observation', 'obs_rep_valid_tgt', 'replaced_by', '{"source":"deterministic_extractor","old":"LegacyBroker","new":"ModernBroker"}'),
+         ('edge_rep_manual', 'observation', 'obs_rep_src', 'observation', 'obs_rep_manual_tgt', 'replaced_by', '{"source":"manual"}')`
+    ).run();
+
+    const res = rederiveObservations();
+    expect(res.stale_edges_removed).toBeGreaterThanOrEqual(2);
+
+    // Stale & backwards auto edges removed, manual edge preserved, valid replaced_by edge built
+    expect(db.prepare('SELECT id FROM entity_edges WHERE id = ?').get('edge_rep_stale_auto')).toBeUndefined();
+    expect(db.prepare('SELECT id FROM entity_edges WHERE id = ?').get('edge_rep_backwards')).toBeUndefined();
+    expect(db.prepare('SELECT id FROM entity_edges WHERE id = ?').get('edge_rep_manual')).toBeDefined();
+    expect(
+      db
+        .prepare(
+          "SELECT source_id, target_id FROM entity_edges WHERE relation = 'replaced_by' AND target_id = 'obs_rep_valid_tgt'"
+        )
+        .all()
+    ).toEqual(
+      expect.arrayContaining([{ source_id: 'obs_rep_src', target_id: 'obs_rep_valid_tgt' }])
+    );
+  });
+
   test('preserves insertion (rowid) order on same-second batches without event_at and never overwrites client-supplied turn_index or pair_id', () => {
     const db = getDb();
     const sameSecond = 1746180000;

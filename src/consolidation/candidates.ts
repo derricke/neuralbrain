@@ -21,6 +21,7 @@ export function getConsolidationCandidates(params?: {
   projectId?: string;
   limit?: number;
   leaseDurationSec?: number;
+  excludeSessionIds?: string[];
 }): { candidates: ConsolidationCandidate[] } {
   const db = getDb();
   const limit = Math.max(params?.limit ?? 5, 1);
@@ -50,6 +51,15 @@ export function getConsolidationCandidates(params?: {
     if (params?.projectId) {
       query += ` AND project_id = ?`;
       queryParams.push(params.projectId.trim());
+    }
+
+    const excluded = Array.isArray(params?.excludeSessionIds)
+      ? Array.from(new Set(params.excludeSessionIds.map((s) => s.trim()).filter(Boolean)))
+      : [];
+    if (excluded.length > 0) {
+      const placeholders = excluded.map(() => '?').join(', ');
+      query += ` AND o.session_id NOT IN (${placeholders})`;
+      queryParams.push(...excluded);
     }
 
     query += `

@@ -1,11 +1,11 @@
 services:
   brain:
-    image: neuralbrain:${NEURALBRAIN_VERSION:-0.3.0}
+    image: neuralbrain:${NEURALBRAIN_VERSION:-0.3.1}
     build:
       context: .
       dockerfile: Dockerfile
       args:
-        NEURALBRAIN_VERSION: ${NEURALBRAIN_VERSION:-0.3.0}
+        NEURALBRAIN_VERSION: ${NEURALBRAIN_VERSION:-0.3.1}
     container_name: neuralbrain
     ports:
       - "${HOST_BIND:-127.0.0.1}:${PORT:-3737}:3000"
@@ -20,10 +20,14 @@ services:
       - BRAIN_AI=${BRAIN_AI:-agent}
       - BRAIN_AI_SUMMARIZE=${BRAIN_AI_SUMMARIZE:-}
       - BRAIN_AI_CONSOLIDATE=${BRAIN_AI_CONSOLIDATE:-}
+      - BRAIN_AUTO_CONSOLIDATE=${BRAIN_AUTO_CONSOLIDATE:-0}
+      - BRAIN_AUTO_CONSOLIDATE_PROVIDER=${BRAIN_AUTO_CONSOLIDATE_PROVIDER:-}
+      - BRAIN_AUTO_CONSOLIDATE_INTERVAL_MS=${BRAIN_AUTO_CONSOLIDATE_INTERVAL_MS:-1800000}
+      - BRAIN_AUTO_CONSOLIDATE_BATCH=${BRAIN_AUTO_CONSOLIDATE_BATCH:-5}
       - BRAIN_EMBED=${BRAIN_EMBED:-local}
-      - BRAIN_EMBED_MODEL=${BRAIN_EMBED_MODEL:-nomic}
+      - BRAIN_EMBED_MODEL=${BRAIN_EMBED_MODEL:-}
       - BRAIN_EMBED_DIM=${BRAIN_EMBED_DIM:-512}
-      - BRAIN_GPU_ENDPOINT=${BRAIN_GPU_ENDPOINT:-http://embedder-gpu:7997}
+      - BRAIN_GPU_ENDPOINT=${BRAIN_GPU_ENDPOINT:-http://embedder-gpu:7997/v1}
       - BRAIN_GPU_PORT=${BRAIN_GPU_PORT:-7997}
       - BRAIN_ENDPOINT=${BRAIN_ENDPOINT:-}
       - BRAIN_ENDPOINT_API_KEY=${BRAIN_ENDPOINT_API_KEY:-}
@@ -67,7 +71,7 @@ services:
           memory: 1536M
 
   qdrant:
-    image: qdrant/qdrant:v1.18.1
+    image: qdrant/qdrant:v1.20.3
     container_name: neuralbrain-qdrant
     volumes:
       - ${BRAIN_QDRANT_DIR:-${HOME}/.neuralbrain/qdrant}:/qdrant/storage
@@ -84,19 +88,21 @@ services:
           memory: 1G
 
   embedder-gpu:
-    image: ${BRAIN_GPU_IMAGE:-michaelf34/infinity:latest}
+    image: ${BRAIN_GPU_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}
     container_name: neuralbrain-embedder-gpu
     profiles: ["gpu"]
+    environment:
+      - LLAMA_CACHE=/cache
     command: >
-      v2
-      --model-id ${BRAIN_GPU_MODEL_ID:-nomic-ai/nomic-embed-text-v1.5}
-      --model-id BAAI/bge-reranker-v2-m3
+      --host 0.0.0.0
       --port 7997
-      --engine ${BRAIN_GPU_ENGINE:-torch}
+      --models-preset /etc/llama/${BRAIN_GPU_MODELS_PRESET:-embedder-gpu.models.ini}
+      --models-max 4
     volumes:
-      - ${BRAIN_DATA_DIR:-${HOME}/.neuralbrain/data}/models:/app/.cache
+      - ${BRAIN_GPU_MODELS_DIR:-./docker}:/etc/llama:ro
+      - ${BRAIN_DATA_DIR:-${HOME}/.neuralbrain/data}/models/llama-cpp:/cache
     healthcheck:
-      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:7997/health')\""]
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/7997 && echo -e \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'"]
       interval: 10s
       timeout: 5s
       retries: 10

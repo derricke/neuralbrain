@@ -16,16 +16,26 @@ import { clampLimit, parseBoundedLimit } from '../lib/validation';
 import { getAppVersion } from '../lib/version';
 import { verifyOrCreateStoreMeta } from '../learning/storeMeta';
 import {
+  clearFailedEmbeds,
   EmbedRecordType,
   EmbedStatus,
   getEmbedQueueSummary,
   getPendingEmbedCount,
   listEmbedQueueItems,
+  retryFailedEmbeds,
 } from '../memory/embedQueueStore';
 import { drainEmbedQueue, getReembedStatus, probeQdrant } from '../learning/embedWorker';
+import { getConsolidationStatus } from '../consolidation/candidates';
+import { describeAutoConsolidateConfig } from '../consolidation/autoConsolidator';
 import { listNotes } from '../memory/noteStore';
 import { listTrajectories } from '../memory/trajectoryStore';
 import { listObservations } from '../memory/observationStore';
+import {
+  deleteFailurePattern,
+  isTransientFailureError,
+  pruneFailurePatterns,
+  resolveFailurePatternTtlDays,
+} from '../memory/failurePatternStore';
 import {
   getKnowledgeGraph,
   linkEntities,
@@ -234,6 +244,18 @@ dashboardRouter.get('/api/stats', async (_req: Request, res: Response, next: Nex
       logger.warn({ error: e }, 'failed to query embed_queue stats');
     }
 
+    let consolidationStatus = {
+      unconsolidated_sessions: 0,
+      unconsolidated_observations: 0,
+      oldest_unconsolidated_at: null as number | null,
+      last_consolidated_at: null as number | null,
+    };
+    try {
+      consolidationStatus = getConsolidationStatus();
+    } catch (e) {
+      logger.warn({ error: e }, 'failed to query consolidation status');
+    }
+
     const health = {
       status: dbStatus === 'ok' && verification.match ? 'ok' : 'degraded',
       version: getAppVersion(),
@@ -242,6 +264,10 @@ dashboardRouter.get('/api/stats', async (_req: Request, res: Response, next: Nex
       embed_queue_pending: pendingEmbedCount,
       embed_queue_stats: eqStats,
       reembed_status: getReembedStatus(),
+      consolidation: {
+        ...consolidationStatus,
+        auto_consolidate: describeAutoConsolidateConfig(),
+      },
       store_meta: {
         match: verification.match,
         embed_tier: verification.recipe.embed_tier,
@@ -314,9 +340,26 @@ dashboardRouter.get('/api/stats', async (_req: Request, res: Response, next: Nex
       `)
       .get() as any;
 
-    // Failure patterns count
-    const fpRow = db.prepare('SELECT COUNT(*) as count FROM failure_patterns').get() as any;
-    const fpTotal = fpRow?.count ?? 0;
+    // Failure patterns (count only active non-transient, non-stale patterns for health score)
+    const ttlDays = resolveFailurePatternTtlDays();
+    const fpCutoffEpoch =
+      ttlDays > 0 ? Math.floor(Date.now() / 1000) - Math.floor(ttlDays * 86400) : null;
+    const rawFailurePatterns = db
+      .prepare('SELECT * FROM failure_patterns ORDER BY count DESC, last_seen_at DESC LIMIT 50')
+      .all() as any[];
+    const failurePatterns = rawFailurePatterns.map((fp) => ({
+      ...fp,
+      is_noise: isTransientFailureError(String(fp.error_text ?? '')),
+      is_stale: fpCutoffEpoch !== null && Number(fp.last_seen_at) < fpCutoffEpoch,
+    }));
+    const allFpMeta = db
+      .prepare('SELECT error_text, last_seen_at FROM failure_patterns')
+      .all() as Array<{ error_text: string; last_seen_at: number }>;
+    const fpTotal = allFpMeta.filter(
+      (fp) =>
+        !isTransientFailureError(String(fp.error_text ?? '')) &&
+        (fpCutoffEpoch === null || Number(fp.last_seen_at) >= fpCutoffEpoch)
+    ).length;
 
     // Dead letters count
     const dlRow = db.prepare('SELECT COUNT(*) as count FROM dead_letters').get() as any;
@@ -437,10 +480,7 @@ dashboardRouter.get('/api/stats', async (_req: Request, res: Response, next: Nex
       }));
     }
 
-    // 10. Failure Patterns
-    const failurePatterns = db
-      .prepare('SELECT * FROM failure_patterns ORDER BY count DESC, last_seen_at DESC LIMIT 50')
-      .all() as any[];
+    // 10. Failure Patterns (already queried and annotated above)
 
     // 11. Dead Letters
     const dlItems = db
@@ -752,6 +792,61 @@ dashboardRouter.get('/api/dead-letters', (req: Request, res: Response, next: Nex
       limit,
       offset,
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /dashboard/api/embed-queue/retry-failed: Requeue failed embed_queue items back to pending
+dashboardRouter.post('/api/embed-queue/retry-failed', checkDashboardCsrf, (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const result = retryFailedEmbeds('*');
+    logger.info({ requeued: result.requeued }, 'failed embed queue items requeued via dashboard');
+    res.json({ success: true, requeued: result.requeued });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /dashboard/api/embed-queue/failed: Permanently remove failed embed_queue rows
+dashboardRouter.delete('/api/embed-queue/failed', checkDashboardCsrf, (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const result = clearFailedEmbeds('*');
+    logger.info({ deleted: result.deleted }, 'failed embed queue items cleared via dashboard');
+    res.json({ success: true, deleted: result.deleted });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /dashboard/api/failure-patterns/:id: Dismiss a single failure pattern
+dashboardRouter.delete('/api/failure-patterns/:id', checkDashboardCsrf, (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    if (!id) {
+      res.status(400).json({ error: { code: 'INVALID_ID', message: 'Failure pattern id is required' } });
+      return;
+    }
+    const result = deleteFailurePattern(id);
+    if (!result.deleted) {
+      res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Failure pattern not found' } });
+      return;
+    }
+    logger.info({ id }, 'failure pattern dismissed via dashboard');
+    res.json({ success: true, id, deleted: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /dashboard/api/failure-patterns/prune: Prune transient noise and stale failure patterns (or all)
+dashboardRouter.post('/api/failure-patterns/prune', checkDashboardCsrf, (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rawBody = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const clearAll = rawBody.all === true;
+    const result = pruneFailurePatterns({ includeStale: true, clearAll });
+    logger.info({ clearAll, deleted: result.deleted }, 'failure patterns pruned via dashboard');
+    res.json({ success: true, deleted: result.deleted });
   } catch (err) {
     next(err);
   }

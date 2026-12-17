@@ -142,11 +142,19 @@ const FTS_SPEC_TINY_PENALTY = 1.0;
 
 // -- Signal 3: Entity-Graph discovery & stop-entity suppression ---------------
 const MAX_ENTITY_SEEDS = 15;
+export const MAX_ENTITY_EDGES_PER_SEED = 50; // Cap newest-first in-scope edges loaded per seed to bound candidate hydration
 const ENTITY_SEED_FTS_LIMIT = 30;
-const MIN_ENTITY_DENSE_SIM = 0.55; // Minimum cosine similarity for entity seed match
 const ENTITY_EXTRA_MATCH_WEIGHT = 0.65; // Diminishing weight for 2nd+ matched entity on a doc
+const ENTITY_BM25_TIEBREAK_WEIGHT = 0.25; // Break same-seed entity ties using normalized record BM25
+const ENTITY_RECENCY_TIEBREAK_WEIGHT = 0.10; // Secondary recency tie-breaker for same-seed entity links
+const ENTITY_RECENCY_HALF_LIFE_DAYS = 30; // Half-life for entity-link recency tie-breaking
 export const STOP_ENTITY_MAX_RATIO = 0.30; // Suppress hub entities linked to >30% of corpus
 export const STOP_ENTITY_MIN_CORPUS = 20;
+const REPLACEMENT_SEED_LIMIT = 20; // Top observation candidates checked for outgoing replaced_by edges
+export const REPLACEMENT_MAX_PROMOTED = 10; // Cap distinct promoted replacement observations per search
+const REPLACEMENT_EDGE_FETCH_LIMIT = 100; // Bounded SQL fetch before sorting by seed rank and capping targets
+const RRF_REPLACEMENT_WEIGHT = 0.70; // Auxiliary RRF weight for observations linked via replaced_by
+const BM25_ONLY_REPLACEMENT_WEIGHT = 0.35; // Replacement boost in BM25-only mode
 
 // -- Hierarchical scope tier multipliers (exact > ancestor > global > child) --
 const TIER_MULT_EXACT = 1.15;
@@ -172,24 +180,45 @@ const DEFAULT_RESPONSE_MAX_KIND_SHARE = 0.6; // Cap response share to 60% when l
 const DEFAULT_KIND_SHARE_MIN_LIMIT = 5;
 
 // -- Cross-encoder reranker stage (A4, coupled to BRAIN_EMBED) ----------------
+// 2026-12-14 LoCoMo 1,540-query sweep (Qwen/Qwen3-Embedding-0.6B + BAAI/bge-reranker-v2-m3, 0 timeouts;
+// GPU reranker only — CPU and vendor tiers inherit these constants untested):
+// - weight: 0.72 -> 0.80 -> 0.85 -> 0.90 lifted S4 R@10 68.2 -> 69.5 -> 70.2 -> 70.9% (+2.8 pts),
+//   R@20 73.9 -> 75.6% (+1.7), R@50 79.6 -> 80.6% (+0.9), and S1 R@10 65.4 -> 66.8% (+1.4)
+//   (no added compute; latency within run noise; 0.10 RRF floor retained for lexical/entity tie-breaks).
+// - min (25/30/40/50): at w=0.90, min=40 cuts S1 p50 147 -> 118 ms (-29 ms, -20%) but costs -1.7 pts
+//   S1 R@10 (65.1 vs 66.8%); 1D sweep (at w=0.72) min <= 30 loses -1.5..-1.9 pts.
+// - max (60/75/100): at w=0.90, max=75 cuts S4 p50 800 -> 600 ms (-25%) but costs -1.1 pts R@50
+//   (79.4 vs 80.6%); 1D sweep (at w=0.72) max=60 costs -2.0 pts R@50.
+// - chars (250/320/380, 1D sweep at w=0.72): 320 saves 0% latency; 250 saves 5% latency at -0.8 pts R@10.
 const RERANK_MIN_CANDIDATES = 50; // Minimum top-N RRF pool sent to cross-encoder
 const RERANK_MAX_CANDIDATES = 100; // Hard cap on candidates scored by cross-encoder
 const RERANK_LIMIT_MULT = 2; // Score max(limit * 2, 50) capped at 100
 const RERANK_PASSAGE_MAX_CHARS = 380; // Crisp 150-400 char passage budget per candidate
-const RERANK_SCORE_WEIGHT = 0.72; // Calibrated cross-encoder score weight in blended score
-const RERANK_RRF_WEIGHT = 0.28; // Normalized RRF weight (preserves lexical/entity tie-breaks)
+const RERANK_SCORE_WEIGHT = 0.90; // Calibrated cross-encoder score weight in blended score
+const RERANK_RRF_WEIGHT = 0.10; // Normalized RRF weight (preserves lexical/entity tie-breaks)
 const RERANK_TAIL_CEILING_FACTOR = 0.99; // Keep un-reranked tail candidates strictly below reranked pool
 
 // -- Dialogue-pair & session-sibling expansion (A5) ---------------------------
+// Tuned on 2026-12-14 LoCoMo 1,540-query hybrid sweep with session_id (Qwen3-Embedding-0.6B +
+// bge-reranker-v2-m3, RERANK_SCORE_WEIGHT=0.90; BM25_ONLY_SESSION_NEIGHBOR_WEIGHT untouched/unmeasured):
+// - `observations` has no SQLite embedding column (vectors live in Qdrant), so `passesDense` is
+//   unreachable for newly fetched siblings (while active for already-gathered siblings via denseScoresMap).
+// - Adjacent ±2 prior + boosting already-gathered siblings with w=0.30 lifts S1 R@10
+//   66.72 -> 68.08% (+1.36, zero category regressions), S4 R@10 71.09 -> 71.51% (+0.42; Cat 2 -0.80,
+//   Cat 3 -0.48), R@20 75.71 -> 76.56% (+0.85), R@50 80.67 -> 81.77% (+1.10) at +6 ms S1 / +12 ms S4.
+// - w=0.65 had higher S4 R@50 (+1.82) / S1 R@10 (+1.87) but dipped S4 R@10 Cat 2 by -2.14.
 const SESSION_NEIGHBOR_SEED_LIMIT = 10; // Top-K observation seeds expanded per query
 const SESSION_NEIGHBOR_SEED_AUX_WEIGHT = 0.5; // Auxiliary entity/temporal signal weight when selecting sibling seeds
 const SESSION_NEIGHBOR_TURN_RADIUS = 3; // Fetch sibling observations within ±3 turns of each seed
+const SESSION_NEIGHBOR_ADJACENT_RADIUS = 2; // Admit ±2 turns without lexical/dense overlap (observations have no SQLite embedding column)
+const SESSION_NEIGHBOR_ADJACENT_PRIOR = 0.20; // Base relevance prior for adjacent turns, scaled by seed rank
+const SESSION_NEIGHBOR_SEED_RANK_DECAY = 0.15; // Seed-rank decay: 1 / (1 + decay * bestSeedRank)
 const SESSION_NEIGHBOR_MAX_PROMOTED = 20; // Cap promoted siblings per search
 const SESSION_NEIGHBOR_MIN_OVERLAP = 0.15; // Minimum query content-token overlap ratio to promote
-const SESSION_NEIGHBOR_MIN_DENSE_SIM = 0.45; // Minimum dense similarity fallback when available
-const SESSION_NEIGHBOR_DIST_DECAY = 0.2; // Distance decay: 1 / (1 + decay * turnDist)
-const RRF_SESSION_NEIGHBOR_WEIGHT = 0.65; // Auxiliary session-sibling rank weight in hybrid RRF
-const BM25_ONLY_SESSION_NEIGHBOR_WEIGHT = 0.35; // Session-sibling boost in BM25-only mode
+const SESSION_NEIGHBOR_MIN_DENSE_SIM = 0.45; // Minimum dense similarity fallback when available (denseScoresMap / SQLite embedding)
+const SESSION_NEIGHBOR_DIST_DECAY = 0.35; // Distance decay: 1 / (1 + decay * turnDist) so ±1 clearly outranks ±2
+const RRF_SESSION_NEIGHBOR_WEIGHT = 0.30; // Auxiliary session-sibling rank weight in hybrid RRF (2026-12-14 LoCoMo sweep)
+const BM25_ONLY_SESSION_NEIGHBOR_WEIGHT = 0.35; // Session-sibling boost in BM25-only mode (unmeasured in 2026-12-14 hybrid sweep)
 const PARTNER_PREVIEW_MAX_CHARS = 160; // Condensed 1-line partner preview char cap
 
 // -- Chronological timeline clustering (A8 / #13) -----------------------------
@@ -1234,6 +1263,7 @@ interface CandidateDoc {
   bm25Score?: number;
   denseScore?: number;
   entityLinkScore?: number;
+  replacementSeedRank?: number;
   temporalRecallScore?: number;
   sessionNeighborScore?: number;
   matchedEntities?: string[];
@@ -1817,20 +1847,46 @@ function assignCompetitionRanks<T>(
   return rankMap;
 }
 
+function assignAverageRanks<T>(
+  items: T[],
+  getKey: (item: T) => string,
+  getScore: (item: T) => number
+): Map<string, number> {
+  const sorted = [...items].sort((a, b) => getScore(b) - getScore(a));
+  const rankMap = new Map<string, number>();
+  let i = 0;
+  while (i < sorted.length) {
+    const score = getScore(sorted[i]);
+    let j = i + 1;
+    while (j < sorted.length && Math.abs(getScore(sorted[j]) - score) <= 1e-9) {
+      j++;
+    }
+    // Midrank for tied group occupying 1-based positions (i + 1) .. j
+    const avgRank = (i + 1 + j) / 2;
+    for (let k = i; k < j; k++) {
+      rankMap.set(getKey(sorted[k]), avgRank);
+    }
+    i = j;
+  }
+  return rankMap;
+}
+
 interface EntitySeed {
   entityName: string;
   entityScore: number;
+  degree?: number;
 }
 
 function findEntitySeeds(
   db: ReturnType<typeof getDb>,
   ctx: FilterContext,
   safeFtsQuery: string | null,
-  strictFtsQuery: string | null,
-  mode: 'hybrid' | 'bm25',
-  queryVec: number[],
-  denseScoresMap: Map<string, number>
+  strictFtsQuery: string | null
 ): Map<string, EntitySeed> {
+  if (!safeFtsQuery) {
+    return new Map();
+  }
+
   const scopeSql = buildHierarchicalScopeSql({
     tableAlias: 'e',
     scope: ctx.params.scope,
@@ -1851,99 +1907,61 @@ function findEntitySeeds(
 
   const nameById = new Map<string, string>();
   const ftsScoreById = new Map<string, number>();
-  if (safeFtsQuery) {
-    const entFtsStmt = db.prepare(
-      `
-      SELECT e.id, e.name, -bm25(fts_entities, ${FTS_BM25_WEIGHTS.entity}) AS fts_bm25
-      FROM fts_entities
-      JOIN entities e ON e.id = fts_entities.record_id
-      WHERE fts_entities MATCH ? AND ${conditions.join(' AND ')}
-      ORDER BY fts_bm25 DESC
-      LIMIT ${ENTITY_SEED_FTS_LIMIT}
-      `
-    );
-    const ftsRows = entFtsStmt.all(safeFtsQuery, ...queryParams) as Array<{
+  const entFtsStmt = db.prepare(
+    `
+    SELECT e.id, e.name, -bm25(fts_entities, ${FTS_BM25_WEIGHTS.entity}) AS fts_bm25
+    FROM fts_entities
+    JOIN entities e ON e.id = fts_entities.record_id
+    WHERE fts_entities MATCH ? AND ${conditions.join(' AND ')}
+    ORDER BY fts_bm25 DESC
+    LIMIT ${ENTITY_SEED_FTS_LIMIT}
+    `
+  );
+  const ftsRows = entFtsStmt.all(safeFtsQuery, ...queryParams) as Array<{
+    id: string;
+    name: string;
+    fts_bm25: number;
+  }>;
+
+  for (const r of ftsRows) {
+    nameById.set(r.id, r.name);
+    ftsScoreById.set(r.id, Math.max(Number(r.fts_bm25) || 0, 1e-6));
+  }
+
+  if (strictFtsQuery) {
+    const strictEntRows = entFtsStmt.all(strictFtsQuery, ...queryParams) as Array<{
       id: string;
       name: string;
       fts_bm25: number;
     }>;
-
-    for (const r of ftsRows) {
+    for (const r of strictEntRows) {
       nameById.set(r.id, r.name);
-      ftsScoreById.set(r.id, Math.max(Number(r.fts_bm25) || 0, 1e-6));
-    }
-
-    if (strictFtsQuery) {
-      const strictEntRows = entFtsStmt.all(strictFtsQuery, ...queryParams) as Array<{
-        id: string;
-        name: string;
-        fts_bm25: number;
-      }>;
-      for (const r of strictEntRows) {
-        nameById.set(r.id, r.name);
-        const strictBm25 = Math.max(Number(r.fts_bm25) || 0, 1e-6);
-        const relaxedBm25 = ftsScoreById.get(r.id) ?? 0;
-        ftsScoreById.set(
-          r.id,
-          Math.max(
-            strictBm25 * FTS_STRICT_BM25_MULT,
-            relaxedBm25 * FTS_RELAXED_BM25_OVERLAP_MULT
-          )
-        );
-      }
-    }
-  }
-  const ftsHits: Array<{ id: string; score: number }> = Array.from(ftsScoreById.entries()).map(
-    ([id, score]) => ({ id, score })
-  );
-
-  const denseHitsMap = new Map<string, number>();
-  if (mode === 'hybrid' && queryVec.length > 0) {
-    const embRows = db
-      .prepare(
-        `
-        SELECT e.id, e.name, e.embedding
-        FROM entities e
-        WHERE e.embedding IS NOT NULL AND ${conditions.join(' AND ')}
-        ORDER BY e.updated_at DESC
-        LIMIT ${EMBEDDED_SCAN_LIMIT}
-        `
-      )
-      .all(...queryParams) as Array<{ id: string; name: string; embedding: Buffer }>;
-
-    if (embRows.length > 0) {
-      const queryNorm = vectorNorm(queryVec);
-      for (const r of embRows) {
-        const qdrantScore = denseScoresMap.get(docKey('entity', r.id));
-        const sim =
-          qdrantScore !== undefined
-            ? qdrantScore
-            : cosineSimilarity(queryVec, deserializeEmbeddingFloat32(r.embedding), queryNorm);
-        if (sim >= MIN_ENTITY_DENSE_SIM) {
-          nameById.set(r.id, r.name);
-          denseHitsMap.set(r.id, sim);
-        }
-      }
+      const strictBm25 = Math.max(Number(r.fts_bm25) || 0, 1e-6);
+      const relaxedBm25 = ftsScoreById.get(r.id) ?? 0;
+      ftsScoreById.set(
+        r.id,
+        Math.max(
+          strictBm25 * FTS_STRICT_BM25_MULT,
+          relaxedBm25 * FTS_RELAXED_BM25_OVERLAP_MULT
+        )
+      );
     }
   }
 
-  if (ftsHits.length === 0 && denseHitsMap.size === 0) {
+  if (ftsScoreById.size === 0) {
     return new Map();
   }
 
+  const ftsHits: Array<{ id: string; score: number }> = Array.from(ftsScoreById.entries()).map(
+    ([id, score]) => ({ id, score })
+  );
   const ftsRankMap = assignCompetitionRanks(ftsHits, (x) => x.id, (x) => x.score);
-  const denseHits = Array.from(denseHitsMap.entries()).map(([id, score]) => ({ id, score }));
-  const denseRankMap = assignCompetitionRanks(denseHits, (x) => x.id, (x) => x.score);
 
   const scored: Array<{ id: string; entityName: string; entityScore: number }> = [];
   for (const [id, entityName] of nameById.entries()) {
     const rFts = ftsRankMap.get(id);
-    const rDense = denseRankMap.get(id);
-    const entityScore =
-      (rFts !== undefined ? 1 / (RRF_K + rFts) : 0) +
-      (rDense !== undefined ? 1 / (RRF_K + rDense) : 0);
-    if (entityScore > 0) {
-      scored.push({ id, entityName, entityScore });
+    if (rFts !== undefined) {
+      scored.push({ id, entityName, entityScore: 1 / (RRF_K + rFts) });
     }
   }
 
@@ -1955,7 +1973,10 @@ function findEntitySeeds(
   return seeds;
 }
 
-function countScopedCorpusSize(db: ReturnType<typeof getDb>, ctx: FilterContext): number {
+function buildScopedCorpusSql(ctx: FilterContext): {
+  obsScopeSql: { clause: string; params: unknown[] };
+  noteScopeSql: { clause: string; params: unknown[] };
+} {
   const projectId = cleanOptionalString(ctx.params.project_id);
   const scopeOpts = {
     scope: ctx.params.scope,
@@ -1965,9 +1986,17 @@ function countScopedCorpusSize(db: ReturnType<typeof getDb>, ctx: FilterContext)
     includeGlobal: ctx.includeGlobal,
     userId: ctx.userId,
   };
-  const obsScopeSql = buildHierarchicalScopeSql({ tableAlias: 'o', ...scopeOpts });
-  const noteScopeSql = buildHierarchicalScopeSql({ tableAlias: 'n', ...scopeOpts });
+  return {
+    obsScopeSql: buildHierarchicalScopeSql({ tableAlias: 'o', ...scopeOpts }),
+    noteScopeSql: buildHierarchicalScopeSql({ tableAlias: 'n', ...scopeOpts }),
+  };
+}
 
+function countScopedCorpusSize(
+  db: ReturnType<typeof getDb>,
+  obsScopeSql: { clause: string; params: unknown[] },
+  noteScopeSql: { clause: string; params: unknown[] }
+): number {
   const row = db
     .prepare(
       `SELECT
@@ -1985,25 +2014,49 @@ function pruneStopEntitySeeds(
 ): void {
   if (entitySeeds.size === 0) return;
 
+  const { obsScopeSql, noteScopeSql } = buildScopedCorpusSql(ctx);
   const seedIds = Array.from(entitySeeds.keys());
   const seedPlaceholders = seedIds.map(() => '?').join(',');
+  // Count distinct in-scope neighbors (matching countScopedCorpusSize) so edges
+  // belonging to other projects or users never inflate a seed's local degree.
   const degreeRows = db
     .prepare(
       `
-      SELECT seed_id, COUNT(DISTINCT neighbor_id) AS degree
-      FROM (
-        SELECT source_id AS seed_id, target_id AS neighbor_id
+      WITH raw_neighbors AS (
+        SELECT source_id AS seed_id, target_type AS neighbor_type, target_id AS neighbor_id
         FROM entity_edges
         WHERE source_id IN (${seedPlaceholders}) AND target_id != source_id
         UNION ALL
-        SELECT target_id AS seed_id, source_id AS neighbor_id
+        SELECT target_id AS seed_id, source_type AS neighbor_type, source_id AS neighbor_id
         FROM entity_edges
         WHERE target_id IN (${seedPlaceholders}) AND source_id != target_id
+      )
+      SELECT seed_id, COUNT(DISTINCT neighbor_id) AS degree
+      FROM (
+        SELECT rn.seed_id, rn.neighbor_id
+        FROM raw_neighbors rn
+        JOIN observations o ON rn.neighbor_type = 'observation' AND o.id = rn.neighbor_id
+        WHERE ${obsScopeSql.clause}
+        UNION ALL
+        SELECT rn.seed_id, rn.neighbor_id
+        FROM raw_neighbors rn
+        JOIN notes n ON rn.neighbor_type IN ('note', 'lesson') AND n.id = rn.neighbor_id
+        WHERE ${noteScopeSql.clause}
       )
       GROUP BY seed_id
       `
     )
-    .all(...seedIds, ...seedIds) as Array<{ seed_id: string; degree: number }>;
+    .all(...seedIds, ...seedIds, ...obsScopeSql.params, ...noteScopeSql.params) as Array<{
+    seed_id: string;
+    degree: number;
+  }>;
+
+  for (const row of degreeRows) {
+    const seed = entitySeeds.get(row.seed_id);
+    if (seed) {
+      seed.degree = row.degree;
+    }
+  }
 
   // Any prunable seed must exceed STOP_ENTITY_MIN_CORPUS * STOP_ENTITY_MAX_RATIO;
   // skip the scoped corpus COUNT(*) scan whenever no seed can possibly be pruned.
@@ -2012,7 +2065,7 @@ function pruneStopEntitySeeds(
     return;
   }
 
-  const corpusSize = countScopedCorpusSize(db, ctx);
+  const corpusSize = countScopedCorpusSize(db, obsScopeSql, noteScopeSql);
   if (corpusSize < STOP_ENTITY_MIN_CORPUS) return;
 
   const maxDegree = corpusSize * STOP_ENTITY_MAX_RATIO;
@@ -2021,13 +2074,6 @@ function pruneStopEntitySeeds(
       entitySeeds.delete(row.seed_id);
     }
   }
-}
-
-function normalizeEdgeRecordType(edgeNodeType: string): MemoryRecordType | null {
-  if (edgeNodeType === 'lesson') return 'note';
-  return VALID_RECORD_TYPES.has(edgeNodeType as MemoryRecordType)
-    ? (edgeNodeType as MemoryRecordType)
-    : null;
 }
 
 function collectChildProjectIds(db: ReturnType<typeof getDb>, normalizedProjectId: string): string[] {
@@ -2830,74 +2876,91 @@ async function gatherDenseCandidates(
 function gatherEntityGraphCandidates(
   db: ReturnType<typeof getDb>,
   parsed: ParsedSearchQuery,
-  mode: 'hybrid' | 'bm25',
-  queryVec: number[],
-  denseScoresMap: Map<string, number>,
   candidateMap: Map<string, CandidateDoc>
 ): void {
   const entitySeeds = findEntitySeeds(
     db,
     parsed.ctx,
     parsed.safeFtsQuery,
-    parsed.strictFtsQuery,
-    mode,
-    queryVec,
-    denseScoresMap
+    parsed.strictFtsQuery
   );
   pruneStopEntitySeeds(db, parsed.ctx, entitySeeds);
   if (entitySeeds.size === 0) return;
 
-  const seedIds = Array.from(entitySeeds.keys());
-  const seedPlaceholders = seedIds.map(() => '?').join(',');
-  const edges = db
-    .prepare(
-      `
-      SELECT source_type, source_id, target_type, target_id
-      FROM entity_edges
-      WHERE source_id IN (${seedPlaceholders}) OR target_id IN (${seedPlaceholders})
-      `
-    )
-    .all(...seedIds, ...seedIds) as Array<{
-    source_type: string;
-    source_id: string;
-    target_type: string;
-    target_id: string;
-  }>;
+  // Build one parameterized per-seed query that joins to each requested record type's table
+  // and applies full scope/user/type/time predicates (buildWhereForType) BEFORE LIMIT so
+  // out-of-scope or out-of-window edges can never starve the querying project's cap.
+  const typeBranches: string[] = [];
+  const typeBranchParams: unknown[] = [];
+  for (const rType of parsed.recordTypes) {
+    const spec = RECORD_SPECS[rType];
+    if (!spec) continue;
+    const built = buildWhereForType(spec, parsed.ctx);
+    if (built.impossible) continue;
+    const edgeTypeCond =
+      rType === 'note'
+        ? "re.neighbor_type IN ('note', 'lesson')"
+        : `re.neighbor_type = '${rType}'`;
+    typeBranches.push(
+      `SELECT '${rType}' AS record_type, re.neighbor_id, re.created_at, re.edge_rowid
+       FROM raw_edges re
+       JOIN ${spec.table} ${spec.alias} ON ${spec.alias}.id = re.neighbor_id
+       WHERE ${edgeTypeCond} AND ${built.conditions.join(' AND ')}`
+    );
+    typeBranchParams.push(...built.queryParams);
+  }
+  if (typeBranches.length === 0) return;
 
-  const recordTypeSet = new Set<MemoryRecordType>(parsed.recordTypes);
+  const edgesPerSeedStmt = db.prepare(
+    `
+    WITH raw_edges AS (
+      SELECT target_type AS neighbor_type, target_id AS neighbor_id, created_at, rowid AS edge_rowid
+      FROM entity_edges
+      WHERE source_id = ? AND target_id != source_id
+      UNION ALL
+      SELECT source_type AS neighbor_type, source_id AS neighbor_id, created_at, rowid AS edge_rowid
+      FROM entity_edges
+      WHERE target_id = ? AND source_id != target_id
+    )
+    SELECT record_type, neighbor_id
+    FROM (
+      ${typeBranches.join('\n      UNION ALL\n      ')}
+    )
+    ORDER BY created_at DESC, edge_rowid DESC
+    LIMIT ?
+    `
+  );
+
   const linksByDocKey = new Map<string, Map<string, EntitySeed>>();
   const missingByType = new Map<MemoryRecordType, Set<string>>();
 
-  const recordLink = (targetTypeRaw: string, targetId: string, seedId: string, seed: EntitySeed) => {
-    if (targetId === seedId) return;
-    const targetType = normalizeEdgeRecordType(targetTypeRaw);
-    if (!targetType || !recordTypeSet.has(targetType)) return;
-    const key = docKey(targetType, targetId);
-    let linkedSeeds = linksByDocKey.get(key);
-    if (!linkedSeeds) {
-      linkedSeeds = new Map();
-      linksByDocKey.set(key, linkedSeeds);
-    }
-    linkedSeeds.set(seedId, seed);
+  for (const [seedId, seed] of entitySeeds.entries()) {
+    const seedNeighbors = edgesPerSeedStmt.all(
+      seedId,
+      seedId,
+      ...typeBranchParams,
+      MAX_ENTITY_EDGES_PER_SEED
+    ) as Array<{ record_type: MemoryRecordType; neighbor_id: string }>;
 
-    if (!candidateMap.has(key)) {
-      let missing = missingByType.get(targetType);
-      if (!missing) {
-        missing = new Set();
-        missingByType.set(targetType, missing);
+    for (const row of seedNeighbors) {
+      const targetType = row.record_type;
+      const targetId = row.neighbor_id;
+      const key = docKey(targetType, targetId);
+      let linkedSeeds = linksByDocKey.get(key);
+      if (!linkedSeeds) {
+        linkedSeeds = new Map();
+        linksByDocKey.set(key, linkedSeeds);
       }
-      missing.add(targetId);
-    }
-  };
+      linkedSeeds.set(seedId, seed);
 
-  for (const edge of edges) {
-    const srcSeed = entitySeeds.get(edge.source_id);
-    if (srcSeed) {
-      recordLink(edge.target_type, edge.target_id, edge.source_id, srcSeed);
-    }
-    const tgtSeed = entitySeeds.get(edge.target_id);
-    if (tgtSeed) {
-      recordLink(edge.source_type, edge.source_id, edge.target_id, tgtSeed);
+      if (!candidateMap.has(key)) {
+        let missing = missingByType.get(targetType);
+        if (!missing) {
+          missing = new Set();
+          missingByType.set(targetType, missing);
+        }
+        missing.add(targetId);
+      }
     }
   }
 
@@ -2907,18 +2970,192 @@ function gatherEntityGraphCandidates(
     }
   }
 
+  const linkedCandidates: Array<{ cand: CandidateDoc; linkedSeeds: Map<string, EntitySeed> }> = [];
+  let maxLinkedBm25 = 0;
   for (const [key, linkedSeeds] of linksByDocKey.entries()) {
     const cand = candidateMap.get(key);
     if (!cand) continue;
-    const ordered = Array.from(linkedSeeds.values()).sort(
-      (a, b) => b.entityScore - a.entityScore
-    );
-    cand.entityLinkScore =
-      ordered.length > 0
-        ? ordered[0].entityScore +
-          ENTITY_EXTRA_MATCH_WEIGHT * ordered.slice(1).reduce((s, x) => s + x.entityScore, 0)
-        : undefined;
-    cand.matchedEntities = Array.from(new Set(ordered.map((s) => s.entityName)));
+    linkedCandidates.push({ cand, linkedSeeds });
+    if ((cand.bm25Score ?? 0) > maxLinkedBm25) {
+      maxLinkedBm25 = cand.bm25Score!;
+    }
+  }
+
+  for (const { cand, linkedSeeds } of linkedCandidates) {
+    const weighted = Array.from(linkedSeeds.values())
+      .map((seed) => {
+        const rarityWeight = 1 / Math.log2(2 + Math.max(1, seed.degree ?? 1));
+        return {
+          entityName: seed.entityName,
+          effectiveScore: seed.entityScore * rarityWeight,
+        };
+      })
+      .sort((a, b) => b.effectiveScore - a.effectiveScore);
+
+    if (weighted.length > 0) {
+      const rawEntityScore =
+        weighted[0].effectiveScore +
+        ENTITY_EXTRA_MATCH_WEIGHT *
+          weighted.slice(1).reduce((s, x) => s + x.effectiveScore, 0);
+      const bm25Norm =
+        maxLinkedBm25 > 0 && (cand.bm25Score ?? 0) > 0 ? cand.bm25Score! / maxLinkedBm25 : 0;
+      const createdMs = getCandidateCreatedMs(cand);
+      const recency =
+        createdMs !== null
+          ? 1 / (1 + Math.max(0, (parsed.nowMs - createdMs) / 86_400_000) / ENTITY_RECENCY_HALF_LIFE_DAYS)
+          : 0;
+      const tieBreakMult =
+        1 +
+        ENTITY_BM25_TIEBREAK_WEIGHT * bm25Norm +
+        ENTITY_RECENCY_TIEBREAK_WEIGHT * recency;
+      cand.entityLinkScore = rawEntityScore * tieBreakMult;
+      cand.matchedEntities = Array.from(new Set(weighted.map((s) => s.entityName)));
+    } else {
+      cand.entityLinkScore = undefined;
+      cand.matchedEntities = undefined;
+    }
+  }
+}
+
+/**
+ * Additive query-side reader for narrow deterministic `replaced_by` edges.
+ * Selects top observation seeds via dense+BM25+entity RRF, joins in-scope target
+ * observations via `buildWhereForType` before capping at `REPLACEMENT_MAX_PROMOTED`,
+ * prioritizes by source seed rank, and records `replacementSeedRank` without hiding
+ * the original observation.
+ */
+function gatherReplacementCandidates(
+  db: ReturnType<typeof getDb>,
+  parsed: ParsedSearchQuery,
+  denseScoresMap: Map<string, number>,
+  candidateMap: Map<string, CandidateDoc>
+): void {
+  if (!parsed.recordTypes.includes('observation') || candidateMap.size === 0) {
+    return;
+  }
+  const obsSpec = RECORD_SPECS.observation;
+  const obsBuilt = buildWhereForType(obsSpec, parsed.ctx);
+  if (obsBuilt.impossible) return;
+
+  const obsDocs: CandidateDoc[] = [];
+  for (const cand of candidateMap.values()) {
+    if (cand.record_type === 'observation') {
+      obsDocs.push(cand);
+    }
+  }
+  if (obsDocs.length === 0) return;
+
+  // Rank observation seeds using symmetric dense + BM25 + entity RRF
+  const denseRank = assignCompetitionRanks(
+    obsDocs.filter((c) => (denseScoresMap.get(docKey('observation', c.id)) ?? 0) > 0),
+    (c) => c.id,
+    (c) => denseScoresMap.get(docKey('observation', c.id)) ?? 0
+  );
+  const bm25Rank = assignCompetitionRanks(
+    obsDocs.filter((c) => (c.bm25Score ?? 0) > 0),
+    (c) => c.id,
+    (c) => c.bm25Score ?? 0
+  );
+  const entRank = assignAverageRanks(
+    obsDocs.filter((c) => (c.entityLinkScore ?? 0) > 0),
+    (c) => c.id,
+    (c) => c.entityLinkScore ?? 0
+  );
+
+  const scoredSeeds: Array<{ id: string; rrf: number }> = [];
+  for (const c of obsDocs) {
+    const rD = denseRank.get(c.id);
+    const rB = bm25Rank.get(c.id);
+    const rE = entRank.get(c.id);
+    const rrf =
+      (rD !== undefined ? 1 / (RRF_K + rD) : 0) +
+      (rB !== undefined ? 1 / (RRF_K + rB) : 0) +
+      (rE !== undefined ? 1 / (RRF_K + rE) : 0);
+    if (rrf > 0) {
+      scoredSeeds.push({ id: c.id, rrf });
+    }
+  }
+  if (scoredSeeds.length === 0) return;
+
+  scoredSeeds.sort((a, b) => b.rrf - a.rrf);
+  const topSeeds = scoredSeeds.slice(0, REPLACEMENT_SEED_LIMIT);
+  const seedRankById = new Map<string, number>();
+  const seedIds: string[] = [];
+  for (let i = 0; i < topSeeds.length; i++) {
+    seedRankById.set(topSeeds[i].id, i + 1);
+    seedIds.push(topSeeds[i].id);
+  }
+
+  // Filter target observations by full query scope/user/time predicates and order by
+  // source seed rank in SQL BEFORE LIMIT so lower-ranked seeds can never evict seed #1.
+  const placeholders = seedIds.map(() => '?').join(',');
+  const seedRankCase = seedIds.map(() => 'WHEN ? THEN ?').join(' ');
+  const seedRankCaseParams: unknown[] = [];
+  for (let i = 0; i < seedIds.length; i++) {
+    seedRankCaseParams.push(seedIds[i], i + 1);
+  }
+  const edges = db
+    .prepare(
+      `
+      SELECT ee.source_id, ee.target_id, ee.created_at, ee.rowid AS edge_rowid
+      FROM entity_edges ee
+      JOIN observations o ON o.id = ee.target_id
+      WHERE ee.source_type = 'observation'
+        AND ee.target_type = 'observation'
+        AND ee.relation = 'replaced_by'
+        AND ee.source_id IN (${placeholders})
+        AND ee.target_id != ee.source_id
+        AND ${obsBuilt.conditions.join(' AND ')}
+      ORDER BY CASE ee.source_id ${seedRankCase} ELSE ${REPLACEMENT_SEED_LIMIT + 1} END ASC,
+               ee.created_at DESC,
+               ee.rowid DESC
+      LIMIT ?
+      `
+    )
+    .all(
+      ...seedIds,
+      ...obsBuilt.queryParams,
+      ...seedRankCaseParams,
+      REPLACEMENT_EDGE_FETCH_LIMIT
+    ) as Array<{
+    source_id: string;
+    target_id: string;
+    created_at: number;
+    edge_rowid: number;
+  }>;
+
+  if (edges.length === 0) return;
+
+  const bestSeedRankByTarget = new Map<string, number>();
+  const missingTargetIds: string[] = [];
+  for (const edge of edges) {
+    const sourceRank = seedRankById.get(edge.source_id) ?? REPLACEMENT_SEED_LIMIT;
+    const prev = bestSeedRankByTarget.get(edge.target_id);
+    if (prev === undefined) {
+      if (bestSeedRankByTarget.size >= REPLACEMENT_MAX_PROMOTED) continue;
+      bestSeedRankByTarget.set(edge.target_id, sourceRank);
+    } else if (sourceRank < prev) {
+      bestSeedRankByTarget.set(edge.target_id, sourceRank);
+    }
+    const key = docKey('observation', edge.target_id);
+    if (!candidateMap.has(key) && !missingTargetIds.includes(edge.target_id)) {
+      missingTargetIds.push(edge.target_id);
+    }
+  }
+
+  if (missingTargetIds.length > 0) {
+    for (const doc of queryTypeByIds(db, 'observation', parsed.ctx, missingTargetIds)) {
+      addCandidateDoc(candidateMap, doc);
+    }
+  }
+
+  for (const [targetId, seedRank] of bestSeedRankByTarget.entries()) {
+    const cand = candidateMap.get(docKey('observation', targetId));
+    if (!cand) continue;
+    cand.replacementSeedRank =
+      cand.replacementSeedRank !== undefined
+        ? Math.min(cand.replacementSeedRank, seedRank)
+        : seedRank;
   }
 }
 
@@ -2962,9 +3199,10 @@ async function gatherSearchCandidates(
   const { mode, degradedMessage, queryVec, qdrantAlias, denseScoresMap, winningChunks } =
     await gatherDenseCandidates(db, parsed, embedPromise, candidateMap, timings);
 
-  // Signal 3: Entity-Graph 1-hop discovery & boosting
+  // Signal 3: Entity-Graph 1-hop discovery & boosting (+ additive replaced_by reader)
   const tEntity = performance.now();
-  gatherEntityGraphCandidates(db, parsed, mode, queryVec, denseScoresMap, candidateMap);
+  gatherEntityGraphCandidates(db, parsed, candidateMap);
+  gatherReplacementCandidates(db, parsed, denseScoresMap, candidateMap);
   timings.entity_graph = roundMs(performance.now() - tEntity);
 
   return {
@@ -3128,7 +3366,8 @@ async function gatherSubQueryCandidates(
 /**
  * Stage 2b (opt-in): Expand top-K observation seeds to ±3-turn sibling observations
  * in the same (scope, project_id, session_id). Respects user_id and observation filters
- * (never filters on agent_id per Rule 7) and promotes siblings exceeding relevance threshold.
+ * (never filters on agent_id per Rule 7), boosts already-gathered siblings in place,
+ * and promotes new siblings passing lexical, dense, or ±2 adjacent proximity gates.
  */
 function expandSessionNeighborCandidates(
   db: ReturnType<typeof getDb>,
@@ -3143,9 +3382,10 @@ function expandSessionNeighborCandidates(
   const extra = obsSpec.buildExtraConditions(parsed.ctx);
   if (extra.impossible) return;
 
-  const existingKeys = new Set<string>(
-    gathered.candidates.map((c) => docKey(c.record_type, c.id))
-  );
+  const existingByKey = new Map<string, CandidateDoc>();
+  for (const c of gathered.candidates) {
+    existingByKey.set(docKey(c.record_type, c.id), c);
+  }
 
   // Pick top-K observation seeds with valid session_id and turn_index
   const seeds = gathered.candidates
@@ -3175,15 +3415,24 @@ function expandSessionNeighborCandidates(
 
   if (seeds.length === 0) return;
 
+  const seedKeySet = new Set<string>(
+    seeds.map(({ doc }) => docKey(doc.record_type, doc.id))
+  );
+
   // Group seeds by (scope, project_id, session_id) and merge overlapping ±radius ranges
+  interface SessionSeed {
+    turn: number;
+    rank: number;
+  }
   interface SessionGroup {
     scope: string;
     projectId: string | null;
     sessionId: string;
-    seedTurns: number[];
+    seeds: SessionSeed[];
   }
   const groups = new Map<string, SessionGroup>();
-  for (const { doc } of seeds) {
+  for (let rank = 0; rank < seeds.length; rank++) {
+    const { doc } = seeds[rank];
     const scope = String(doc.record.scope);
     const projectId =
       typeof doc.record.project_id === 'string' ? doc.record.project_id : null;
@@ -3192,10 +3441,10 @@ function expandSessionNeighborCandidates(
     const groupKey = `${scope}\u0000${projectId ?? ''}\u0000${sessionId}`;
     let grp = groups.get(groupKey);
     if (!grp) {
-      grp = { scope, projectId, sessionId, seedTurns: [] };
+      grp = { scope, projectId, sessionId, seeds: [] };
       groups.set(groupKey, grp);
     }
-    grp.seedTurns.push(turnIndex);
+    grp.seeds.push({ turn: turnIndex, rank });
   }
 
   // Build shared filter tail (user_id, temporal bounds, observation filters; never agent_id)
@@ -3231,11 +3480,12 @@ function expandSessionNeighborCandidates(
       ? vectorNorm(gathered.queryVec)
       : undefined;
 
+  const seenSiblingKeys = new Set<string>();
   const promoted: CandidateDoc[] = [];
 
   for (const grp of groups.values()) {
-    const intervals = grp.seedTurns
-      .map((t) => [Math.max(0, t - SESSION_NEIGHBOR_TURN_RADIUS), t + SESSION_NEIGHBOR_TURN_RADIUS] as [number, number])
+    const intervals = grp.seeds
+      .map((s) => [Math.max(0, s.turn - SESSION_NEIGHBOR_TURN_RADIUS), s.turn + SESSION_NEIGHBOR_TURN_RADIUS] as [number, number])
       .sort((a, b) => a[0] - b[0]);
 
     const merged: Array<[number, number]> = [];
@@ -3248,7 +3498,8 @@ function expandSessionNeighborCandidates(
       }
     }
 
-    const fetchedRows: any[] = [];
+    const existingSiblings: CandidateDoc[] = [];
+    const fetchedNewRows: any[] = [];
     for (const [lo, hi] of merged) {
       const sql =
         grp.projectId !== null
@@ -3261,17 +3512,27 @@ function expandSessionNeighborCandidates(
       const rows = db.prepare(sql).all(...bindParams) as any[];
       for (const r of rows) {
         const key = docKey('observation', r.id);
-        if (!existingKeys.has(key)) {
-          existingKeys.add(key);
-          fetchedRows.push(r);
+        if (seedKeySet.has(key) || seenSiblingKeys.has(key)) {
+          continue;
+        }
+        seenSiblingKeys.add(key);
+        const existing = existingByKey.get(key);
+        if (existing) {
+          existingSiblings.push(existing);
+        } else {
+          fetchedNewRows.push(r);
         }
       }
     }
 
-    if (fetchedRows.length === 0) continue;
+    if (existingSiblings.length === 0 && fetchedNewRows.length === 0) continue;
 
-    const hydrated = obsSpec.hydrate(db, fetchedRows);
-    for (const sib of hydrated) {
+    const siblings: CandidateDoc[] =
+      fetchedNewRows.length > 0
+        ? [...existingSiblings, ...obsSpec.hydrate(db, fetchedNewRows)]
+        : existingSiblings;
+
+    for (const sib of siblings) {
       const sibKey = docKey(sib.record_type, sib.id);
       let overlapRatio = 0;
       let matchedCount = 0;
@@ -3301,24 +3562,43 @@ function expandSessionNeighborCandidates(
         }
       }
 
-      const passesLexical = matchedCount >= 1 && overlapRatio >= SESSION_NEIGHBOR_MIN_OVERLAP;
-      const passesDense = denseSim >= SESSION_NEIGHBOR_MIN_DENSE_SIM;
-      if (!passesLexical && !passesDense) {
-        continue;
-      }
-
       const sibTurn =
         typeof sib.record.turn_index === 'number' && Number.isFinite(sib.record.turn_index)
           ? Math.trunc(sib.record.turn_index)
-          : grp.seedTurns[0];
+          : grp.seeds[0].turn;
       let minDist = SESSION_NEIGHBOR_TURN_RADIUS;
-      for (const st of grp.seedTurns) {
+      let bestSeedRank = seeds.length;
+      for (const { turn: st, rank: sr } of grp.seeds) {
         const d = Math.abs(sibTurn - st);
-        if (d < minDist) minDist = d;
+        if (d <= SESSION_NEIGHBOR_TURN_RADIUS) {
+          if (d < minDist) minDist = d;
+          if (sr < bestSeedRank) bestSeedRank = sr;
+        }
       }
+
+      const passesLexical = matchedCount >= 1 && overlapRatio >= SESSION_NEIGHBOR_MIN_OVERLAP;
+      const passesDense = denseSim >= SESSION_NEIGHBOR_MIN_DENSE_SIM;
+      const passesAdjacent = minDist <= SESSION_NEIGHBOR_ADJACENT_RADIUS;
+      if (!passesLexical && !passesDense && !passesAdjacent) {
+        continue;
+      }
+
       const turnProximity = 1 / (1 + SESSION_NEIGHBOR_DIST_DECAY * Math.max(1, minDist));
-      sib.sessionNeighborScore = Math.max(overlapRatio, denseSim) * turnProximity;
-      promoted.push(sib);
+      const seedRankWeight = 1 / (1 + SESSION_NEIGHBOR_SEED_RANK_DECAY * bestSeedRank);
+      const baseRel = Math.max(
+        overlapRatio,
+        denseSim,
+        passesAdjacent ? SESSION_NEIGHBOR_ADJACENT_PRIOR * seedRankWeight : 0
+      );
+      const score = baseRel * turnProximity;
+
+      const existing = existingByKey.get(sibKey);
+      if (existing) {
+        existing.sessionNeighborScore = Math.max(existing.sessionNeighborScore ?? 0, score);
+      } else {
+        sib.sessionNeighborScore = score;
+        promoted.push(sib);
+      }
     }
   }
 
@@ -3442,7 +3722,9 @@ function fuseAndScoreCandidates(
         )
       : new Map<string, number>();
 
-  const entityRankMap = assignCompetitionRanks(
+  // Use average (midrank) ranking for entity links so any remaining ties across a
+  // single seed do not all receive an inflated rank-1 RRF bonus.
+  const entityRankMap = assignAverageRanks(
     candidates.filter((c) => (c.entityLinkScore ?? 0) > 0),
     (c) => docKey(c.record_type, c.id),
     (c) => c.entityLinkScore ?? 0
@@ -3471,6 +3753,7 @@ function fuseAndScoreCandidates(
     const rankDense = denseRankMap.get(key);
     const rankBm25 = bm25RankMap.get(key);
     const rankEntity = entityRankMap.get(key);
+    const rankReplacement = c.replacementSeedRank;
     const rankTemporal = temporalRankMap.get(key);
     const rankNeighbor = neighborRankMap.get(key);
     const bm25LexicalScale =
@@ -3483,6 +3766,9 @@ function fuseAndScoreCandidates(
       if (rankDense !== undefined) baseScore += 1 / (RRF_K + rankDense);
       if (rankBm25 !== undefined) baseScore += bm25LexicalScale / (RRF_K + rankBm25);
       if (rankEntity !== undefined) baseScore += 1 / (RRF_K + rankEntity);
+      if (rankReplacement !== undefined) {
+        baseScore += RRF_REPLACEMENT_WEIGHT / (RRF_K + rankReplacement);
+      }
       if (rankTemporal !== undefined) baseScore += RRF_TEMPORAL_WEIGHT / (RRF_K + rankTemporal);
       if (rankNeighbor !== undefined) {
         baseScore += RRF_SESSION_NEIGHBOR_WEIGHT / (RRF_K + rankNeighbor);
@@ -3494,6 +3780,10 @@ function fuseAndScoreCandidates(
         rankEntity !== undefined
           ? BM25_ONLY_ENTITY_WEIGHT * ((RRF_K + 1) / (RRF_K + rankEntity))
           : 0;
+      const replacementBoost =
+        rankReplacement !== undefined
+          ? BM25_ONLY_REPLACEMENT_WEIGHT * ((RRF_K + 1) / (RRF_K + rankReplacement))
+          : 0;
       const temporalBoost =
         rankTemporal !== undefined
           ? BM25_ONLY_TEMPORAL_WEIGHT * ((RRF_K + 1) / (RRF_K + rankTemporal))
@@ -3502,7 +3792,7 @@ function fuseAndScoreCandidates(
         rankNeighbor !== undefined
           ? BM25_ONLY_SESSION_NEIGHBOR_WEIGHT * ((RRF_K + 1) / (RRF_K + rankNeighbor))
           : 0;
-      baseScore = bm25Norm + entityBoost + temporalBoost + neighborBoost;
+      baseScore = bm25Norm + entityBoost + replacementBoost + temporalBoost + neighborBoost;
     }
 
     const tierInfo = classifyMatchTier(c.record.scope, c.record.project_id, queryProjectNorm);

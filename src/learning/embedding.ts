@@ -78,13 +78,14 @@ function resolveVendorEmbedModel(fallback: string): string {
   const configured = process.env.BRAIN_EMBED_MODEL?.trim();
   if (!configured) return fallback;
   const lower = configured.toLowerCase();
-  if (lower === 'nomic' || lower === 'minilm') return fallback;
+  if (lower === 'nomic' || lower === 'minilm' || lower === 'qwen3') return fallback;
   return configured;
 }
 
 export function resolveEmbedderRecipe(): ResolvedEmbedderRecipe {
   const embedTierRaw = (process.env.BRAIN_EMBED || 'local').toLowerCase().trim();
-  const embedModelRaw = (process.env.BRAIN_EMBED_MODEL || 'nomic').trim();
+  const defaultEmbedModel = embedTierRaw === 'local-gpu' ? 'qwen3' : 'nomic';
+  const embedModelRaw = (process.env.BRAIN_EMBED_MODEL || defaultEmbedModel).trim();
   const dimOverride = process.env.BRAIN_EMBED_DIM ? parseInt(process.env.BRAIN_EMBED_DIM, 10) : undefined;
 
   if (embedTierRaw === 'none') {
@@ -101,13 +102,16 @@ export function resolveEmbedderRecipe(): ResolvedEmbedderRecipe {
   }
 
   if (embedTierRaw === 'local' || embedTierRaw === 'local-gpu') {
-    const isMinilm = embedModelRaw.toLowerCase() === 'minilm';
-    const isNomic = embedModelRaw.toLowerCase() === 'nomic' || embedModelRaw.toLowerCase().includes('nomic');
+    const lowerModel = embedModelRaw.toLowerCase();
+    const isMinilm = lowerModel === 'minilm';
+    const isNomic = lowerModel === 'nomic' || lowerModel.includes('nomic');
+    const isQwen3 = lowerModel === 'qwen3' || lowerModel.includes('qwen3-embedding');
 
     let modelId: string;
     let defaultDim: number;
     let docPrefix = '';
     let queryPrefix = '';
+    let pooling: 'mean' | 'last' = 'mean';
 
     if (isMinilm) {
       modelId = 'Xenova/all-MiniLM-L6-v2';
@@ -117,13 +121,16 @@ export function resolveEmbedderRecipe(): ResolvedEmbedderRecipe {
       defaultDim = 512;
       docPrefix = 'search_document: ';
       queryPrefix = 'search_query: ';
+    } else if (isQwen3) {
+      modelId = lowerModel === 'qwen3' ? 'Qwen/Qwen3-Embedding-0.6B' : embedModelRaw;
+      defaultDim = 512;
+      docPrefix = '';
+      queryPrefix =
+        'Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ';
+      pooling = 'last';
     } else {
       modelId = embedModelRaw;
       defaultDim = 512;
-      if (embedModelRaw.toLowerCase().includes('nomic')) {
-        docPrefix = 'search_document: ';
-        queryPrefix = 'search_query: ';
-      }
     }
 
     return {
@@ -133,7 +140,7 @@ export function resolveEmbedderRecipe(): ResolvedEmbedderRecipe {
       embed_dim: dimOverride ?? defaultDim,
       doc_prefix: docPrefix,
       query_prefix: queryPrefix,
-      pooling: 'mean',
+      pooling,
       normalize: 1,
     };
   }
@@ -280,9 +287,25 @@ export function resetLocalPipeline(): void {
  * only the vector is computed over this prefix.
  */
 export const MAX_LOCAL_EMBED_CHARS = 8000;
+/**
+ * Character cap for long-context local-gpu models (Qwen3-Embedding-0.6B, ctx-size=16384).
+ * 24k chars safely fits even dense JSON/code/CJK under the 16k-token llama-server ceiling.
+ * 8k-ctx models on local-gpu (e.g. nomic) fall back to MAX_LOCAL_EMBED_CHARS (8k).
+ */
+export const MAX_GPU_EMBED_CHARS = 24000;
 
 export function boundLocalEmbedText(text: string): string {
   return text.length > MAX_LOCAL_EMBED_CHARS ? text.slice(0, MAX_LOCAL_EMBED_CHARS) : text;
+}
+
+export function boundGpuEmbedText(text: string, recipe?: ResolvedEmbedderRecipe): string {
+  const isLongContextGpu = Boolean(
+    recipe &&
+      (recipe.embed_model_id.toLowerCase().includes('qwen3-embedding') ||
+        recipe.embed_model.toLowerCase() === 'qwen3')
+  );
+  const maxChars = isLongContextGpu ? MAX_GPU_EMBED_CHARS : MAX_LOCAL_EMBED_CHARS;
+  return text.length > maxChars ? text.slice(0, maxChars) : text;
 }
 
 async function runLocalEmbedding(text: string, recipe: ResolvedEmbedderRecipe): Promise<number[]> {
@@ -338,7 +361,7 @@ export function resolveLocalGpuEndpoint(): string {
     return explicit.replace(/\/$/, '');
   }
   const port = process.env.BRAIN_GPU_PORT?.trim() || '7997';
-  return `http://127.0.0.1:${port}`;
+  return `http://127.0.0.1:${port}/v1`;
 }
 
 async function runOpenAICompatibleBatch(
@@ -376,7 +399,7 @@ async function runLocalGpuEmbedding(text: string, recipe: ResolvedEmbedderRecipe
 async function runLocalGpuBatch(texts: string[], recipe: ResolvedEmbedderRecipe): Promise<number[][]> {
   const endpoint = resolveLocalGpuEndpoint();
   const client = getOpenAIClient('no-key', endpoint);
-  const bounded = texts.map(boundLocalEmbedText);
+  const bounded = texts.map((t) => boundGpuEmbedText(t, recipe));
   return runOpenAICompatibleBatch(
     client,
     recipe.embed_model_id,

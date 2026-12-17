@@ -486,7 +486,7 @@ export const dashboardJs = `
         updateAuthStatusUI();
         if (isSessionAuthenticated || !authRequiredFlag) {
           connectLiveFeed();
-          fetchStats();
+          await fetchStats();
           if (activeTab !== 'overview') {
             refreshActiveTab();
           }
@@ -1308,16 +1308,26 @@ export const dashboardJs = `
   }
 
   function switchTab(tabKey, pushHistory = true) {
-    if (pushHistory && tabHistoryStack[tabHistoryStack.length - 1] !== tabKey) {
-      tabHistoryStack.push(tabKey);
-      if (tabHistoryStack.length > 20) tabHistoryStack.shift();
-      if (window.history && typeof window.history.pushState === 'function') {
+    const targetHash = '#tab-' + tabKey;
+    if (pushHistory) {
+      if (tabHistoryStack[tabHistoryStack.length - 1] !== tabKey) {
+        tabHistoryStack.push(tabKey);
+        if (tabHistoryStack.length > 20) tabHistoryStack.shift();
+      }
+      if (
+        window.location.hash !== targetHash &&
+        window.history &&
+        typeof window.history.pushState === 'function'
+      ) {
         try {
-          window.history.pushState({ tab: tabKey }, '', '#tab-' + tabKey);
+          window.history.pushState({ tab: tabKey }, '', targetHash);
         } catch {
           // ignore
         }
       }
+    } else if (tabHistoryStack[tabHistoryStack.length - 1] !== tabKey) {
+      tabHistoryStack.push(tabKey);
+      if (tabHistoryStack.length > 20) tabHistoryStack.shift();
     }
 
     activeTab = tabKey;
@@ -1356,7 +1366,7 @@ export const dashboardJs = `
     } else if (tabKey === 'conformance') {
       renderFailurePatternsTable();
       renderDeadLettersSection();
-      renderEmbedQueueSection();
+      loadEmbedQueueInspector();
     }
   }
 
@@ -1372,7 +1382,7 @@ export const dashboardJs = `
     } else if (activeTab === 'conformance') {
       renderFailurePatternsTable();
       renderDeadLettersSection();
-      renderEmbedQueueSection();
+      loadEmbedQueueInspector();
     }
   }
 
@@ -1431,6 +1441,10 @@ export const dashboardJs = `
       syncKnownProjects();
       syncTaskTypes();
       renderHeaderAndOverview(false);
+      if (activeTab === 'conformance') {
+        renderFailurePatternsTable();
+        renderDeadLettersSection();
+      }
     } catch (err) {
       if (swrCache.stats) renderHeaderAndOverview(false);
       showToast('Error fetching dashboard stats: ' + err.message, 'rose');
@@ -1573,6 +1587,9 @@ export const dashboardJs = `
       const fpCount = counts.failure_patterns || 0;
       const eqPending = health.embed_queue_pending || 0;
       const eqStats = health.embed_queue_stats || {};
+      const consolidation = health.consolidation || {};
+      const unconsolidatedSessions = consolidation.unconsolidated_sessions || 0;
+      const unconsolidatedObs = consolidation.unconsolidated_observations || 0;
       const eqFailed = eqStats.failed || 0;
       const dlCount = counts.dead_letters || 0;
       const entitiesCount = typeof statsData.entities_count === 'number' ? statsData.entities_count : 0;
@@ -1600,6 +1617,71 @@ export const dashboardJs = `
         switchTab('notes');
         const btnRepair = document.getElementById('btnShowRepairQueue');
         if (btnRepair) btnRepair.click();
+      };
+
+      const openConsolidationModal = () => {
+        const autoCfg = consolidation.auto_consolidate || {};
+        const autoStatusText = autoCfg.enabled
+          ? 'Enabled' + (autoCfg.provider ? ' (' + autoCfg.provider + ')' : '')
+          : 'Disabled';
+
+        const summaryText = unconsolidatedSessions > 0
+          ? unconsolidatedSessions +
+            ' unconsolidated ' +
+            (unconsolidatedSessions === 1 ? 'session' : 'sessions') +
+            ' (' +
+            unconsolidatedObs +
+            ' observations) are waiting to be consolidated into verified summaries.'
+          : 'All sessions are currently consolidated (0 pending).';
+
+        const bodyNodes = [
+          el('p', { className: 'modal-note', style: { marginBottom: '12px' } }, summaryText),
+          el(
+            'div',
+            { className: 'card', style: { padding: '12px', marginBottom: '12px' } },
+            el('div', { style: { fontWeight: '600', marginBottom: '6px' } }, '1. Ask your agent to consolidate'),
+            el(
+              'p',
+              { className: 'modal-note', style: { margin: '0 0 8px 0' } },
+              'Open a new chat with your coding agent and ask:'
+            ),
+            el(
+              'code',
+              { className: 'badge badge-subtle badge-mono', style: { display: 'block', padding: '8px 10px', whiteSpace: 'normal' } },
+              'Consolidate the brain observations for this project.'
+            )
+          ),
+          el(
+            'div',
+            { className: 'card', style: { padding: '12px' } },
+            el(
+              'div',
+              { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' } },
+              el('span', { style: { fontWeight: '600' } }, '2. Or enable Auto-Consolidate in .env'),
+              el(
+                'span',
+                { className: 'badge ' + (autoCfg.enabled ? 'badge-emerald' : 'badge-subtle') },
+                'Auto: ' + autoStatusText
+              )
+            ),
+            el(
+              'p',
+              { className: 'modal-note', style: { margin: '0 0 8px 0' } },
+              'Set BRAIN_AUTO_CONSOLIDATE=1 and BRAIN_AUTO_CONSOLIDATE_PROVIDER=vendor|remote|claude|gemini|codex in your .env file. For host CLIs with Docker, run "neuralbrain consolidate --if-enabled" on the host.'
+            )
+          )
+        ];
+
+        showModal('Pending Consolidation', bodyNodes, [
+          {
+            label: 'View Summaries',
+            variant: 'primary',
+            onClick: (_e, close) => {
+              close();
+              switchTab('trajectories');
+            }
+          }
+        ]);
       };
 
       // Compute transparent Brain Health Score (0-100) from real telemetry
@@ -1687,6 +1769,21 @@ export const dashboardJs = `
           delta: '-4',
           tone: 'amber',
           onClick: () => switchTab('conformance')
+        });
+      }
+      if (unconsolidatedSessions >= 3 || unconsolidatedObs >= 50) {
+        score -= 3;
+        factors.push({
+          label:
+            unconsolidatedSessions +
+            ' unconsolidated ' +
+            (unconsolidatedSessions === 1 ? 'session' : 'sessions') +
+            ' (' +
+            unconsolidatedObs +
+            ' obs)',
+          delta: '-3',
+          tone: 'amber',
+          onClick: openConsolidationModal
         });
       }
 
@@ -1829,6 +1926,15 @@ export const dashboardJs = `
         { label: 'Summaries', value: String(sumTotal), tone: '', onClick: () => switchTab('trajectories') },
         { label: 'Graph Entities', value: String(entitiesCount), tone: '', onClick: () => switchTab('graph') },
         { label: 'Embed Queue', value: eqPending + ' pending', tone: eqFailed > 0 ? 'rose' : eqPending > 0 ? 'amber' : '', onClick: openEmbedQueueView },
+        {
+          label: 'Pending Consolidation',
+          value:
+            unconsolidatedSessions > 0
+              ? unconsolidatedSessions + ' sess · ' + unconsolidatedObs + ' obs'
+              : '0 pending',
+          tone: unconsolidatedSessions >= 3 || unconsolidatedObs >= 50 ? 'amber' : '',
+          onClick: openConsolidationModal
+        },
         { label: 'Failure Patterns', value: String(fpCount), tone: fpCount > 0 ? 'amber' : '', onClick: () => switchTab('conformance') },
         { label: 'Dead Letters', value: String(dlCount), tone: dlCount > 0 ? 'rose' : '', onClick: openDeadLettersView }
       ];
@@ -4651,9 +4757,25 @@ export const dashboardJs = `
         }
       });
     }
+    const btnRetryFailedEq = document.getElementById('btnRetryFailedEmbedQueue');
+    if (btnRetryFailedEq) {
+      btnRetryFailedEq.addEventListener('click', handleRetryFailedEmbedQueue);
+    }
+    const btnClearFailedEq = document.getElementById('btnClearFailedEmbedQueue');
+    if (btnClearFailedEq) {
+      btnClearFailedEq.addEventListener('click', handleClearFailedEmbedQueue);
+    }
     const btnClearDl = document.getElementById('btnClearDeadLetters');
     if (btnClearDl) {
       btnClearDl.addEventListener('click', confirmClearDeadLetters);
+    }
+    const btnPruneFp = document.getElementById('btnPruneFailurePatterns');
+    if (btnPruneFp) {
+      btnPruneFp.addEventListener('click', () => handlePruneFailurePatterns(false));
+    }
+    const btnClearFp = document.getElementById('btnClearFailurePatterns');
+    if (btnClearFp) {
+      btnClearFp.addEventListener('click', () => handlePruneFailurePatterns(true));
     }
   }
 
@@ -4754,11 +4876,61 @@ export const dashboardJs = `
     resultsContainer.replaceChildren(table);
   }
 
+  async function dismissFailurePattern(id, btnEl) {
+    if (!id) return;
+    if (btnEl) btnEl.disabled = true;
+    try {
+      const resp = await apiFetch('/dashboard/api/failure-patterns/' + encodeURIComponent(id), {
+        method: 'DELETE',
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error?.message || 'Failed to dismiss failure pattern');
+      showToast('Failure pattern dismissed.', 'emerald');
+      await fetchStats();
+    } catch (err) {
+      showToast('Dismiss failed: ' + (err && err.message ? err.message : String(err)), 'rose');
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
+  async function handlePruneFailurePatterns(clearAll) {
+    const btnPrune = document.getElementById('btnPruneFailurePatterns');
+    const btnClear = document.getElementById('btnClearFailurePatterns');
+    if (btnPrune) btnPrune.disabled = true;
+    if (btnClear) btnClear.disabled = true;
+    try {
+      const resp = await apiFetch('/dashboard/api/failure-patterns/prune', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ all: Boolean(clearAll) }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error?.message || 'Failed to prune failure patterns');
+      const count = typeof data.deleted === 'number' ? data.deleted : 0;
+      showToast(
+        count > 0
+          ? 'Removed ' + count + ' failure pattern' + (count === 1 ? '' : 's') + '.'
+          : 'No matching noise or stale failure patterns to remove.',
+        count > 0 ? 'emerald' : 'subtle'
+      );
+      await fetchStats();
+    } catch (err) {
+      showToast('Prune failed: ' + (err && err.message ? err.message : String(err)), 'rose');
+    } finally {
+      renderFailurePatternsTable();
+    }
+  }
+
   function renderFailurePatternsTable() {
     const container = document.getElementById('failurePatternsContainer');
     if (!container || !statsData) return;
 
     const list = statsData.failure_patterns || [];
+    const btnPrune = document.getElementById('btnPruneFailurePatterns');
+    const btnClear = document.getElementById('btnClearFailurePatterns');
+    if (btnPrune) btnPrune.disabled = list.length === 0;
+    if (btnClear) btnClear.disabled = list.length === 0;
+
     container.replaceChildren();
 
     if (list.length === 0) {
@@ -4777,17 +4949,33 @@ export const dashboardJs = `
           el('th', {}, 'Task Type'),
           el('th', {}, 'Occurrences (SQL UPSERT)'),
           el('th', {}, 'Last Seen'),
-          el('th', {}, 'Error Verbatim Pattern')
+          el('th', {}, 'Error Verbatim Pattern'),
+          el('th', {}, 'Action')
         )
       ),
       el('tbody', {},
         ...list.map((fp) => {
+          const dismissBtn = el('button', {
+            type: 'button',
+            className: 'btn',
+            style: { padding: '4px 10px', fontSize: '12px' },
+            onClick: () => dismissFailurePattern(fp.id, dismissBtn),
+          }, 'Dismiss');
+          const statusTags = [];
+          if (fp.is_noise) statusTags.push(createBadge('noise', 'amber', true));
+          if (fp.is_stale) statusTags.push(createBadge('stale', 'subtle', true));
           return el('tr', {},
             el('td', {}, createBadge(fp.project_id || 'global', 'subtle', true)),
             el('td', {}, el('span', { className: 'code-pill' }, fp.task_type)),
-            el('td', {}, createBadge(String(fp.count), 'rose', true)),
+            el('td', {},
+              el('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+                createBadge(String(fp.count), 'rose', true),
+                ...statusTags
+              )
+            ),
             el('td', {}, el('span', { className: 'text-mono', style: { fontSize: '12px' } }, formatTimestamp(fp.last_seen_at))),
-            el('td', {}, el('pre', { className: 'code-block', style: { padding: '6px 10px', fontSize: '12px', margin: 0 }, textContent: fp.error_text }))
+            el('td', {}, el('pre', { className: 'code-block', style: { padding: '6px 10px', fontSize: '12px', margin: 0 }, textContent: fp.error_text })),
+            el('td', {}, dismissBtn)
           );
         })
       )
@@ -4802,7 +4990,7 @@ export const dashboardJs = `
   async function loadEmbedQueueInspector() {
     const statusFilter = document.getElementById('embedQueueStatusFilter');
     const statusVal = statusFilter ? statusFilter.value : '';
-    const params = new URLSearchParams({ limit: '100' });
+    const params = new URLSearchParams({ limit: statusVal ? '100' : '15' });
     if (statusVal) params.set('status', statusVal);
 
     try {
@@ -4831,6 +5019,52 @@ export const dashboardJs = `
     }
   }
 
+  async function handleRetryFailedEmbedQueue() {
+    const btn = document.getElementById('btnRetryFailedEmbedQueue');
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await apiFetch('/dashboard/api/embed-queue/retry-failed', { method: 'POST' });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error?.message || 'Failed to retry embed queue items');
+      const count = typeof data.requeued === 'number' ? data.requeued : 0;
+      showToast(
+        count > 0
+          ? 'Requeued ' + count + ' failed embed item' + (count === 1 ? '' : 's') + ' to pending.'
+          : 'No failed embed queue items to retry.',
+        count > 0 ? 'emerald' : 'subtle'
+      );
+      await fetchStats();
+      await loadEmbedQueueInspector();
+    } catch (err) {
+      showToast('Retry failed: ' + (err && err.message ? err.message : String(err)), 'rose');
+    } finally {
+      renderEmbedQueueSection();
+    }
+  }
+
+  async function handleClearFailedEmbedQueue() {
+    const btn = document.getElementById('btnClearFailedEmbedQueue');
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await apiFetch('/dashboard/api/embed-queue/failed', { method: 'DELETE' });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error?.message || 'Failed to clear failed embed queue items');
+      const count = typeof data.deleted === 'number' ? data.deleted : 0;
+      showToast(
+        count > 0
+          ? 'Cleared ' + count + ' failed embed item' + (count === 1 ? '' : 's') + '.'
+          : 'No failed embed queue items to clear.',
+        count > 0 ? 'emerald' : 'subtle'
+      );
+      await fetchStats();
+      await loadEmbedQueueInspector();
+    } catch (err) {
+      showToast('Clear failed: ' + (err && err.message ? err.message : String(err)), 'rose');
+    } finally {
+      renderEmbedQueueSection();
+    }
+  }
+
   function renderEmbedQueueSection() {
     const breakdownContainer = document.getElementById('embedQueueBreakdownContainer');
     const tableContainer = document.getElementById('embedQueueContainer');
@@ -4849,6 +5083,12 @@ export const dashboardJs = `
       done: fallbackStats.done || 0,
       failed: fallbackStats.failed || 0
     };
+
+    const failedCount = countsObj.failed || 0;
+    const btnRetryFailed = document.getElementById('btnRetryFailedEmbedQueue');
+    const btnClearFailed = document.getElementById('btnClearFailedEmbedQueue');
+    if (btnRetryFailed) btnRetryFailed.disabled = failedCount === 0;
+    if (btnClearFailed) btnClearFailed.disabled = failedCount === 0;
 
     const pills = el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } });
     pills.appendChild(el('span', { className: 'text-muted', style: { fontSize: '12px', fontWeight: '600' } }, 'QUEUE STATUS:'));
@@ -9399,6 +9639,8 @@ export const dashboardJs = `
     initLiveFeed();
     const initialTab = getTabFromHash();
     if (initialTab && initialTab !== 'overview') {
+      tabHistoryStack.length = 0;
+      tabHistoryStack.push(initialTab);
       switchTab(initialTab, false);
     }
     checkAuthStatus();

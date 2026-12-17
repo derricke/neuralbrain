@@ -22,7 +22,8 @@ Reciprocal Rank Fusion (Qdrant dense vectors + SQLite FTS5 BM25 + Entity-Graph
 global > child`) and temporal filters.
 
 ```
-q                 string   required
+q                 string   search query text (one of q or query required)
+query             string   alias for q (search query text)
 record_types      string[] note|trajectory|observation|summary|entity|action (default: ['note', 'trajectory'])
 project_id        string   omit for global-only (flat slug e.g. "neuralbrain" or hierarchical e.g. "acme/socials/calendar"; never a filesystem path)
 include_ancestors boolean  default true

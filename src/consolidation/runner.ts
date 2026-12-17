@@ -62,13 +62,16 @@ export function renderObservationLog(
  * producer is unreachable: the work was not done, and nothing about the
  * observations was wrong.
  */
-export function releaseLease(leaseId: string): void {
+export function releaseLease(leaseId: string): boolean {
   const db = getDb();
-  db.prepare(
-    `UPDATE consolidation_leases
-        SET expires_at = unixepoch() - 1
-      WHERE lease_id = ? AND completed_at IS NULL`
-  ).run(leaseId);
+  const res = db
+    .prepare(
+      `UPDATE consolidation_leases
+          SET expires_at = unixepoch() - 1
+        WHERE lease_id = ? AND completed_at IS NULL`
+    )
+    .run(leaseId);
+  return Number(res.changes) > 0;
 }
 
 /**
@@ -123,6 +126,7 @@ export async function runConsolidation(params?: {
   limit?: number;
   leaseDurationSec?: number;
   fn?: GenerativeFunction;
+  tier?: 'vendor' | 'remote';
 }): Promise<ConsolidationRunReport> {
   const fn: GenerativeFunction = params?.fn ?? 'consolidate';
 
@@ -138,7 +142,7 @@ export async function runConsolidation(params?: {
 
   let cfg;
   try {
-    cfg = resolveChatConfig(fn);
+    cfg = resolveChatConfig(fn, params?.tier);
   } catch (err) {
     report.status = 'misconfigured';
     report.message = err instanceof Error ? err.message : String(err);
@@ -167,14 +171,33 @@ export async function runConsolidation(params?: {
     return report;
   }
 
-  const { candidates } = getConsolidationCandidates({
-    projectId: params?.projectId,
-    limit: params?.limit,
-    leaseDurationSec: params?.leaseDurationSec,
-  });
-  report.considered = candidates.length;
+  const maxSessions = Math.max(params?.limit ?? 5, 1);
+  const seenSessions = new Set<string>();
+  const seenBatchKeys = new Set<string>();
 
-  for (const candidate of candidates) {
+  // Lease one session at a time so slow runs do not expire queued leases and
+  // aborting on a producer outage never leaves unstarted sessions locked.
+  for (let i = 0; i < maxSessions; i++) {
+    const { candidates } = getConsolidationCandidates({
+      projectId: params?.projectId,
+      limit: 1,
+      leaseDurationSec: params?.leaseDurationSec,
+      excludeSessionIds: seenSessions.size > 0 ? Array.from(seenSessions) : undefined,
+    });
+    if (candidates.length === 0) break;
+
+    const candidate = candidates[0];
+    const batchKey = `${candidate.session_id}:${candidate.observation_ids.join(',')}`;
+    if (seenSessions.has(candidate.session_id) || seenBatchKeys.has(batchKey)) {
+      releaseLease(candidate.lease_id);
+      break;
+    }
+    seenBatchKeys.add(batchKey);
+    if (candidate.observation_ids.length < 200) {
+      seenSessions.add(candidate.session_id);
+    }
+    report.considered++;
+
     const user = buildUserPrompt(candidate, cfg.fieldChars);
 
     let completion;
