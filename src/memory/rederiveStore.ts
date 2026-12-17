@@ -168,20 +168,30 @@ function computeSessionTurnAssignments(
     });
   }
 
-  // Only assign pair_id to adjacent unpaired (pair_id IS NULL) prompt + response rows,
-  // allowing an already-assigned deterministic pair_id on one half to complete across batch pages.
-  for (let i = 0; i < ordered.length - 1; i++) {
-    const cur = ordered[i];
-    const next = ordered[i + 1];
-    const curTurn = effectiveTurnById.get(cur.id) ?? i;
-    const nextTurn = effectiveTurnById.get(next.id) ?? i + 1;
-    const expectedPairId = `pair_${sessionId}_${curTurn}`;
-    const curEligible = cur.pair_id === null || cur.pair_id === expectedPairId;
-    const nextEligible = next.pair_id === null || next.pair_id === expectedPairId;
-    if (cur.kind === 'prompt' && next.kind === 'response' && curEligible && nextEligible) {
-      assignments.set(cur.id, { turnIndex: curTurn, pairId: expectedPairId });
-      assignments.set(next.id, { turnIndex: nextTurn, pairId: expectedPairId });
-      i++;
+  // Pair each unpaired response with the most recent preceding unpaired prompt in the session,
+  // allowing intervening tool_call observations while preventing a prompt from pairing across
+  // another prompt or a second response.
+  let pendingPrompt: { row: SessionOrderRow; turn: number } | null = null;
+  for (let i = 0; i < ordered.length; i++) {
+    const row = ordered[i];
+    const turn = effectiveTurnById.get(row.id) ?? i;
+    if (row.kind === 'prompt') {
+      pendingPrompt = { row, turn };
+    } else if (row.kind === 'response') {
+      if (pendingPrompt) {
+        const expectedPairId = `pair_${sessionId}_${pendingPrompt.turn}`;
+        const promptEligible =
+          pendingPrompt.row.pair_id === null || pendingPrompt.row.pair_id === expectedPairId;
+        const responseEligible = row.pair_id === null || row.pair_id === expectedPairId;
+        if (promptEligible && responseEligible) {
+          assignments.set(pendingPrompt.row.id, {
+            turnIndex: pendingPrompt.turn,
+            pairId: expectedPairId,
+          });
+          assignments.set(row.id, { turnIndex: turn, pairId: expectedPairId });
+        }
+      }
+      pendingPrompt = null;
     }
   }
 

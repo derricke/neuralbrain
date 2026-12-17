@@ -730,6 +730,55 @@ describe('Rederive Derived Observation Fields (rederiveObservations + POST /main
     ]);
   });
 
+  test('rederiveObservations pairs prompt and response across intervening tool_call observations', () => {
+    const db = getDb();
+    const baseTs = 1746205000;
+    const rowsToSeed: Array<{ id: string; kind: 'prompt' | 'tool_call' | 'response'; text: string }> = [
+      { id: 'tc_r_0', kind: 'prompt', text: 'Check why hook captured temp dir' },
+      { id: 'tc_r_1', kind: 'tool_call', text: 'read cliConsolidate.ts' },
+      { id: 'tc_r_2', kind: 'tool_call', text: 'read sessionStart.js' },
+      { id: 'tc_r_3', kind: 'response', text: 'Added BRAIN_CAPTURE=0 opt-out' },
+      { id: 'tc_r_4', kind: 'response', text: 'Extra response without new prompt' },
+    ];
+
+    for (let i = 0; i < rowsToSeed.length; i++) {
+      const r = rowsToSeed[i];
+      insertLegacyObservation({
+        id: r.id,
+        sessionId: 'sess_tool_gap',
+        kind: r.kind,
+        toolName: r.kind === 'tool_call' ? 'read_file' : null,
+        input: r.kind === 'response' ? null : r.text,
+        output: r.kind === 'prompt' ? null : r.text,
+        eventAt: null,
+        createdAt: baseTs + i,
+      });
+    }
+
+    const res = rederiveObservations({ batchSize: 50 });
+    expect(res.done).toBe(true);
+    expect(res.pairs_assigned).toBe(1);
+
+    const rows = db
+      .prepare(
+        'SELECT id, kind, turn_index, pair_id FROM observations WHERE session_id = ? ORDER BY turn_index ASC'
+      )
+      .all('sess_tool_gap') as Array<{
+      id: string;
+      kind: string;
+      turn_index: number;
+      pair_id: string | null;
+    }>;
+
+    expect(rows).toEqual([
+      { id: 'tc_r_0', kind: 'prompt', turn_index: 0, pair_id: 'pair_sess_tool_gap_0' },
+      { id: 'tc_r_1', kind: 'tool_call', turn_index: 1, pair_id: null },
+      { id: 'tc_r_2', kind: 'tool_call', turn_index: 2, pair_id: null },
+      { id: 'tc_r_3', kind: 'response', turn_index: 3, pair_id: 'pair_sess_tool_gap_0' },
+      { id: 'tc_r_4', kind: 'response', turn_index: 4, pair_id: null },
+    ]);
+  });
+
   test('POST /maintenance/rederive enforces auth, validates inputs, and returns 200 progress payload', async () => {
     const db = getDb();
     db.prepare(
