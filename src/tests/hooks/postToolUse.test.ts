@@ -260,4 +260,33 @@ describe('postToolUse hook output bounding', () => {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it('skips all network and spool activity in sessionStart, postToolUse, and sessionStop when BRAIN_CAPTURE=0', async () => {
+    const { runSessionStart } = require('../../../plugin/hooks/sessionStart');
+    const { runSessionStop } = require('../../../plugin/hooks/sessionStop');
+    let fetchCalls = 0;
+    const fetchFn = async () => {
+      fetchCalls++;
+      return { ok: true, json: async () => ({}) };
+    };
+
+    const opts = {
+      apiUrl: 'http://127.0.0.1:3737',
+      projectId: 'neuralbrain',
+      fetchFn,
+      env: { BRAIN_CAPTURE: '0' },
+    };
+
+    const startRes = await runSessionStart({ conversationId: 'optout-1' }, opts);
+    const toolRes = await runPostToolUse(
+      { toolCall: { name: 'Read', args: { file_path: 'a.ts' } }, output: 'ok', conversationId: 'optout-1' },
+      opts
+    );
+    const stopRes = await runSessionStop({ conversationId: 'optout-1', error: 'boom' }, opts);
+
+    expect(startRes).toEqual({});
+    expect(toolRes).toEqual({});
+    expect(stopRes).toEqual({});
+    expect(fetchCalls).toBe(0);
+  });
 });

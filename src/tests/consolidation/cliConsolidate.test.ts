@@ -141,6 +141,7 @@ describe('cliConsolidate', () => {
         ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '-'],
         expect.objectContaining({
           cwd: os.tmpdir(),
+          env: expect.objectContaining({ BRAIN_CAPTURE: '0' }),
           input: 'prompt-body',
           shell: false,
         })
@@ -153,6 +154,7 @@ describe('cliConsolidate', () => {
         ['-e', 'none', '-p', ''],
         expect.objectContaining({
           cwd: os.tmpdir(),
+          env: expect.objectContaining({ BRAIN_CAPTURE: '0' }),
           input: 'prompt-body',
           shell: false,
         })
@@ -165,6 +167,7 @@ describe('cliConsolidate', () => {
         expect.arrayContaining(['--safe-mode', '--no-session-persistence']),
         expect.objectContaining({
           cwd: os.tmpdir(),
+          env: expect.objectContaining({ BRAIN_CAPTURE: '0' }),
           input: 'prompt-body',
           shell: false,
         })

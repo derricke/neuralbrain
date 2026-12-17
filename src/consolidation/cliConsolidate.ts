@@ -330,6 +330,7 @@ export function invokeLocalConsolidationCli(
 
   const res = spawnSync(command, args, {
     cwd: os.tmpdir(),
+    env: { ...process.env, BRAIN_CAPTURE: '0' },
     input: prompt,
     encoding: 'utf8',
     timeout: timeoutMs,
