@@ -87,9 +87,11 @@ describe('neuralbrain version (-v / --version / version)', () => {
     expect(res.stderr).toBe('');
   });
 
-  it('wires package version into Dockerfile and docker-compose.yml', () => {
+  it('wires package version into Dockerfile, docker-compose.yml, npm-shrinkwrap.json, and plugin.json', () => {
     const dockerfile = fs.readFileSync(path.join(REPO_ROOT, 'Dockerfile'), 'utf8');
     const compose = fs.readFileSync(path.join(REPO_ROOT, 'docker-compose.yml'), 'utf8');
+    const shrinkwrap = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'npm-shrinkwrap.json'), 'utf8'));
+    const pluginManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'plugin', 'plugin.json'), 'utf8'));
 
     expect(dockerfile).toContain(`ARG NEURALBRAIN_VERSION=${PKG_VERSION}`);
     expect(dockerfile).toContain('org.opencontainers.image.version="${NEURALBRAIN_VERSION}"');
@@ -97,5 +99,9 @@ describe('neuralbrain version (-v / --version / version)', () => {
 
     expect(compose).toContain(`image: neuralbrain:\${NEURALBRAIN_VERSION:-${PKG_VERSION}}`);
     expect(compose).toContain(`NEURALBRAIN_VERSION: \${NEURALBRAIN_VERSION:-${PKG_VERSION}}`);
+
+    expect(shrinkwrap.version).toBe(PKG_VERSION);
+    expect(shrinkwrap.packages[''].version).toBe(PKG_VERSION);
+    expect(pluginManifest.version).toBe(PKG_VERSION);
   });
 });

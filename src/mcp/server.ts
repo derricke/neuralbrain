@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { loadBrainEnv } from '../lib/brainHome';
 import { resolveCanonicalProjectId } from '../lib/projectSlug';
 import { createLocalTlsFetch } from '../lib/tls';
+import { getAppVersion } from '../lib/version';
 
 export interface BrainMcpServerOptions {
   apiBaseUrl?: string;
@@ -820,7 +821,7 @@ export function createBrainMcpServer(options: BrainMcpServerOptions = {}): McpSe
   const server = new McpServer(
     {
       name: 'neuralbrain',
-      version: '0.1.0',
+      version: getAppVersion(),
     },
     {
       instructions: MCP_INSTRUCTIONS,

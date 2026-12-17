@@ -426,7 +426,7 @@ function runCompose(
 ): number {
   const composeFile = path.join(packageRoot, 'docker-compose.yml');
   const fileFlags = [composeFile, ...extraComposeFiles].flatMap((file) => ['-f', file]);
-  const version = process.env.NEURALBRAIN_VERSION || readPackageVersion(packageRoot) || '0.1.0';
+  const version = process.env.NEURALBRAIN_VERSION || readPackageVersion(packageRoot) || '0.3.1';
   const res = spawnSync(
     'docker',
     ['compose', '-p', COMPOSE_PROJECT_NAME, ...fileFlags, '--env-file', envPath, ...args],
