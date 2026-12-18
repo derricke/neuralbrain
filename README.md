@@ -287,7 +287,7 @@ It builds a new collection and swaps an alias when it's done, so search never se
 <http://127.0.0.1:3737/dashboard> has seven tabs:
 
 1. **Overview**: counts for every table, dead-letter and embed-queue depth, scope breakdown.
-2. **Long Term**: notes and lessons, their concepts and files, and the queue for fixing `unknown` scope.
+2. **Long Term**: notes and lessons, their concepts and files, the queue for fixing `unknown` scope, and hygiene indicators (expired notes, sibling-head conflicts, potential overlaps) with Retire/Supersede actions.
 3. **Short Term**: sessions and the next-actions queue.
 4. **Observations**: raw trajectories, observations, summaries with links to their sources, and session replay.
 5. **Graph**: notes, concepts, files, sessions, actions and summaries as a graph.

@@ -11,6 +11,7 @@ export const dashboardJs = `
   let activeTab = 'overview';
   let activeSubTab = 'trajectories';
   let activeNotesCategory = 'all';
+  let latestNotesHygiene = null;
   let activeShortSubTab = 'sessions';
   let graphData = null;
   let selectedGraphNodeId = null;
@@ -3231,6 +3232,83 @@ export const dashboardJs = `
     }
   }
 
+  function isNoteExpiredNow(note) {
+    if (!note || !note.valid_until) return false;
+    const ms = Date.parse(note.valid_until);
+    return Number.isFinite(ms) && ms <= Date.now();
+  }
+
+  function buildHygieneIndex(hygiene) {
+    const expiredIds = new Set();
+    const conflictByNoteId = new Map();
+    const overlapsByNoteId = new Map();
+
+    if (hygiene && Array.isArray(hygiene.expired)) {
+      hygiene.expired.forEach((item) => {
+        if (item && item.id) expiredIds.add(item.id);
+      });
+    }
+
+    if (hygiene && Array.isArray(hygiene.sibling_head_conflicts)) {
+      hygiene.sibling_head_conflicts.forEach((group) => {
+        if (!group || !Array.isArray(group.heads)) return;
+        const allIds = group.heads.map((h) => h.id);
+        group.heads.forEach((head) => {
+          conflictByNoteId.set(head.id, {
+            parent_id: group.parent_id,
+            peer_ids: allIds.filter((id) => id !== head.id)
+          });
+        });
+      });
+    }
+
+    if (hygiene && Array.isArray(hygiene.potential_overlaps)) {
+      hygiene.potential_overlaps.forEach((ov) => {
+        if (!ov || !ov.note_a || !ov.note_b) return;
+        const files = Array.isArray(ov.shared_files) ? ov.shared_files : [];
+        const listA = overlapsByNoteId.get(ov.note_a.id) || [];
+        listA.push({ other_id: ov.note_b.id, other_title: ov.note_b.title, shared_files: files });
+        overlapsByNoteId.set(ov.note_a.id, listA);
+
+        const listB = overlapsByNoteId.get(ov.note_b.id) || [];
+        listB.push({ other_id: ov.note_a.id, other_title: ov.note_a.title, shared_files: files });
+        overlapsByNoteId.set(ov.note_b.id, listB);
+      });
+    }
+
+    return { expiredIds, conflictByNoteId, overlapsByNoteId };
+  }
+
+  function updateHygienePillCounts(hygiene) {
+    const counts = (hygiene && hygiene.counts) ? hygiene.counts : { expired: 0, sibling_head_conflicts: 0, potential_overlaps: 0 };
+    const btnExpired = document.getElementById('btnNotesPillExpired');
+    const btnConflicts = document.getElementById('btnNotesPillConflicts');
+    const btnOverlaps = document.getElementById('btnNotesPillOverlaps');
+    if (btnExpired) {
+      btnExpired.textContent = counts.expired > 0 ? ('Expired (' + counts.expired + ')') : 'Expired';
+    }
+    if (btnConflicts) {
+      btnConflicts.textContent = counts.sibling_head_conflicts > 0 ? ('Sibling Conflicts (' + counts.sibling_head_conflicts + ')') : 'Sibling Conflicts';
+    }
+    if (btnOverlaps) {
+      btnOverlaps.textContent = counts.potential_overlaps > 0 ? ('Potential Overlaps (' + counts.potential_overlaps + ')') : 'Potential Overlaps';
+    }
+  }
+
+  function filterNotesForHygieneCategory(notes, hygieneIndex) {
+    if (!Array.isArray(notes)) return [];
+    if (activeNotesCategory === 'expired') {
+      return notes.filter((n) => hygieneIndex.expiredIds.has(n.id) || isNoteExpiredNow(n));
+    }
+    if (activeNotesCategory === 'conflicts') {
+      return notes.filter((n) => hygieneIndex.conflictByNoteId.has(n.id));
+    }
+    if (activeNotesCategory === 'overlaps') {
+      return notes.filter((n) => hygieneIndex.overlapsByNoteId.has(n.id));
+    }
+    return notes;
+  }
+
   async function applyNotesFilter() {
     const scopeSelect = document.getElementById('notesFilterScope');
     const projectInput = document.getElementById('notesFilterProject');
@@ -3242,6 +3320,8 @@ export const dashboardJs = `
 
     let projectVal = projectInput ? projectInput.value.trim() : '';
     if (projectVal.toLowerCase() === 'all projects') projectVal = '';
+
+    const isHygieneCategory = ['expired', 'conflicts', 'overlaps'].includes(activeNotesCategory);
 
     const params = new URLSearchParams();
     if (scopeSelect && scopeSelect.value) {
@@ -3263,7 +3343,15 @@ export const dashboardJs = `
     }
 
     if (fileInput && fileInput.value.trim()) params.set('file_path', fileInput.value.trim());
-    params.set('limit', '50');
+    params.set('limit', isHygieneCategory ? '200' : '50');
+
+    const hygieneParams = new URLSearchParams();
+    if (projectVal) hygieneParams.set('project_id', projectVal);
+    hygieneParams.set('include_ancestors', chkAncestors ? (chkAncestors.checked ? 'true' : 'false') : 'true');
+    hygieneParams.set('include_children', chkChildren && chkChildren.checked ? 'true' : 'false');
+    if (userInput && userInput.value.trim()) hygieneParams.set('user_id', userInput.value.trim());
+    hygieneParams.set('limit', '200');
+
     renderProjectCarousel();
 
     const listContainer = document.getElementById('notesListContainer');
@@ -3271,7 +3359,7 @@ export const dashboardJs = `
     const isDefaultNotesQuery = !scopeSelect?.value && activeNotesCategory === 'all' && !projectVal && !typeSelect?.value && !fileInput?.value.trim() && !userInput?.value.trim() && (chkAncestors?.checked !== false) && !chkChildren?.checked;
     const cachedNotes = swrCache.notes.get(cacheKey) || (isDefaultNotesQuery ? swrCache.notes.get('default') : null);
     if (cachedNotes) {
-      renderNotesList(cachedNotes, scopeSelect ? scopeSelect.value : '', true);
+      renderNotesList(cachedNotes, scopeSelect ? scopeSelect.value : '', true, latestNotesHygiene);
     } else if (listContainer) {
       listContainer.replaceChildren(
         createSkeletonLoader('list', 3, 'Loading notes...')
@@ -3279,12 +3367,21 @@ export const dashboardJs = `
     }
 
     try {
-      const resp = await apiFetch('/notes?' + params.toString());
+      const [resp, hygieneResp] = await Promise.all([
+        apiFetch('/notes?' + params.toString()),
+        apiFetch('/notes/hygiene?' + hygieneParams.toString()).catch(() => null)
+      ]);
       if (!resp.ok) throw new Error('Notes query failed: ' + resp.status);
       const notes = await resp.json();
+      if (hygieneResp && hygieneResp.ok) {
+        latestNotesHygiene = await hygieneResp.json().catch(() => null);
+      } else {
+        latestNotesHygiene = null;
+      }
+      updateHygienePillCounts(latestNotesHygiene);
       swrCache.notes.set(cacheKey, notes);
       if (isDefaultNotesQuery) swrCache.notes.set('default', notes);
-      renderNotesList(notes, scopeSelect ? scopeSelect.value : '', false);
+      renderNotesList(notes, scopeSelect ? scopeSelect.value : '', false, latestNotesHygiene);
     } catch (err) {
       if (listContainer && !cachedNotes) {
         listContainer.replaceChildren(
@@ -3300,10 +3397,54 @@ export const dashboardJs = `
     applyNotesFilter();
   }
 
-  function renderNotesList(notes, activeScopeFilter, isStaleRevalidating = false) {
+  function renderNotesList(notes, activeScopeFilter, isStaleRevalidating = false, hygieneReport = latestNotesHygiene) {
     const listContainer = document.getElementById('notesListContainer');
     const repairBanner = document.getElementById('repairBannerContainer');
+    const hygieneBanner = document.getElementById('hygieneBannerContainer');
     if (!listContainer || !repairBanner) return;
+
+    const hygieneIndex = buildHygieneIndex(hygieneReport);
+    const displayedNotes = filterNotesForHygieneCategory(notes, hygieneIndex);
+
+    if (hygieneBanner) {
+      hygieneBanner.replaceChildren();
+      const hCounts = hygieneReport && hygieneReport.counts ? hygieneReport.counts : null;
+      if (hCounts && hCounts.total > 0) {
+        const summaryBadges = el('div', { className: 'hygiene-banner-summary' },
+          el('strong', { style: { color: 'var(--text-primary)' } }, 'NOTE HYGIENE:')
+        );
+        if (hCounts.expired > 0) {
+          summaryBadges.appendChild(createBadge(hCounts.expired + ' EXPIRED', 'rose', true));
+        }
+        if (hCounts.sibling_head_conflicts > 0) {
+          summaryBadges.appendChild(createBadge(hCounts.sibling_head_conflicts + ' SIBLING CONFLICTS', 'rose', true));
+        }
+        if (hCounts.potential_overlaps > 0) {
+          summaryBadges.appendChild(createBadge(hCounts.potential_overlaps + ' POTENTIAL OVERLAPS', 'amber', true));
+        }
+
+        const quickActions = el('div', { className: 'hygiene-banner-actions' });
+        const addQuickFilterBtn = (label, cat) => {
+          quickActions.appendChild(el('button', {
+            type: 'button',
+            className: activeNotesCategory === cat ? 'btn btn-primary' : 'btn',
+            onClick: () => {
+              activeNotesCategory = cat;
+              updateNotesCategoryPills();
+              applyNotesFilter();
+            }
+          }, label));
+        };
+        if (hCounts.expired > 0) addQuickFilterBtn('View Expired', 'expired');
+        if (hCounts.sibling_head_conflicts > 0) addQuickFilterBtn('View Conflicts', 'conflicts');
+        if (hCounts.potential_overlaps > 0) addQuickFilterBtn('View Overlaps', 'overlaps');
+        if (['expired', 'conflicts', 'overlaps'].includes(activeNotesCategory)) {
+          addQuickFilterBtn('Show All', 'all');
+        }
+
+        hygieneBanner.appendChild(el('div', { className: 'hygiene-banner' }, summaryBadges, quickActions));
+      }
+    }
 
     if (Array.isArray(notes)) {
       let anyAdded = false;
@@ -3348,7 +3489,7 @@ export const dashboardJs = `
 
     listContainer.replaceChildren();
 
-    if (!notes || notes.length === 0) {
+    if (!displayedNotes || displayedNotes.length === 0) {
       listContainer.appendChild(
         el('div', { className: 'text-muted', style: { padding: '24px', textAlign: 'center' } },
           'No notes match the current filters.'
@@ -3364,8 +3505,11 @@ export const dashboardJs = `
       null
     );
 
-    notes.forEach((note) => {
+    displayedNotes.forEach((note) => {
       const card = el('div', { className: 'result-card', id: 'noteCard_' + note.id });
+      const isExpired = hygieneIndex.expiredIds.has(note.id) || isNoteExpiredNow(note);
+      const siblingConflict = hygieneIndex.conflictByNoteId.get(note.id) || null;
+      const potentialOverlaps = hygieneIndex.overlapsByNoteId.get(note.id) || [];
 
       // Note Header
       const typeVariant = note.type === 'bug' ? 'rose' : (['lesson', 'workflow', 'pattern'].includes(note.type) ? 'amber' : 'subtle');
@@ -3411,11 +3555,26 @@ export const dashboardJs = `
       const headerMetaGroup = el('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
         typeBadge,
         scopeBadge,
-        createMatchTierBadge(note.match_tier),
-        btnEditScope,
-        el('span', { className: 'code-pill' }, 'v' + note.version),
-        el('span', { className: 'text-muted', style: { fontSize: '12px' } }, formatTimestamp(note.created_at))
+        createMatchTierBadge(note.match_tier)
       );
+      if (isExpired) {
+        const expBadge = createBadge('EXPIRED', 'rose', true);
+        expBadge.title = 'Retired / past valid_until (' + note.valid_until + '). Excluded from /inject.';
+        headerMetaGroup.appendChild(expBadge);
+      }
+      if (siblingConflict) {
+        const confBadge = createBadge('SIBLING CONFLICT', 'rose', true);
+        confBadge.title = 'Active sibling head sharing supersedes parent ' + siblingConflict.parent_id + ' with: ' + siblingConflict.peer_ids.join(', ');
+        headerMetaGroup.appendChild(confBadge);
+      }
+      if (potentialOverlaps.length > 0) {
+        const ovBadge = createBadge('POTENTIAL OVERLAP (' + potentialOverlaps.length + ')', 'amber', true);
+        ovBadge.title = potentialOverlaps.map((o) => o.other_title + ' [' + o.shared_files.join(', ') + ']').join('; ');
+        headerMetaGroup.appendChild(ovBadge);
+      }
+      headerMetaGroup.appendChild(btnEditScope);
+      headerMetaGroup.appendChild(el('span', { className: 'code-pill' }, 'v' + note.version));
+      headerMetaGroup.appendChild(el('span', { className: 'text-muted', style: { fontSize: '12px' } }, formatTimestamp(note.created_at)));
 
       const header = el('div', { className: 'result-header' },
         headerMetaGroup,
@@ -3425,6 +3584,22 @@ export const dashboardJs = `
       // Title & Content
       const titleEl = el('div', { className: 'result-title', textContent: note.title });
       const contentEl = el('div', { className: 'result-body', textContent: note.content });
+
+      // Hygiene context lines (strictly textContent, zero innerHTML)
+      const hygieneLines = [];
+      if (siblingConflict) {
+        hygieneLines.push(createProvenanceLine(
+          'sibling-head conflict: parent ' + siblingConflict.parent_id + ' has concurrent active heads (' + siblingConflict.peer_ids.join(', ') + ')'
+        ));
+      }
+      if (potentialOverlaps.length > 0) {
+        const summaryText = potentialOverlaps
+          .slice(0, 3)
+          .map((o) => '"' + o.other_title + '" (' + o.shared_files.join(', ') + ')')
+          .join('; ');
+        const extra = potentialOverlaps.length > 3 ? (' +' + (potentialOverlaps.length - 3) + ' more') : '';
+        hygieneLines.push(createProvenanceLine('potential overlap: ' + summaryText + extra));
+      }
 
       // Relations & Temporal Metadata
       const tagList = el('div', { className: 'tag-list', style: { marginBottom: '0' } });
@@ -3441,7 +3616,7 @@ export const dashboardJs = `
         tagList.appendChild(createBadge('from: ' + formatTimestamp(note.valid_from), 'subtle', true));
       }
       if (note.valid_until) {
-        tagList.appendChild(createBadge('until: ' + formatTimestamp(note.valid_until), 'amber', true));
+        tagList.appendChild(createBadge('until: ' + formatTimestamp(note.valid_until), isExpired ? 'rose' : 'amber', true));
       }
       if (note.user_id) {
         tagList.appendChild(createBadge('user: ' + note.user_id, 'subtle', true));
@@ -3556,14 +3731,225 @@ export const dashboardJs = `
       repairWidget.appendChild(projWrapper);
       repairWidget.appendChild(btnSaveScope);
 
+      // Hygiene Actions: Supersede (fork-guarded) & Retire / Undo Retire
+      const btnSupersede = el('button', {
+        type: 'button',
+        className: 'btn',
+        title: 'Create a superseding version of this note (Rule 5)',
+        onClick: () => openSupersedeNoteModal(note)
+      }, 'Supersede');
+
+      const btnRetire = el('button', {
+        type: 'button',
+        className: isExpired ? 'btn btn-emerald' : 'btn btn-amber',
+        title: isExpired
+          ? 'Clear valid_until so this note is active and eligible for /inject again'
+          : 'Retire note by setting valid_until to now (excludes from /inject without deleting)',
+        onClick: async () => {
+          const prevValidUntil = note.valid_until || null;
+          btnRetire.disabled = true;
+          btnRetire.textContent = isExpired ? 'Restoring...' : 'Retiring...';
+          try {
+            const payload = isExpired ? { valid_until: null } : {};
+            const resp = await apiFetch('/dashboard/api/notes/' + encodeURIComponent(note.id) + '/retire', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            if (!resp.ok) {
+              const err = await resp.json().catch(() => ({}));
+              throw new Error(err.error?.message || 'Retire action failed: ' + resp.status);
+            }
+            swrCache.notes.clear();
+            if (isExpired) {
+              showToast('Restored note ' + note.id, 'emerald', 2500);
+            } else {
+              showUndoToast('Retired note ' + note.id, async () => {
+                const undoResp = await apiFetch('/dashboard/api/notes/' + encodeURIComponent(note.id) + '/retire', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ valid_until: prevValidUntil, restore: true })
+                });
+                const undoData = undoResp.ok ? await undoResp.json().catch(() => null) : null;
+                const restoredValidUntil = undoData && undoData.note ? (undoData.note.valid_until || null) : undefined;
+                if (undoResp.ok && restoredValidUntil === prevValidUntil) {
+                  swrCache.notes.clear();
+                  showToast('Reverted retirement for ' + note.id, 'emerald', 2500);
+                  fetchStats();
+                  applyNotesFilter();
+                } else {
+                  showToast('Failed to revert retirement for ' + note.id, 'rose');
+                }
+              });
+            }
+            fetchStats();
+            applyNotesFilter();
+          } catch (err) {
+            showToast('Error: ' + err.message, 'rose');
+            btnRetire.disabled = false;
+            btnRetire.textContent = isExpired ? 'Undo Retire' : 'Retire';
+          }
+        }
+      }, isExpired ? 'Undo Retire' : 'Retire');
+
+      const actionRow = el('div', { className: 'note-card-actions' },
+        btnSupersede,
+        btnRetire
+      );
+
       card.appendChild(header);
       card.appendChild(titleEl);
       card.appendChild(contentEl);
+      hygieneLines.forEach((line) => card.appendChild(line));
       if (tagList.children.length > 0) card.appendChild(tagList);
+      card.appendChild(actionRow);
       card.appendChild(repairWidget);
 
       listContainer.appendChild(card);
     });
+  }
+
+  // Supersede Note Modal Form (Rule 5 fork-guarded via /dashboard/api/notes/:id/supersede)
+  function openSupersedeNoteModal(parentNote) {
+    const typeSelect = el('select', { id: 'supersedeNoteType', className: 'form-select', style: { width: '100%' } },
+      el('option', { value: 'fact', selected: parentNote.type === 'fact' }, 'fact'),
+      el('option', { value: 'architecture', selected: parentNote.type === 'architecture' }, 'architecture'),
+      el('option', { value: 'pattern', selected: parentNote.type === 'pattern' }, 'pattern'),
+      el('option', { value: 'workflow', selected: parentNote.type === 'workflow' }, 'workflow'),
+      el('option', { value: 'bug', selected: parentNote.type === 'bug' }, 'bug'),
+      el('option', { value: 'lesson', selected: parentNote.type === 'lesson' }, 'lesson'),
+      el('option', { value: 'preference', selected: parentNote.type === 'preference' }, 'preference')
+    );
+
+    const titleInput = el('input', {
+      id: 'supersedeNoteTitle',
+      type: 'text',
+      className: 'form-input',
+      style: { width: '100%' },
+      value: parentNote.title || ''
+    });
+
+    const contentTextarea = el('textarea', {
+      id: 'supersedeNoteContent',
+      className: 'form-textarea',
+      value: parentNote.content || ''
+    });
+    contentTextarea.value = parentNote.content || '';
+
+    const conceptsInput = el('input', {
+      id: 'supersedeNoteConcepts',
+      type: 'text',
+      className: 'form-input',
+      style: { width: '100%' },
+      value: Array.isArray(parentNote.concepts) ? parentNote.concepts.join(', ') : ''
+    });
+
+    const filesInput = el('input', {
+      id: 'supersedeNoteFiles',
+      type: 'text',
+      className: 'form-input',
+      style: { width: '100%' },
+      value: Array.isArray(parentNote.files) ? parentNote.files.join(', ') : ''
+    });
+
+    const validUntilInput = el('input', {
+      id: 'supersedeNoteValidUntil',
+      type: 'text',
+      className: 'form-input',
+      style: { width: '100%' },
+      placeholder: 'Leave empty for active note (no expiry)'
+    });
+
+    const bodyNodes = [
+      createProvenanceLine('Superseding ' + parentNote.id + ' (v' + parentNote.version + ' -> v' + (Number(parentNote.version || 1) + 1) + ')'),
+      el('div', {},
+        el('label', { for: 'supersedeNoteType', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'NOTE TYPE *'),
+        typeSelect
+      ),
+      el('div', {},
+        el('label', { for: 'supersedeNoteTitle', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'TITLE *'),
+        titleInput
+      ),
+      el('div', {},
+        el('label', { for: 'supersedeNoteContent', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'CONTENT *'),
+        contentTextarea
+      ),
+      el('div', {},
+        el('label', { for: 'supersedeNoteConcepts', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'CONCEPTS'),
+        conceptsInput
+      ),
+      el('div', {},
+        el('label', { for: 'supersedeNoteFiles', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'FILES TOUCHED'),
+        filesInput
+      ),
+      el('div', {},
+        el('label', { for: 'supersedeNoteValidUntil', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'VALID UNTIL (OPTIONAL)'),
+        validUntilInput
+      )
+    ];
+
+    showModal('Supersede Curated Note (Rule 5)', bodyNodes, [
+      {
+        label: 'Publish New Version',
+        variant: 'primary',
+        onClick: async (e, close) => {
+          const title = titleInput.value.trim();
+          const content = contentTextarea.value.trim();
+          if (!title || !content) {
+            showToast('Title and content are required', 'amber');
+            return;
+          }
+          const concepts = conceptsInput.value.split(',').map((s) => s.trim()).filter(Boolean);
+          const files = filesInput.value.split(',').map((s) => s.trim()).filter(Boolean);
+          const validUntilVal = validUntilInput.value.trim() || null;
+          const submitBtn = e && e.currentTarget ? e.currentTarget : null;
+
+          try {
+            if (submitBtn) {
+              submitBtn.disabled = true;
+              submitBtn.textContent = 'Publishing...';
+            }
+            const resp = await apiFetch('/dashboard/api/notes/' + encodeURIComponent(parentNote.id) + '/supersede', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                type: typeSelect.value,
+                title,
+                content,
+                concepts,
+                files,
+                valid_until: validUntilVal
+              })
+            });
+
+            if (resp.status === 409) {
+              const err = await resp.json().catch(() => ({}));
+              showToast(err.error?.message || 'Note was already superseded — refreshing list.', 'amber');
+              close();
+              swrCache.notes.clear();
+              applyNotesFilter();
+              return;
+            }
+            if (!resp.ok) {
+              const err = await resp.json().catch(() => ({}));
+              throw new Error(err.error?.message || 'Supersede failed: ' + resp.status);
+            }
+
+            swrCache.notes.clear();
+            showToast('Published superseding note version.', 'emerald');
+            close();
+            fetchStats();
+            applyNotesFilter();
+          } catch (err) {
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.textContent = 'Publish New Version';
+            }
+            showToast('Error superseding note: ' + err.message, 'rose');
+          }
+        }
+      }
+    ]);
   }
 
   // Create Note Modal Form (Enforces Rule 4 explicitly)

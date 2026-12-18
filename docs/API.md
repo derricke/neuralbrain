@@ -185,13 +185,32 @@ defaults when omitted):
 
 | Endpoint | Default `include_ancestors` | Default `include_children` | Default `include_global` | Extra Params |
 |---|---|---|---|---|
-| `GET /notes` | `true` | `false` | `true` | `scope`, `project_id`, `user_id`, `type`, `concept`, `file_path`, `limit`, `offset` |
-| `GET /files/:path/notes` | `true` | `false` | `true` | `project_id`, `user_id`, `limit` |
+| `GET /notes` | `true` | `false` | `true` | `scope`, `project_id`, `user_id`, `type`, `concept`, `file_path`, `exclude_expired` (default `false`), `limit`, `offset` |
+| `GET /files/:path/notes` | `true` | `false` | `true` | `project_id`, `user_id`, `exclude_expired` (default `false`), `limit` |
 | `GET /sessions` | `true` | `false` | `false` | `project_id`, `user_id`, `status`, `agent_name`, `limit` |
 | `GET /actions` | `true` | `false` | `true` | `project_id`, `user_id`, `status`, `session_id`, `due_only`, `before`, `limit` |
 | `GET /failure-patterns` | `true` | `false` | `true` | `project_id`, `task_type`, `user_id`, `limit` |
 | `GET /trajectories` | `true` | `false` | `false` | `project_id`, `scope`, `user_id`, `task_type`, `success`, `rollup_source`, `limit`, `offset` |
 | `GET /observations` | `true` | `false` | `false` | `project_id`, `scope`, `user_id`, `session_id`, `failed`, `limit`, `offset` |
+
+### `GET /notes/hygiene`
+
+Read-only server-side SQLite curated-note hygiene report (registered before `GET /notes/:id`). Accepts optional query parameters:
+- `project_id` (optional project or hierarchical slug)
+- `include_ancestors` (boolean, default `true`), `include_children` (boolean, default `false`), `include_global` (boolean, default `true`), `user_id`
+- `limit` (integer `1..200`, default `50`), `overlap_limit` (integer `1..200`, default `50`), `as_of` / `now` (optional UTC ISO-8601 reference timestamp)
+
+Returns:
+- `expired`: active (`is_latest = 1`) notes with `valid_until IS NOT NULL AND valid_until <= now`.
+- `sibling_head_conflicts`: active (`is_latest = 1`) notes sharing the same `supersedes` parent (catches concurrent or MCP `brain_save` forks).
+- `potential_overlaps`: bounded single-SQL self-join over `note_files` (`idx_note_files_f`) matching active non-expired `scope = 'project'` notes with equal non-null `project_id`, identical `type`, and shared non-hot `file_path` (excluding hot files referenced by `> 4` active notes in the same project, labeled `"potential overlap"`).
+- **Hierarchical & `global`/`unknown` handling**: `expired` and `sibling_head_conflicts` follow the requested project hierarchy (and include `global`/`unknown` notes when unfiltered); `potential_overlaps` strictly compare equal non-null `project_id` rows (never cross-joining subprojects, and excluding `global`/`unknown` notes).
+
+### `POST /dashboard/api/notes/:id/retire` · `POST /dashboard/api/notes/:id/supersede`
+
+CSRF-protected (`checkDashboardCsrf` — requires same-origin or `X-Requested-With` / JSON content-type) operator actions backing the Dashboard **Long Term** tab:
+- `POST /dashboard/api/notes/:id/retire`: updates `valid_until` in place (Rule 5 metadata mutation precedent, no Qdrant re-embed). Defaults to current UTC ISO when omitted; never overwrites an already-past `valid_until` unless `{ "restore": true }` is explicitly passed for Dashboard undo-restore of a prior future `valid_until`; clamps to `valid_from` when `valid_from` is in the future; pass `{ "valid_until": null }` to clear expiry. Returns `200 { "note": ... }` or `404`.
+- `POST /dashboard/api/notes/:id/supersede`: fork-guarded Rule 5 supersede wrapper (strictly inherits `parent.scope` and `parent.project_id`). Returns **`409 ALREADY_SUPERSEDED`** if the target note already has `is_latest = 0` (preventing double-click/stale UI forks), `404` if not found, or `201 { "note": ..., "superseded_id": "<id>" }`.
 
 ### `GET /notes/:id` · `GET /trajectories/:id` · `GET /observations/:id`
 
@@ -240,8 +259,8 @@ named project, its ancestor projects, and `global`.
 - `ready_actions`: Open (`ready` or `in_progress`) next actions ordered by priority (`urgent` → `high` → `normal` → `low`) then recency.
 - `due_actions`: Open (`ready` or `in_progress`) actions whose `remind_at <= now` or `due_at <= now` and not snoozed (`snooze_until IS NULL OR snooze_until <= now`), with `overdue` and `match_tier` fields.
 - `latest_session_summary`: Most recent ended session with a non-empty `summary` for the project (falling back through ancestor projects if none exist on the child, or global if `project_id` is omitted), or `null`.
-- `lessons`: Scoped notes with `type` in `('lesson', 'bug', 'pattern')`.
-- `notes`: Scoped notes with `type` in `('architecture', 'workflow', 'preference', 'fact')`.
+- `lessons`: Scoped active non-expired (`excludeExpired: true`) notes with `type` in `('lesson', 'bug', 'pattern')`.
+- `notes`: Scoped active non-expired (`excludeExpired: true`) notes with `type` in `('architecture', 'workflow', 'preference', 'fact')`.
 - `formatted_warnings`: Pre-rendered `CRITICAL WARNINGS` block for prompt injection.
 
 ---
@@ -422,6 +441,7 @@ Creates or updates a directed edge in `entity_edges` (supports cross-subproject 
 ### `GET /dashboard/api/graph` & Dashboard BFF Endpoints
 
 Dashboard BFF endpoints (cookie/Bearer auth + CSRF protection on writes):
+- `POST /dashboard/api/notes/:id/retire` · `POST /dashboard/api/notes/:id/supersede` (see Notes section above)
 - `GET /dashboard/api/graph` (same params/payload as `GET /graph`)
 - `GET /dashboard/api/graph/entities` · `POST /dashboard/api/graph/entities`
 - `POST /dashboard/api/graph/edges` · `DELETE /dashboard/api/graph/edges`
@@ -570,6 +590,13 @@ manually created edges). Never mutates raw `input` or `output` (Rules 2 & 6).
 ### `POST /maintenance/rename-project`
 
 Renames a `project_id` across SQLite tables (`observations`, `observations_archive`, `trajectories`, `trajectory_archive`, `notes`, `failure_patterns`, `sessions`, `actions`, `summaries`, `entities`, `consolidation_leases`) and updates `project_id` / `project_ancestors` payloads in Qdrant. Body: `{ "from_project_id": "...", "to_project_id": "..." }`.
+
+### `neuralbrain hygiene check` CLI
+
+Read-only host-side missing-file check (`src/cli.ts`, HTTP-only — never opens SQLite directly):
+- `neuralbrain hygiene check [--project <id>] [--json]`
+- Resolves the explicit repository root via `.brainrc`/`.brain.json` or `.git`, fetches `GET /notes` with `scope=project`, `include_global=false`, `include_ancestors=false`, `include_children=false` (paginating past the 200-row limit), skips already-expired notes, normalizes paths against the repo root, and rejects `..` path escapes and symlinks resolving outside the repo root.
+- Exits `0` when clean, `1` when missing/unsafe file paths are found, or `2` on operational/argument errors (retiring/superseding stays in the Operator Dashboard).
 
 ### `neuralbrain reminders check` CLI
 

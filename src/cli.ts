@@ -17,8 +17,8 @@ import {
   loadBrainEnv,
 } from './lib/brainHome';
 import { createLocalTlsFetch, ensureLocalTlsCerts, getDefaultCertsDir } from './lib/tls';
-import { resolveCanonicalProjectId, writeBrainRc } from './lib/projectSlug';
-import { parseDurationMs } from './lib/recurrence';
+import { findRepoRoot, resolveCanonicalProjectId, writeBrainRc } from './lib/projectSlug';
+import { parseDurationMs, parseTimestampMs } from './lib/recurrence';
 import { normalizeProjectId } from './lib/scope';
 import { formatVersionSummary, getInstallInfo, readPackageVersion } from './lib/version';
 import {
@@ -1771,6 +1771,420 @@ async function cmdReminders(argv: string[]): Promise<void> {
   console.log(result.output);
 }
 
+const HYGIENE_PAGE_SIZE = 200;
+const HYGIENE_MAX_PAGES = 500;
+const HYGIENE_MAX_SYMLINK_HOPS = 16;
+const WINDOWS_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
+
+export interface HygieneCheckOptions {
+  projectId?: string;
+  project?: string;
+  json?: boolean;
+  cwd?: string;
+  apiUrl?: string;
+  apiKey?: string;
+  fetchFn?: typeof fetch;
+}
+
+export type HygieneFileIssueReason = 'missing' | 'path_escape' | 'symlink_escape';
+
+export interface HygieneFileIssue {
+  note_id: string;
+  title: string;
+  type: string;
+  file_path: string;
+  reason: HygieneFileIssueReason;
+}
+
+export interface HygieneCheckResult {
+  checked_at: string;
+  project_id: string;
+  repo_root: string;
+  notes_scanned: number;
+  notes_skipped_expired: number;
+  files_checked: number;
+  missing_count: number;
+  rejected_count: number;
+  issues: HygieneFileIssue[];
+  exit_code: number;
+  output: string;
+}
+
+export function parseHygieneArgs(argv: string[]): HygieneCheckOptions {
+  const opts: HygieneCheckOptions = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const eqIdx = arg.indexOf('=');
+    const flag = eqIdx > 0 ? arg.slice(0, eqIdx) : arg;
+    const inlineVal = eqIdx > 0 ? arg.slice(eqIdx + 1) : undefined;
+
+    const takeValue = (name: string): string => {
+      if (inlineVal !== undefined) {
+        if (inlineVal.trim() === '') throw new Error(`Missing value for ${name}`);
+        return inlineVal;
+      }
+      const next = argv[++i];
+      if (!next || next.startsWith('--')) {
+        throw new Error(`Missing value for ${name}`);
+      }
+      return next;
+    };
+
+    if (flag === '--json') {
+      opts.json = true;
+    } else if (flag === '--project') {
+      const val = takeValue('--project').trim();
+      const norm = normalizeProjectId(val);
+      if (!norm.ok) {
+        throw new Error(`Invalid --project '${val}': ${norm.error}`);
+      }
+      opts.projectId = norm.projectId;
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+  return opts;
+}
+
+function isWithinRoot(targetPath: string, realRoot: string, rootPrefix: string): boolean {
+  return targetPath === realRoot || targetPath.startsWith(rootPrefix);
+}
+
+/**
+ * Validates and checks a note's `file_path` against an explicit resolved `realRepoRoot`.
+ * Rejects absolute paths, `..` traversal segments, and symlinks (leaf, intermediate, or broken)
+ * resolving outside `realRepoRoot`.
+ */
+export function checkRepoFilePath(
+  realRepoRoot: string,
+  rawFilePath: string
+): { status: 'ok' | HygieneFileIssueReason; normalizedPath: string } {
+  const trimmed = String(rawFilePath ?? '').trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    return { status: 'path_escape', normalizedPath: trimmed };
+  }
+
+  if (
+    path.isAbsolute(trimmed) ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    WINDOWS_DRIVE_RE.test(trimmed) ||
+    trimmed === '~' ||
+    trimmed.startsWith('~/') ||
+    trimmed.startsWith('~\\')
+  ) {
+    return { status: 'path_escape', normalizedPath: trimmed };
+  }
+
+  const unified = trimmed.replace(/\\/g, '/');
+  const rawSegments = unified.split('/');
+  const cleanSegments: string[] = [];
+  for (const seg of rawSegments) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      return { status: 'path_escape', normalizedPath: unified };
+    }
+    cleanSegments.push(seg);
+  }
+
+  if (cleanSegments.length === 0) {
+    return { status: 'path_escape', normalizedPath: unified };
+  }
+
+  const normalizedRel = cleanSegments.join('/');
+  const rootPrefix = realRepoRoot.endsWith(path.sep) ? realRepoRoot : realRepoRoot + path.sep;
+  const candidate = path.resolve(realRepoRoot, ...cleanSegments);
+
+  if (!isWithinRoot(candidate, realRepoRoot, rootPrefix)) {
+    return { status: 'path_escape', normalizedPath: normalizedRel };
+  }
+
+  // Walk each segment to catch intermediate and leaf symlink escapes before reporting missing
+  let current = realRepoRoot;
+  for (const seg of cleanSegments) {
+    current = path.join(current, seg);
+    let lstat: fs.Stats;
+    try {
+      lstat = fs.lstatSync(current);
+    } catch (err: any) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        return { status: 'missing', normalizedPath: normalizedRel };
+      }
+      return { status: 'missing', normalizedPath: normalizedRel };
+    }
+
+    if (lstat.isSymbolicLink()) {
+      try {
+        const realCurrent = fs.realpathSync(current);
+        if (!isWithinRoot(realCurrent, realRepoRoot, rootPrefix)) {
+          return { status: 'symlink_escape', normalizedPath: normalizedRel };
+        }
+        // Advance relative to the resolved internal symlink target
+        current = realCurrent;
+      } catch {
+        // Broken symlink (possibly chained: a -> b -> ../outside/missing):
+        // walk link hops up to HYGIENE_MAX_SYMLINK_HOPS and verify every hop stays inside repo root.
+        let hopPath = current;
+        for (let hop = 0; hop < HYGIENE_MAX_SYMLINK_HOPS; hop++) {
+          let linkTarget: string;
+          try {
+            linkTarget = fs.readlinkSync(hopPath);
+          } catch {
+            break;
+          }
+          const resolvedLink = path.resolve(path.dirname(hopPath), linkTarget);
+          if (!isWithinRoot(resolvedLink, realRepoRoot, rootPrefix)) {
+            return { status: 'symlink_escape', normalizedPath: normalizedRel };
+          }
+          // Check nearest existing ancestor of the link target
+          let probe = path.dirname(resolvedLink);
+          while (probe && probe !== path.dirname(probe)) {
+            try {
+              const realProbe = fs.realpathSync(probe);
+              if (!isWithinRoot(realProbe, realRepoRoot, rootPrefix)) {
+                return { status: 'symlink_escape', normalizedPath: normalizedRel };
+              }
+              break;
+            } catch {
+              probe = path.dirname(probe);
+            }
+          }
+          try {
+            const nextLstat = fs.lstatSync(resolvedLink);
+            if (!nextLstat.isSymbolicLink()) {
+              break;
+            }
+            hopPath = resolvedLink;
+          } catch {
+            // Reached the final missing target inside realRepoRoot
+            break;
+          }
+        }
+        return { status: 'missing', normalizedPath: normalizedRel };
+      }
+    }
+  }
+
+  try {
+    const realTarget = fs.realpathSync(candidate);
+    if (!isWithinRoot(realTarget, realRepoRoot, rootPrefix)) {
+      return { status: 'symlink_escape', normalizedPath: normalizedRel };
+    }
+    return { status: 'ok', normalizedPath: normalizedRel };
+  } catch {
+    return { status: 'missing', normalizedPath: normalizedRel };
+  }
+}
+
+function formatHygieneHuman(result: Omit<HygieneCheckResult, 'output'>): string {
+  const header = `Note hygiene file check for project "${result.project_id}" (root: ${result.repo_root})`;
+  if (result.issues.length === 0) {
+    return `${header}\nOK — scanned ${result.notes_scanned} active note(s) (${result.notes_skipped_expired} expired skipped), verified ${result.files_checked} file path(s), 0 issues.`;
+  }
+  const lines = [
+    header,
+    `Found ${result.issues.length} issue(s) across ${result.notes_scanned} active note(s) (${result.missing_count} missing, ${result.rejected_count} unsafe paths rejected; ${result.notes_skipped_expired} expired skipped):`,
+  ];
+  for (const issue of result.issues) {
+    const tag =
+      issue.reason === 'missing'
+        ? '[MISSING]'
+        : issue.reason === 'symlink_escape'
+          ? '[SYMLINK ESCAPE]'
+          : '[PATH ESCAPE]';
+    lines.push(`- ${tag} ${issue.file_path} — ${issue.note_id} [${issue.type}] "${issue.title}"`);
+  }
+  lines.push('Read-only check: retire or supersede stale notes in the Operator Dashboard.');
+  return lines.join('\n');
+}
+
+export async function runHygieneCheck(
+  options: HygieneCheckOptions = {}
+): Promise<HygieneCheckResult> {
+  const cwd = path.resolve(options.cwd || process.cwd());
+  const repoRoot = findRepoRoot(cwd);
+  if (!repoRoot) {
+    throw new Error(
+      `Cannot resolve explicit repository root from '${cwd}': run inside a git repository or a folder containing .brainrc / .brain.json`
+    );
+  }
+  const realRepoRoot = fs.realpathSync(repoRoot);
+
+  let projectId: string | null = null;
+  const rawProject = options.projectId !== undefined ? options.projectId : options.project;
+  if (rawProject !== undefined && rawProject !== null && rawProject.trim() !== '') {
+    const norm = normalizeProjectId(rawProject.trim());
+    if (!norm.ok) {
+      throw new Error(`Invalid project_id '${rawProject}': ${norm.error}`);
+    }
+    projectId = norm.projectId;
+  } else {
+    projectId = resolveCanonicalProjectId({ cwd, fallbackToDirname: true });
+  }
+
+  if (!projectId) {
+    throw new Error(
+      'Unable to resolve project_id. Pass --project <id> or run `neuralbrain init` in the repository root.'
+    );
+  }
+
+  const packageRoot = getPackageRoot();
+  const apiUrl = (
+    options.apiUrl || resolveApiUrl({}, packageRoot, cwd, os.homedir())
+  ).replace(/\/+$/, '');
+  const apiKey =
+    options.apiKey !== undefined
+      ? options.apiKey
+      : resolveApiKey({}, packageRoot, cwd, os.homedir());
+  const fetchFn = options.fetchFn || createLocalTlsFetch();
+
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  // Paginate past the 200-row API limit with strict exact-project matching (no global/ancestors/children)
+  const seenIds = new Set<string>();
+  const allNotes: Array<{
+    id: string;
+    scope: string;
+    project_id: string | null;
+    type: string;
+    title: string;
+    valid_until?: string | null;
+    files?: string[];
+  }> = [];
+
+  for (let pageIdx = 0; pageIdx < HYGIENE_MAX_PAGES; pageIdx++) {
+    const offset = pageIdx * HYGIENE_PAGE_SIZE;
+    const params = new URLSearchParams({
+      scope: 'project',
+      project_id: projectId,
+      include_ancestors: 'false',
+      include_children: 'false',
+      include_global: 'false',
+      limit: String(HYGIENE_PAGE_SIZE),
+      offset: String(offset),
+    });
+
+    const res = await fetchFn(`${apiUrl}/notes?${params.toString()}`, {
+      method: 'GET',
+      headers,
+    });
+    const data = (await res.json().catch(() => ({}))) as any;
+    if (!res.ok) {
+      throw new Error(
+        `Hygiene check failed fetching notes (${res.status}): ${data?.error?.message || JSON.stringify(data)}`
+      );
+    }
+    if (!Array.isArray(data)) {
+      throw new Error('Unexpected response from GET /notes: expected JSON array');
+    }
+
+    for (const note of data) {
+      if (!note || typeof note.id !== 'string' || seenIds.has(note.id)) continue;
+      seenIds.add(note.id);
+      allNotes.push(note);
+    }
+
+    if (data.length < HYGIENE_PAGE_SIZE) {
+      break;
+    }
+  }
+
+  const nowMs = Date.now();
+  const checkedAt = new Date(nowMs).toISOString();
+  let notesScanned = 0;
+  let notesSkippedExpired = 0;
+  let filesChecked = 0;
+  let missingCount = 0;
+  let rejectedCount = 0;
+  const issues: HygieneFileIssue[] = [];
+
+  for (const note of allNotes) {
+    // Enforce exact project match defensively
+    if (note.scope !== 'project' || note.project_id !== projectId) {
+      continue;
+    }
+
+    // Skip already-expired notes
+    if (note.valid_until) {
+      const validUntilMs = parseTimestampMs(note.valid_until);
+      if (validUntilMs !== null && validUntilMs <= nowMs) {
+        notesSkippedExpired++;
+        continue;
+      }
+    }
+
+    notesScanned++;
+    const files = Array.isArray(note.files) ? note.files : [];
+    for (const filePath of files) {
+      filesChecked++;
+      const check = checkRepoFilePath(realRepoRoot, filePath);
+      if (check.status !== 'ok') {
+        if (check.status === 'missing') {
+          missingCount++;
+        } else {
+          rejectedCount++;
+        }
+        issues.push({
+          note_id: note.id,
+          title: note.title || '',
+          type: note.type || 'fact',
+          file_path: filePath,
+          reason: check.status,
+        });
+      }
+    }
+  }
+
+  const summaryData: Omit<HygieneCheckResult, 'output'> = {
+    checked_at: checkedAt,
+    project_id: projectId,
+    repo_root: realRepoRoot,
+    notes_scanned: notesScanned,
+    notes_skipped_expired: notesSkippedExpired,
+    files_checked: filesChecked,
+    missing_count: missingCount,
+    rejected_count: rejectedCount,
+    issues,
+    exit_code: issues.length > 0 ? 1 : 0,
+  };
+
+  const output = options.json
+    ? JSON.stringify(summaryData, null, 2)
+    : formatHygieneHuman(summaryData);
+
+  return {
+    ...summaryData,
+    output,
+  };
+}
+
+async function cmdHygiene(argv: string[]): Promise<void> {
+  const action = argv[0];
+  if (!action || action === '-h' || action === '--help' || action === 'help') {
+    printHelp();
+    return;
+  }
+  if (action !== 'check') {
+    console.error(`Unknown hygiene subcommand '${action}'. Expected: check`);
+    process.exit(2);
+  }
+  loadBrainEnv();
+  try {
+    const opts = parseHygieneArgs(argv.slice(1));
+    const result = await runHygieneCheck(opts);
+    console.log(result.output);
+    if (result.exit_code !== 0) {
+      process.exit(result.exit_code);
+    }
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(2);
+  }
+}
+
 function printHelp(): void {
   console.log(`
 Usage: neuralbrain <command> [options]
@@ -1816,6 +2230,9 @@ Commands:
     --cooldown <d>  Minimum interval before re-notifying (e.g. 30m, 2h, PT15M)
     --dry-run       Evaluate without stamping last_reminded_at
     --limit <n>     Max reminders to return
+  hygiene check   Check curated notes for missing host files (read-only)
+    --project <id>  Check notes for exact project_id (defaults to .brainrc / git root)
+    --json          Print machine-readable JSON output
   rename-project  Rename a project_id across SQLite and Qdrant (<from> <to>)
   dashboard       Serve the Operator Dashboard locally, proxying to a local or remote Brain
     --target <url>  Upstream Brain URL (default: BRAIN_API_URL or http://127.0.0.1:3737)
@@ -1896,6 +2313,10 @@ async function main(): Promise<void> {
   }
   if (sub === 'reminders') {
     await cmdReminders(args.slice(1));
+    return;
+  }
+  if (sub === 'hygiene') {
+    await cmdHygiene(args.slice(1));
     return;
   }
   if (sub === 'rename-project') {

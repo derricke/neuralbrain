@@ -632,6 +632,9 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
           <button id="btnNotesPillMemories" type="button" class="btn" data-note-category="memories" aria-pressed="false">Memories</button>
           <button id="btnNotesPillLessons" type="button" class="btn" data-note-category="lessons" aria-pressed="false">Lessons</button>
           <button id="btnNotesPillUnknown" type="button" class="btn" data-note-category="unknown" aria-pressed="false">Unknown Scope</button>
+          <button id="btnNotesPillExpired" type="button" class="btn" data-note-category="expired" aria-pressed="false">Expired</button>
+          <button id="btnNotesPillConflicts" type="button" class="btn" data-note-category="conflicts" aria-pressed="false">Sibling Conflicts</button>
+          <button id="btnNotesPillOverlaps" type="button" class="btn" data-note-category="overlaps" aria-pressed="false">Potential Overlaps</button>
         </div>
 
         <!-- Notes Filter Bar -->
@@ -707,6 +710,7 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
           </button>
         </div>
 
+        <div id="hygieneBannerContainer"></div>
         <div id="repairBannerContainer"></div>
         <div id="notesListContainer"></div>
       </div>

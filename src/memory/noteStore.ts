@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 import { getDb } from '../lib/db';
 import { emitBrainEvent } from '../lib/eventBus';
-import { normalizeUtcIso } from '../lib/recurrence';
+import { normalizeUtcIso, parseTimestampMs } from '../lib/recurrence';
 import {
   buildHierarchicalScopeSql,
   classifyMatchTier,
@@ -353,6 +353,7 @@ export function getNotesByFile(
     includeChildren?: boolean;
     includeGlobal?: boolean;
     userId?: string;
+    excludeExpired?: boolean;
   }
 ): NoteWithRelations[] {
   const db = getDb();
@@ -367,6 +368,11 @@ export function getNotesByFile(
     WHERE nf.file_path = ? AND n.is_latest = 1
   `;
   const params: unknown[] = [cleanPath];
+
+  if (options?.excludeExpired === true) {
+    query += ' AND (n.valid_until IS NULL OR n.valid_until > ?)';
+    params.push(new Date().toISOString());
+  }
 
   let normalizedQueryProjectId: string | null = null;
   if (cleanProjectId) {
@@ -409,6 +415,7 @@ export function listNotes(filters?: {
   concept?: string;
   filePath?: string;
   onlyLatest?: boolean;
+  excludeExpired?: boolean;
   prioritizeExact?: boolean;
   limit?: number;
   offset?: number;
@@ -420,6 +427,11 @@ export function listNotes(filters?: {
   const onlyLatest = filters?.onlyLatest !== false;
   if (onlyLatest) {
     conditions.push('n.is_latest = 1');
+  }
+
+  if (filters?.excludeExpired === true) {
+    conditions.push('(n.valid_until IS NULL OR n.valid_until > ?)');
+    params.push(new Date().toISOString());
   }
 
   const cleanProjectId =
@@ -475,8 +487,8 @@ export function listNotes(filters?: {
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const prioritizeExact = Boolean(filters?.prioritizeExact && normalizedQueryProjectId);
   const orderByClause = prioritizeExact
-    ? `ORDER BY CASE WHEN n.scope = 'project' AND n.project_id = ? THEN 0 WHEN n.scope = 'project' THEN 1 ELSE 2 END ASC, n.updated_at DESC`
-    : 'ORDER BY n.updated_at DESC';
+    ? `ORDER BY CASE WHEN n.scope = 'project' AND n.project_id = ? THEN 0 WHEN n.scope = 'project' THEN 1 ELSE 2 END ASC, n.updated_at DESC, n.id ASC`
+    : 'ORDER BY n.updated_at DESC, n.id ASC';
   if (prioritizeExact) {
     params.push(normalizedQueryProjectId);
   }
@@ -545,6 +557,125 @@ export function updateNoteScope(
     });
   } catch {
     // Never disrupt note scope updates
+  }
+  return updated;
+}
+
+/**
+ * Retires (or un-retires when `validUntil === null`) a curated note in place by setting
+ * `valid_until` metadata without deleting the row (Rule 5 in-place metadata mutation precedent,
+ * alongside `updateNoteScope`).
+ *
+ * Does NOT enqueue a Qdrant re-embed because Qdrant note payloads do not store `valid_until`
+ * (`src/learning/embedWorker.ts`).
+ *
+ * Invariants:
+ * - `validUntil === null`: clears `valid_until` (undo retirement).
+ * - `validUntil === undefined`: defaults to `new Date().toISOString()`.
+ * - Never overwrites an already-past `valid_until` (idempotent; won't extend earlier expiry),
+ *   unless `options.restore === true` is explicitly passed for Dashboard undo-restore of a
+ *   prior `valid_until` timestamp.
+ * - Clamps to `valid_from` if `valid_from` is later than the target expiry (e.g., future `valid_from`).
+ */
+export function retireNote(
+  id: string,
+  validUntil?: string | Date | null,
+  options?: { restore?: boolean }
+): NoteWithRelations {
+  const db = getDb();
+  const note = getNote(id);
+  if (!note) {
+    const err = new Error(`Note '${id}' not found`);
+    (err as any).code = 'NOT_FOUND';
+    throw err;
+  }
+
+  // Undo retirement: explicitly clear valid_until
+  if (validUntil === null) {
+    transaction(db, () => {
+      db.prepare(`
+        UPDATE notes
+        SET valid_until = NULL, updated_at = unixepoch()
+        WHERE id = ?
+      `).run(id);
+    })();
+
+    const restored = getNote(id)!;
+    try {
+      emitBrainEvent({
+        category: 'NOTE',
+        variant: 'emerald',
+        domain: 'notes',
+        message: `Unretired note: ${restored.title}`,
+        project_id: restored.project_id,
+        record_id: restored.id,
+      });
+    } catch {
+      // Never disrupt note retirement undo
+    }
+    return restored;
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const isRestore = options?.restore === true;
+
+  let targetIso: string;
+  if (validUntil === undefined) {
+    targetIso = nowIso;
+  } else {
+    if (typeof validUntil === 'string' && validUntil.trim() === '') {
+      const err = new Error('valid_until must be a valid ISO-8601 date/time or null');
+      (err as any).code = 'SCHEMA_INVALID';
+      throw err;
+    }
+    const normalized = normalizeUtcIso(validUntil, 'valid_until');
+    if (!normalized) {
+      const err = new Error('valid_until must be a valid ISO-8601 date/time or null');
+      (err as any).code = 'SCHEMA_INVALID';
+      throw err;
+    }
+    targetIso = normalized;
+  }
+
+  // Idempotent guard: never overwrite an already-past valid_until on normal retire calls
+  if (!isRestore) {
+    const existingUntilMs = parseTimestampMs(note.valid_until);
+    if (existingUntilMs !== null && existingUntilMs <= nowMs) {
+      return note;
+    }
+  }
+
+  // Clamp to valid_from if valid_from is in the future relative to target expiry
+  const validFromMs = parseTimestampMs(note.valid_from);
+  const targetMs = parseTimestampMs(targetIso)!;
+  const effectiveValidUntil =
+    validFromMs !== null && validFromMs > targetMs
+      ? normalizeUtcIso(note.valid_from, 'valid_from')!
+      : targetIso;
+
+  transaction(db, () => {
+    db.prepare(`
+      UPDATE notes
+      SET valid_until = ?, updated_at = unixepoch()
+      WHERE id = ?
+    `).run(effectiveValidUntil, id);
+  })();
+
+  const updated = getNote(id)!;
+  try {
+    emitBrainEvent({
+      category: 'NOTE',
+      variant: isRestore ? 'emerald' : 'amber',
+      domain: 'notes',
+      message: isRestore
+        ? `Restored note validity (${effectiveValidUntil}): ${updated.title}`
+        : `Retired note (${effectiveValidUntil}): ${updated.title}`,
+      project_id: updated.project_id,
+      record_id: updated.id,
+    });
+  } catch {
+    // Never disrupt note retirement
   }
   return updated;
 }

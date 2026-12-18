@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import { getDb, isDatabaseUnavailableError } from './lib/db';
 import { logger } from './lib/logger';
 import { parseDurationMs } from './lib/recurrence';
-import { parseBoundedLimit } from './lib/validation';
+import { optionalString, parseBoundedLimit } from './lib/validation';
 import { getAppVersion } from './lib/version';
 import { getCorrelationId, requestTracing } from './middleware/tracing';
 import { createRateLimiter } from './middleware/rateLimiter';
@@ -23,6 +23,7 @@ import {
   listNotes,
   updateNoteScope,
 } from './memory/noteStore';
+import { getNoteHygiene, NOTE_HYGIENE_CONSTANTS } from './memory/noteHygiene';
 import { sweepIdleSessions } from './memory/rollupSweeper';
 import { formatCriticalWarnings, getFailurePatterns } from './memory/failurePatternStore';
 import { listDeadLetters } from './memory/deadLetterStore';
@@ -303,6 +304,49 @@ export function createApp(): express.Application {
     }
   });
 
+  app.get('/notes/hygiene', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const projectId =
+        optionalString(req.query.project_id ?? req.query.projectId, 'project_id') ?? undefined;
+      const includeAncestors =
+        parseOptionalBoolQuery(req.query.include_ancestors ?? req.query.includeAncestors) ?? true;
+      const includeChildren =
+        parseOptionalBoolQuery(req.query.include_children ?? req.query.includeChildren) ?? false;
+      const includeGlobal =
+        parseOptionalBoolQuery(req.query.include_global ?? req.query.includeGlobal) ?? true;
+      const userId =
+        optionalString(req.query.user_id ?? req.query.userId, 'user_id') ?? undefined;
+      const limit = parseBoundedLimit(
+        req.query.limit,
+        NOTE_HYGIENE_CONSTANTS.DEFAULT_HYGIENE_LIMIT,
+        NOTE_HYGIENE_CONSTANTS.MAX_HYGIENE_LIMIT
+      );
+      const overlapLimit =
+        req.query.overlap_limit !== undefined || req.query.overlapLimit !== undefined
+          ? parseBoundedLimit(
+              req.query.overlap_limit ?? req.query.overlapLimit,
+              NOTE_HYGIENE_CONSTANTS.DEFAULT_OVERLAP_CAP,
+              NOTE_HYGIENE_CONSTANTS.MAX_HYGIENE_LIMIT
+            )
+          : undefined;
+      const now = optionalString(req.query.as_of ?? req.query.now, 'as_of') ?? undefined;
+
+      const report = getNoteHygiene({
+        projectId,
+        includeAncestors,
+        includeChildren,
+        includeGlobal,
+        userId,
+        limit,
+        overlapLimit,
+        now,
+      });
+      res.json(report);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.get('/notes/:id', (req: Request, res: Response) => {
     const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
     const note = getNote(id);
@@ -345,6 +389,8 @@ export function createApp(): express.Application {
     const userId = (req.query.user_id || req.query.userId) as string | undefined;
     const concept = req.query.concept as string | undefined;
     const filePath = (req.query.file_path || req.query.filePath) as string | undefined;
+    const excludeExpired =
+      parseOptionalBoolQuery(req.query.exclude_expired ?? req.query.excludeExpired) ?? false;
     const limit = parseBoundedLimit(req.query.limit, 50, 200);
     const offset = parseBoundedOffset(req.query.offset, 0);
 
@@ -365,6 +411,7 @@ export function createApp(): express.Application {
       type,
       concept,
       filePath,
+      excludeExpired,
       limit,
       offset,
     });
@@ -395,12 +442,15 @@ export function createApp(): express.Application {
     const includeGlobal =
       parseOptionalBoolQuery(req.query.include_global ?? req.query.includeGlobal) ?? true;
     const userId = (req.query.user_id || req.query.userId) as string | undefined;
+    const excludeExpired =
+      parseOptionalBoolQuery(req.query.exclude_expired ?? req.query.excludeExpired) ?? false;
     const limit = parseBoundedLimit(req.query.limit, 50, 200);
     const notes = getNotesByFile(decodedPath, projectId, limit, {
       includeAncestors,
       includeChildren,
       includeGlobal,
       userId,
+      excludeExpired,
     });
     res.json(notes);
   });
@@ -1101,6 +1151,7 @@ export function createApp(): express.Application {
       includeGlobal: true,
       userId,
       type: ['lesson', 'bug', 'pattern'],
+      excludeExpired: true,
       prioritizeExact: true,
       limit,
     });
@@ -1111,6 +1162,7 @@ export function createApp(): express.Application {
       includeGlobal: true,
       userId,
       type: ['architecture', 'workflow', 'preference', 'fact'],
+      excludeExpired: true,
       prioritizeExact: true,
       limit,
     });
