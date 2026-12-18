@@ -509,11 +509,11 @@ cannot omit it.
 No auth, no rate limit. Reports honestly:
 
 ```json
-{"status":"ok","db":"ok","qdrant":"ok","embed_queue_pending":12,
+{"status":"ok","db":"ok","qdrant":"ok","embed_queue_pending":12,"resource_warnings":0,
  "store_meta":{"match":true,"embed_model_id":"nomic-embed-text-v1.5","embed_dim":512}}
 ```
 
-`store_meta.match: false` makes `status` `"degraded"`, never `"ok"`.
+`store_meta.match: false` makes `status` `"degraded"`, never `"ok"`. `resource_warnings` is an additive count of active D26 memory warnings; resource warnings never alter `status` or the HTTP `200` status code (detailed telemetry lives behind authenticated `GET /diagnostics/resources`).
 
 ### `POST /maintenance/cleanup`
 
@@ -714,6 +714,32 @@ response, a failure common to memory-tool health checks. One verdict, computed o
 Returns the active AI configuration (`describeAiConfig()`), `auto_consolidate`
 settings (`enabled`, `provider`, `interval_ms`, `batch_size`), and
 `circuit_breakers` state.
+
+### `GET /diagnostics/resources`
+
+Authenticated (`401` without a valid API key). Reports container/host memory
+limits, available memory, live process RSS, active embedder steady-state RSS
+floor (`budget_bytes`), and actionable D26 memory warnings:
+
+```json
+{
+  "limit_bytes": 1610612736,
+  "limit_source": "process_constrained",
+  "mem_available_bytes": 780140544,
+  "rss_bytes": 901775360,
+  "embed_tier": "local",
+  "embed_model": "nomic",
+  "budget_bytes": 901775360,
+  "warnings": []
+}
+```
+
+- **Memory limit resolution**: checks Node `process.constrainedMemory()` first, then Linux cgroup v2 (`/sys/fs/cgroup/memory.max`), cgroup v1 (`/sys/fs/cgroup/memory/memory.limit_in_bytes`), and standalone host total RAM (`host_total`). Available memory uses `process.availableMemory()` with `/proc/meminfo` (`MemAvailable`) fallback (never `os.freemem()`).
+- **Steady-state floors** (measured total RSS from `docs/EMBEDDER.md:91-103`): `local` + `nomic` ≈ 860 MiB; `local` + `minilm` ≈ 700 MiB; `none`/`remote`/`vendor`/`local-gpu` report `budget_bytes: null`.
+- **Warning checks**:
+  - `MEMORY_BUDGET_TIGHT`: emitted when `budget_bytes > 80%` of `limit_bytes` (default Compose `1536M` + `nomic` ≈ 56% stays silent).
+  - `MEMORY_RSS_HIGH`: emitted when live `rss_bytes > 85%` of `limit_bytes` (`critical` above 95%). Note: `rss_bytes` measures live process RSS and excludes page cache or mmap pages counted by cgroup limits, so `MEMORY_RSS_HIGH` is a conservative live-RSS signal rather than total cgroup working set.
+  - Each warning includes `{ code, severity, message, remediation }` with concrete steps (raising `deploy.resources.limits.memory` in `docker-compose.yml`, switching `BRAIN_EMBED` to `remote`/`vendor`/`none`, or adjusting `.wslconfig` on WSL2).
 
 ---
 

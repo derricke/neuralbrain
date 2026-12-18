@@ -241,6 +241,17 @@ describe('neuralbrain doctor', () => {
           }),
         '/diagnostics/ai-config': () =>
           jsonResponse(200, { summarize: { ok: true, tier: 'agent' }, consolidate: { ok: true, tier: 'agent' } }),
+        '/diagnostics/resources': () =>
+          jsonResponse(200, {
+            limit_bytes: 1536 * 1024 * 1024,
+            limit_source: 'process_constrained',
+            mem_available_bytes: 700 * 1024 * 1024,
+            rss_bytes: 320 * 1024 * 1024,
+            embed_tier: 'local-gpu',
+            embed_model: 'qwen3',
+            budget_bytes: null,
+            warnings: [],
+          }),
         '/diagnostics/ai': () => jsonResponse(200, aiReport),
         ...overrides,
       };
@@ -269,7 +280,13 @@ describe('neuralbrain doctor', () => {
       expect(report.noteCount).toBe(42);
       expect(report.observationCount).toBe(900);
       expect(report.aiDiagnostics.passed_count).toBe(8);
-      expect(calls.map((c) => c.url)).toEqual(['/health', '/diagnostics/store', '/diagnostics/ai-config', '/diagnostics/ai']);
+      expect(calls.map((c) => c.url)).toEqual([
+        '/health',
+        '/diagnostics/store',
+        '/diagnostics/ai-config',
+        '/diagnostics/resources',
+        '/diagnostics/ai',
+      ]);
       expect(calls.filter((c) => c.url !== '/health').every((c) => c.auth === 'Bearer k-123')).toBe(true);
       expect(fs.existsSync(path.join(dir, 'must-not-exist.db'))).toBe(false);
       fs.rmSync(dir, { recursive: true, force: true });
@@ -326,6 +343,346 @@ describe('neuralbrain doctor', () => {
       expect(report.source).toBe('service');
       expect(report.allPassing).toBe(false);
       expect(report.checks[0].name).toBe('Service Reachable');
+    });
+
+    it('displays Host Resources warnings as passing warning-level checks with honest pass/fail counts', async () => {
+      const MIB = 1024 * 1024;
+      const { fetchFn } = fakeService({
+        '/diagnostics/resources': () =>
+          jsonResponse(200, {
+            limit_bytes: 1024 * MIB,
+            limit_source: 'cgroup_v2',
+            mem_available_bytes: 200 * MIB,
+            rss_bytes: 900 * MIB,
+            embed_tier: 'local',
+            embed_model: 'nomic',
+            budget_bytes: 860 * MIB,
+            warnings: [
+              {
+                code: 'MEMORY_BUDGET_TIGHT',
+                severity: 'warning',
+                message: 'Steady-state RSS floor ~860 MiB is 84% of 1024 MiB limit.',
+                remediation: 'Raise deploy.resources.limits.memory in docker-compose.yml.',
+              },
+            ],
+          }),
+      });
+
+      const report = await runDoctor({
+        apiUrl: 'http://brain.test',
+        apiKey: 'k',
+        fetchFn,
+        ai: false,
+        quiet: true,
+        resourceProbes: {
+          runtimeMode: 'qdrant-docker',
+          hostMemory: {
+            limit_bytes: 2048 * MIB,
+            limit_source: 'host_total',
+            is_container_limit: false,
+            mem_available_bytes: 1024 * MIB,
+            host_total_bytes: 2048 * MIB,
+          },
+        },
+      });
+
+      expect(report.allPassing).toBe(true);
+      const check = report.checks.find((c) => c.name === 'Host Resources');
+      expect(check?.pass).toBe(true);
+      expect(check?.level).toBe('warn');
+      expect(check?.warnings?.map((w) => w.code)).toEqual([
+        'MEMORY_BUDGET_TIGHT',
+        'HOST_QDRANT_BUDGET_TIGHT',
+      ]);
+    });
+
+    it('reports local-gpu VRAM strictly as GPU VRAM without double-counting warm weights in service mode', async () => {
+      const MIB = 1024 * 1024;
+      const { fetchFn } = fakeService();
+
+      // Healthy 2 GiB GPU with embedder-gpu already loaded (~700 MiB remaining free):
+      // service mode must NOT emit a false-positive GPU_VRAM_FREE_LOW warning.
+      const healthyReport = await runDoctor({
+        apiUrl: 'http://brain.test',
+        apiKey: 'k',
+        fetchFn,
+        ai: false,
+        quiet: true,
+        resourceProbes: {
+          runtimeMode: 'docker',
+          hostMemory: {
+            limit_bytes: 16384 * MIB,
+            limit_source: 'host_total',
+            is_container_limit: false,
+            mem_available_bytes: 10000 * MIB,
+            host_total_bytes: 16384 * MIB,
+          },
+          gpuInfo: {
+            available: true,
+            gpus: [
+              {
+                name: 'NVIDIA MX550',
+                memory_total_bytes: 2048 * MIB,
+                memory_free_bytes: 700 * MIB,
+                memory_used_bytes: 1348 * MIB,
+              },
+            ],
+            max_vram_total_bytes: 2048 * MIB,
+            max_vram_free_bytes: 700 * MIB,
+            error: null,
+          },
+        },
+      });
+
+      expect(healthyReport.allPassing).toBe(true);
+      const healthyCheck = healthyReport.checks.find((c) => c.name === 'Host Resources');
+      expect(healthyCheck?.pass).toBe(true);
+      expect(healthyCheck?.level).toBe('ok');
+      expect(healthyCheck?.message).toContain('GPU VRAM: 2048 MiB total / 700 MiB free');
+      expect(healthyCheck?.message).toContain('1536 MiB (process_constrained)');
+      expect(healthyCheck?.warnings).toBeUndefined();
+
+      // Undersized <1600 MiB total GPU VRAM triggers GPU_VRAM_TIGHT in service mode.
+      const tightReport = await runDoctor({
+        apiUrl: 'http://brain.test',
+        apiKey: 'k',
+        fetchFn,
+        ai: false,
+        quiet: true,
+        resourceProbes: {
+          runtimeMode: 'docker',
+          hostMemory: {
+            limit_bytes: 16384 * MIB,
+            limit_source: 'host_total',
+            is_container_limit: false,
+            mem_available_bytes: 10000 * MIB,
+            host_total_bytes: 16384 * MIB,
+          },
+          gpuInfo: {
+            available: true,
+            gpus: [
+              {
+                name: 'NVIDIA Small GPU',
+                memory_total_bytes: 1536 * MIB,
+                memory_free_bytes: 300 * MIB,
+                memory_used_bytes: 1236 * MIB,
+              },
+            ],
+            max_vram_total_bytes: 1536 * MIB,
+            max_vram_free_bytes: 300 * MIB,
+            error: null,
+          },
+        },
+      });
+
+      expect(tightReport.allPassing).toBe(true);
+      const tightCheck = tightReport.checks.find((c) => c.name === 'Host Resources');
+      expect(tightCheck?.pass).toBe(true);
+      expect(tightCheck?.level).toBe('warn');
+      expect(tightCheck?.warnings?.map((w) => w.code)).toEqual(['GPU_VRAM_TIGHT']);
+    });
+
+    it('handles older services without GET /diagnostics/resources cleanly', async () => {
+      const { fetchFn } = fakeService({
+        '/diagnostics/resources': () => jsonResponse(404, { error: { message: 'Not Found' } }),
+      });
+      const report = await runDoctor({ apiUrl: 'http://brain.test', apiKey: 'k', fetchFn, ai: false, quiet: true });
+      expect(report.allPassing).toBe(true);
+      const check = report.checks.find((c) => c.name === 'Host Resources');
+      expect(check?.pass).toBe(true);
+      expect(check?.level).toBe('warn');
+      expect(check?.message).toContain('predates GET /diagnostics/resources');
+    });
+  });
+
+  describe('local mode host resources checks', () => {
+    const MIB = 1024 * 1024;
+
+    beforeEach(() => {
+      process.env.DATABASE_URL = ':memory:';
+      process.env.BRAIN_EMBED = 'local';
+      process.env.BRAIN_EMBED_MODEL = 'nomic';
+      resetDb();
+      verifyOrCreateStoreMeta();
+    });
+
+    it('labels output as host view with env source and uses docker inspect limit in docker mode', async () => {
+      const report = await runDoctor({
+        mode: 'local',
+        db: getDb(),
+        ai: false,
+        quiet: true,
+        resourceProbes: {
+          runtimeMode: 'docker',
+          envSource: '~/.neuralbrain/.env',
+          hostMemory: {
+            limit_bytes: 16384 * MIB,
+            limit_source: 'host_total',
+            is_container_limit: false,
+            mem_available_bytes: 10000 * MIB,
+            host_total_bytes: 16384 * MIB,
+          },
+          dockerContainerLimit: {
+            ok: true,
+            limit_bytes: 1024 * MIB,
+            unlimited: false,
+            error: null,
+          },
+        },
+      });
+
+      expect(report.allPassing).toBe(true);
+      const check = report.checks.find((c) => c.name === 'Host Resources');
+      expect(check?.pass).toBe(true);
+      expect(check?.level).toBe('warn');
+      expect(check?.message).toContain('host view, service not running');
+      expect(check?.message).toContain('env: ~/.neuralbrain/.env');
+      expect(check?.message).toContain('1024 MiB (docker_inspect)');
+      expect(check?.warnings?.map((w) => w.code)).toEqual(['MEMORY_BUDGET_TIGHT']);
+    });
+
+    it('never misreports host RAM as the container limit in docker mode when docker inspect fails', async () => {
+      const report = await runDoctor({
+        mode: 'local',
+        db: getDb(),
+        ai: false,
+        quiet: true,
+        resourceProbes: {
+          runtimeMode: 'docker',
+          envSource: '~/.neuralbrain/.env',
+          hostMemory: {
+            limit_bytes: 32768 * MIB,
+            limit_source: 'host_total',
+            is_container_limit: false,
+            mem_available_bytes: 20000 * MIB,
+            host_total_bytes: 32768 * MIB,
+          },
+          dockerContainerLimit: {
+            ok: false,
+            limit_bytes: null,
+            unlimited: false,
+            error: 'No such object: neuralbrain',
+          },
+        },
+      });
+
+      expect(report.allPassing).toBe(true);
+      const check = report.checks.find((c) => c.name === 'Host Resources');
+      expect(check?.pass).toBe(true);
+      expect(check?.level).toBe('warn');
+      expect(check?.message).toContain('container limit could not be checked');
+      expect(check?.message).toContain('host view, service not running');
+      expect(check?.message).not.toContain('32768 MiB');
+      expect(check?.warnings?.map((w) => w.code)).toEqual(['CONTAINER_LIMIT_UNKNOWN']);
+    });
+
+    it('runs static host budget and GPU VRAM checks cleanly in local-only / local-gpu mode', async () => {
+      process.env.BRAIN_EMBED = 'local-gpu';
+      process.env.BRAIN_EMBED_MODEL = 'qwen3';
+      resetDb();
+      verifyOrCreateStoreMeta();
+
+      const report = await runDoctor({
+        mode: 'local',
+        db: getDb(),
+        ai: false,
+        quiet: true,
+        resourceProbes: {
+          runtimeMode: 'local-only',
+          envSource: '/tmp/test.env',
+          hostMemory: {
+            limit_bytes: 16384 * MIB,
+            limit_source: 'host_total',
+            is_container_limit: false,
+            mem_available_bytes: 12000 * MIB,
+            host_total_bytes: 16384 * MIB,
+          },
+          gpuInfo: {
+            available: false,
+            gpus: [],
+            max_vram_total_bytes: null,
+            max_vram_free_bytes: null,
+            error: 'nvidia-smi not found',
+          },
+        },
+      });
+
+      expect(report.allPassing).toBe(true);
+      const check = report.checks.find((c) => c.name === 'Host Resources');
+      expect(check?.pass).toBe(true);
+      expect(check?.level).toBe('warn');
+      expect(check?.message).toContain('host view, service not running');
+      expect(check?.message).toContain('env: /tmp/test.env');
+      expect(check?.message).toContain('GPU VRAM: unavailable');
+      expect(check?.warnings?.map((w) => w.code)).toEqual(['GPU_VRAM_UNAVAILABLE']);
+
+      // Pre-start (service stopped) low free GPU VRAM triggers GPU_VRAM_FREE_LOW.
+      const lowFreeReport = await runDoctor({
+        mode: 'local',
+        db: getDb(),
+        ai: false,
+        quiet: true,
+        resourceProbes: {
+          runtimeMode: 'local-only',
+          envSource: '/tmp/test.env',
+          hostMemory: {
+            limit_bytes: 16384 * MIB,
+            limit_source: 'host_total',
+            is_container_limit: false,
+            mem_available_bytes: 12000 * MIB,
+            host_total_bytes: 16384 * MIB,
+          },
+          gpuInfo: {
+            available: true,
+            gpus: [
+              {
+                name: 'NVIDIA GeForce RTX 4060',
+                memory_total_bytes: 8192 * MIB,
+                memory_free_bytes: 600 * MIB,
+                memory_used_bytes: 7592 * MIB,
+              },
+            ],
+            max_vram_total_bytes: 8192 * MIB,
+            max_vram_free_bytes: 600 * MIB,
+            error: null,
+          },
+        },
+      });
+      const lowFreeCheck = lowFreeReport.checks.find((c) => c.name === 'Host Resources');
+      expect(lowFreeCheck?.pass).toBe(true);
+      expect(lowFreeCheck?.level).toBe('warn');
+      expect(lowFreeCheck?.warnings?.map((w) => w.code)).toEqual(['GPU_VRAM_FREE_LOW']);
+    });
+
+    it('does not crash doctor --local when embedder config throws EmbeddingConfigurationError', async () => {
+      process.env.BRAIN_EMBED = 'vendor';
+      process.env.BRAIN_VENDOR = 'anthropic';
+
+      const report = await runDoctor({
+        mode: 'local',
+        db: getDb(),
+        ai: false,
+        quiet: true,
+        resourceProbes: {
+          runtimeMode: 'local-only',
+          envSource: 'process environment',
+          hostMemory: {
+            limit_bytes: 16384 * MIB,
+            limit_source: 'host_total',
+            is_container_limit: false,
+            mem_available_bytes: 12000 * MIB,
+            host_total_bytes: 16384 * MIB,
+          },
+        },
+      });
+
+      expect(report.allPassing).toBe(false);
+      const storeMeta = report.checks.find((c) => c.name === 'Store Meta Consistency');
+      expect(storeMeta?.pass).toBe(false);
+      const hostRes = report.checks.find((c) => c.name === 'Host Resources');
+      expect(hostRes?.pass).toBe(true);
+      expect(hostRes?.message).toContain('tier=vendor');
+      expect(hostRes?.message).toContain('host view, service not running');
     });
   });
 });

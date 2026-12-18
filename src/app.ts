@@ -10,6 +10,7 @@ import { getCorrelationId, requestTracing } from './middleware/tracing';
 import { createRateLimiter } from './middleware/rateLimiter';
 import { apiKeyAuth, hashApiKey, setDashboardSessionCookie } from './middleware/auth';
 import { countStoreRecords, inspectDatabaseHealth, inspectSchemaAlignment } from './lib/storeDiagnostics';
+import { getServiceResourceDiagnostics, resolveSafeEmbedderIdentity } from './lib/hostResources';
 import { captureObservations, getObservation, listObservations } from './memory/observationStore';
 import {
   captureTrajectories,
@@ -58,6 +59,7 @@ import {
   updateAction,
 } from './memory/actionStore';
 import { verifyOrCreateStoreMeta } from './learning/storeMeta';
+import { resolveEmbedderRecipe } from './learning/embedding';
 import { hybridSearch, MAX_TOKEN_BUDGET } from './learning/search';
 import {
   drainEmbedQueue,
@@ -152,12 +154,28 @@ export function createApp(): express.Application {
     const status =
       dbStatus === 'ok' && verification.match ? 'ok' : 'degraded';
 
+    let resourceWarningsCount = 0;
+    try {
+      const { embed_tier, embed_model } =
+        dbStatus === 'ok'
+          ? {
+              embed_tier: verification.recipe.embed_tier,
+              embed_model: verification.recipe.embed_model,
+            }
+          : resolveSafeEmbedderIdentity(resolveEmbedderRecipe);
+      resourceWarningsCount = getServiceResourceDiagnostics(embed_tier, embed_model).warnings.length;
+    } catch {
+      // Resource checks must never affect /health status or HTTP 200.
+      resourceWarningsCount = 0;
+    }
+
     res.json({
       status,
       version: getAppVersion(),
       db: dbStatus,
       qdrant: qdrantStatus,
       embed_queue_pending: pendingEmbedCount,
+      resource_warnings: resourceWarningsCount,
       store_meta: {
         match: Boolean(verification.match),
         embed_tier: verification.recipe?.embed_tier ?? 'none',
@@ -1636,6 +1654,12 @@ export function createApp(): express.Application {
       auto_consolidate: describeAutoConsolidateConfig(),
       circuit_breakers: getBreakerStatus(),
     });
+  });
+
+  // Authenticated host/container memory and embedder budget diagnostics (D26).
+  app.get('/diagnostics/resources', (_req: Request, res: Response) => {
+    const { embed_tier, embed_model } = resolveSafeEmbedderIdentity(resolveEmbedderRecipe);
+    res.json(getServiceResourceDiagnostics(embed_tier, embed_model));
   });
 
   app.get('/failure-patterns', (req: Request, res: Response) => {

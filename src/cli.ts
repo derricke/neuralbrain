@@ -21,6 +21,7 @@ import { findRepoRoot, resolveCanonicalProjectId, writeBrainRc } from './lib/pro
 import { parseDurationMs, parseTimestampMs } from './lib/recurrence';
 import { normalizeProjectId } from './lib/scope';
 import { formatVersionSummary, getInstallInfo, readPackageVersion } from './lib/version';
+import { hasDockerCompose } from './lib/hostResources';
 import {
   formatCliConsolidateReport,
   parseConsolidateArgs,
@@ -411,11 +412,6 @@ export function parseInstallArgs(argv: string[]): InstallCliOptions {
   }
 
   return opts;
-}
-
-function hasDockerCompose(): boolean {
-  const res = spawnSync('docker', ['compose', 'version'], { stdio: 'ignore' });
-  return res.status === 0;
 }
 
 function runCompose(
