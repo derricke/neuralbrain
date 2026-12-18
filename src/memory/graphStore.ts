@@ -3,6 +3,7 @@ import { getDb } from '../lib/db';
 import { emitBrainEvent } from '../lib/eventBus';
 import { redactOptional, redactSecrets } from '../lib/redactSecrets';
 import {
+  buildExportScopeSql,
   buildHierarchicalScopeSql,
   classifyMatchTier,
   MatchTier,
@@ -1576,4 +1577,114 @@ export function getKnowledgeGraph(options: KnowledgeGraphOptions = {}): Knowledg
       edgeCount: edges.length,
     },
   };
+}
+
+const EXPORT_ENTITIES_PAGE_SIZE = 500;
+
+export interface ExportEntitiesOptions {
+  projectId?: string;
+  includeAncestors?: boolean;
+  includeChildren?: boolean;
+  includeGlobal?: boolean;
+  pageSize?: number;
+}
+
+/**
+ * Cursor-paged read-only export of persistent entities. Never uses the
+ * limit-clamped `listEntities` helper and omits the `embedding` BLOB column via
+ * `ENTITY_COLUMNS`.
+ */
+export function exportAllEntities(options?: ExportEntitiesOptions): EntityRecord[] {
+  const db = getDb();
+  const pageSize = clampLimit(options?.pageSize, EXPORT_ENTITIES_PAGE_SIZE, 2000);
+
+  const baseConditions: string[] = [];
+  const baseParams: unknown[] = [];
+
+  const scopeSql = buildExportScopeSql({
+    projectId: options?.projectId,
+    includeAncestors: options?.includeAncestors ?? false,
+    includeChildren: options?.includeChildren ?? false,
+    includeGlobal: options?.includeGlobal ?? false,
+  });
+  if (scopeSql.clause) {
+    baseConditions.push(scopeSql.clause);
+    baseParams.push(...scopeSql.params);
+  }
+
+  const results: EntityRecord[] = [];
+  let lastRowId = 0;
+
+  while (true) {
+    const conditions = [...baseConditions, 'rowid > ?'];
+    const params = [...baseParams, lastRowId, pageSize];
+    const rows = db
+      .prepare(
+        `
+        SELECT rowid AS _export_rowid, ${ENTITY_COLUMNS}
+        FROM entities
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY rowid ASC
+        LIMIT ?
+        `
+      )
+      .all(...params) as Array<EntityRecord & { _export_rowid: number }>;
+
+    if (rows.length === 0) break;
+    lastRowId = Number(rows[rows.length - 1]._export_rowid);
+
+    for (const row of rows) {
+      const { _export_rowid: _ignored, ...record } = row;
+      results.push(record);
+    }
+
+    if (rows.length < pageSize) break;
+  }
+
+  return results;
+}
+
+/**
+ * Cursor-paged read-only export of `entity_edges`, filtered strictly to rows
+ * where **both** `source_id` and `target_id` are present in `allowedEntityIds`.
+ * Prevents cross-project edge leakage and dangling endpoint references.
+ */
+export function exportAllEntityEdges(
+  allowedEntityIds: ReadonlySet<string>,
+  options?: { pageSize?: number }
+): EntityEdgeRecord[] {
+  if (allowedEntityIds.size === 0) return [];
+
+  const db = getDb();
+  const pageSize = clampLimit(options?.pageSize, EXPORT_ENTITIES_PAGE_SIZE, 2000);
+  const results: EntityEdgeRecord[] = [];
+  let lastRowId = 0;
+
+  while (true) {
+    const rows = db
+      .prepare(
+        `
+        SELECT rowid AS _export_rowid, id, source_type, source_id, target_type, target_id, relation, metadata_json, created_at
+        FROM entity_edges
+        WHERE rowid > ?
+        ORDER BY rowid ASC
+        LIMIT ?
+        `
+      )
+      .all(lastRowId, pageSize) as Array<EntityEdgeRecord & { _export_rowid: number }>;
+
+    if (rows.length === 0) break;
+    lastRowId = Number(rows[rows.length - 1]._export_rowid);
+
+    for (const row of rows) {
+      if (allowedEntityIds.has(row.source_id) && allowedEntityIds.has(row.target_id)) {
+        const { _export_rowid: _ignored, ...edge } = row;
+        results.push(edge);
+      }
+    }
+
+    if (rows.length < pageSize) break;
+  }
+
+  return results;
 }

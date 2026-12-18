@@ -4,6 +4,7 @@ import { emitBrainEvent } from '../lib/eventBus';
 import { redactOptional, redactSecrets } from '../lib/redactSecrets';
 import { computeNextOccurrence, normalizeUtcIso, validateRecurrence } from '../lib/recurrence';
 import {
+  buildExportScopeSql,
   buildHierarchicalScopeSql,
   classifyMatchTier,
   MatchTier,
@@ -11,7 +12,7 @@ import {
   ScopeValue,
 } from '../lib/scope';
 import { transaction } from '../lib/sqlite';
-import { optionalString } from '../lib/validation';
+import { clampLimit, optionalString } from '../lib/validation';
 import { enqueueForEmbedding } from './embedQueueStore';
 
 export type ActionStatus = 'ready' | 'blocked' | 'in_progress' | 'done' | 'dismissed';
@@ -871,4 +872,69 @@ export function ackReminders(
   })();
 
   return { updated, reminded_at: remindedAtIso };
+}
+
+const EXPORT_ACTIONS_PAGE_SIZE = 500;
+
+export interface ExportActionsOptions {
+  projectId?: string;
+  includeAncestors?: boolean;
+  includeChildren?: boolean;
+  includeGlobal?: boolean;
+  pageSize?: number;
+}
+
+/**
+ * Cursor-paged read-only export of all matching actions. Never uses the
+ * limit-clamped `listActions` helper and omits the `embedding` BLOB column via
+ * `ACTION_COLUMNS`.
+ */
+export function exportAllActions(options?: ExportActionsOptions): ActionRecord[] {
+  const db = getDb();
+  const pageSize = clampLimit(options?.pageSize, EXPORT_ACTIONS_PAGE_SIZE, 2000);
+
+  const baseConditions: string[] = [];
+  const baseParams: unknown[] = [];
+
+  const scopeSql = buildExportScopeSql({
+    projectId: options?.projectId,
+    includeAncestors: options?.includeAncestors ?? false,
+    includeChildren: options?.includeChildren ?? false,
+    includeGlobal: options?.includeGlobal ?? false,
+  });
+  if (scopeSql.clause) {
+    baseConditions.push(scopeSql.clause);
+    baseParams.push(...scopeSql.params);
+  }
+
+  const results: ActionRecord[] = [];
+  let lastRowId = 0;
+
+  while (true) {
+    const conditions = [...baseConditions, 'rowid > ?'];
+    const params = [...baseParams, lastRowId, pageSize];
+    const rows = db
+      .prepare(
+        `
+        SELECT rowid AS _export_rowid, ${ACTION_COLUMNS}
+        FROM actions
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY rowid ASC
+        LIMIT ?
+        `
+      )
+      .all(...params) as Array<ActionRecord & { _export_rowid: number }>;
+
+    if (rows.length === 0) break;
+    lastRowId = Number(rows[rows.length - 1]._export_rowid);
+
+    for (const row of rows) {
+      const { _export_rowid: _ignored, ...record } = row;
+      results.push(record);
+    }
+
+    if (rows.length < pageSize) break;
+  }
+
+  return results;
 }

@@ -3,7 +3,8 @@ import crypto from 'crypto';
 import { getDb, isDatabaseUnavailableError } from './lib/db';
 import { logger } from './lib/logger';
 import { parseDurationMs } from './lib/recurrence';
-import { optionalString, parseBoundedLimit } from './lib/validation';
+import { optionalString, parseBoundedLimit, parseOptionalBoolQuery } from './lib/validation';
+export { parseOptionalBoolQuery };
 import { getAppVersion } from './lib/version';
 import { getCorrelationId, requestTracing } from './middleware/tracing';
 import { createRateLimiter } from './middleware/rateLimiter';
@@ -78,6 +79,7 @@ import { getBreakerStatus } from './ai/circuitBreaker';
 import { memoriesRouter } from './routes/memories';
 import { learningRouter } from './routes/learning';
 import { dashboardRouter } from './routes/dashboard';
+import { maintenanceRouter } from './routes/maintenance';
 import { mcpRouter } from './routes/mcp';
 
 const SUMMARY_PUBLIC_COLUMNS =
@@ -88,17 +90,6 @@ function parseBoundedOffset(raw: unknown, defaultOffset = 0): number {
   const parsed = parseInt(String(raw), 10);
   if (!Number.isFinite(parsed) || parsed < 0) return defaultOffset;
   return parsed;
-}
-
-export function parseOptionalBoolQuery(raw: unknown): boolean | undefined {
-  if (raw === true) return true;
-  if (raw === false) return false;
-  if (typeof raw === 'string') {
-    const norm = raw.trim().toLowerCase();
-    if (norm === 'true' || norm === '1') return true;
-    if (norm === 'false' || norm === '0') return false;
-  }
-  return undefined;
 }
 
 export function createApp(): express.Application {
@@ -1296,6 +1287,8 @@ export function createApp(): express.Application {
   // -------------------------------------------------------------------------
   // Operations & Maintenance
   // -------------------------------------------------------------------------
+  app.use('/maintenance', maintenanceRouter);
+
   app.post('/maintenance/cleanup', (_req: Request, res: Response) => {
     const result = runCleanup();
     res.json(result);

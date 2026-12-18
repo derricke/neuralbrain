@@ -74,6 +74,10 @@ export function normalizePathForRateLimit(path: string): string {
   if (/^\/maintenance\/api-keys\/[^/]+$/.test(path)) {
     return '/maintenance/api-keys/:id';
   }
+  // Normalize /maintenance/backups/<name> -> /maintenance/backups/:name
+  if (/^\/maintenance\/backups\/[^/]+$/.test(path)) {
+    return '/maintenance/backups/:name';
+  }
   return path;
 }
 

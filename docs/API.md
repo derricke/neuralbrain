@@ -591,6 +591,71 @@ manually created edges). Never mutates raw `input` or `output` (Rules 2 & 6).
 
 Renames a `project_id` across SQLite tables (`observations`, `observations_archive`, `trajectories`, `trajectory_archive`, `notes`, `failure_patterns`, `sessions`, `actions`, `summaries`, `entities`, `consolidation_leases`) and updates `project_id` / `project_ancestors` payloads in Qdrant. Body: `{ "from_project_id": "...", "to_project_id": "..." }`.
 
+### `POST /maintenance/backup`
+
+Creates a corruption-safe atomic online SQLite snapshot inside `<dbDir>/backups/` (`path.dirname(path.resolve(getDbPath())) + '/backups'`, aligning automatically with Docker's `/app/data` bind mount).
+
+- **Authentication & CSRF**: Requires a verified API key identity (either `Authorization: Bearer <key>` or a signed `brain_session` cookie). Returns `403 FORBIDDEN` when `BRAIN_REQUIRE_API_KEY=0` leaves `req.apiKeyId` unset or during unkeyed `bootstrap-claim` / `dashboard-session` states. Also explicitly requires the `X-Requested-With` header for **all** callers (including Bearer API key clients; returns `403 CSRF_REJECTED` if omitted).
+- **Atomicity & Safety**: Creates `<dbDir>/backups` with `0700` permissions, sweeps orphan `*.db.tmp*` files left by prior crashes, verifies free disk space (`507 INSUFFICIENT_DISK_SPACE` if low), executes `VACUUM INTO '<escapedTmp>'` synchronously on the single writer connection (brief WAL backpressure per Rule 3), sets `0600` file permissions, verifies `PRAGMA integrity_check` via a read-only handle, and atomically `rename()`s into `brain-YYYYMMDD-HHMMSS[-N].db`. Returns `400 MEMORY_DB_UNSUPPORTED` for `:memory:` databases and `409 BACKUP_IN_PROGRESS` on concurrent backup attempts. Note: raw SQLite snapshots are byte-for-byte database copies and therefore contain `api_keys` hashes.
+- **Retention**: Keeps the newest `BRAIN_BACKUP_KEEP` snapshots (default `7`, clamped to `1..365`) and prunes older snapshots. Emits a structured `backup_created` audit log entry.
+
+`201` →
+
+```json
+{
+  "name": "brain-20261218-041500.db",
+  "size_bytes": 245760,
+  "created_at": "2026-12-18T04:15:00.000Z",
+  "sha256": "...",
+  "pruned": [],
+  "retention_keep": 7
+}
+```
+
+### `GET /maintenance/backups`
+
+Lists available SQLite snapshots in `<dbDir>/backups/` sorted newest-first. Requires a verified API key identity (`403 FORBIDDEN` without one; `400` for `:memory:`).
+
+`200` → `{ "backups": [{ "name": "brain-20261218-041500.db", "size_bytes": 245760, "created_at": "..." }] }`
+
+### `GET /maintenance/backups/:name`
+
+Streams a verified SQLite backup file as `application/octet-stream` (`Content-Disposition: attachment`, `Cache-Control: no-store`).
+
+- Validates `:name` strictly against `^brain-\d{8}-\d{6}(-\d+)?\.db$` (`400 INVALID_BACKUP_NAME` on traversal or malformed names, `404 NOT_FOUND` if missing).
+- Requires a verified API key identity (Bearer key or signed `SameSite=Strict` `brain_session` cookie) and emits an explicit `backup_downloaded` audit log entry.
+
+### `GET /maintenance/export`
+
+Complete cursor-paged read-only export (no SQLite `list*` limit clamping, zero `embedding` BLOBs, and strictly excludes `api_keys`). Requires a verified API key identity (`403 FORBIDDEN` without one).
+
+Query parameters:
+- `format`: `'json'` (default) or `'markdown'` (`400 SCHEMA_INVALID` otherwise).
+- `project` (alias `project_id`): optional normalized project ID.
+  - **When `project` is supplied**: exports only that project (`includeGlobal: false`, `includeChildren: false`, `includeAncestors: false` by default, `onlyLatest: true` by default — excluding `global`, `unknown`, children, and siblings).
+  - **When `project` is omitted**: exports **all scopes** (`project`, `global`, and `unknown`).
+- `include_ancestors`: optional boolean (default `false`); applies only when `project` is supplied (ignored when `project` is omitted) to also include ancestor project records.
+- `include_superseded`: optional boolean (default `false`); when `true`, includes historical `is_latest = 0` versions of notes and summaries.
+
+JSON payload includes `notes` (with `concepts` and `files`), flat `note_concepts` and `note_files`, `actions`, `entities`, `entity_edges` (filtered strictly to edges where **both** `source_id` and `target_id` are in the exported entity set), `sessions`, `trajectories`, `summaries` (with `claims` and `sources`), and `failure_patterns`. High-volume raw `observations`, `dead_letters`, `embedding` BLOBs, and `api_keys` are excluded.
+
+### `neuralbrain restore` CLI (Offline Only)
+
+Restoring a SQLite backup is strictly an offline CLI operation (`src/scripts/restore.ts`) to preserve Rule 2's single-writer WAL invariant:
+
+```bash
+neuralbrain stop
+neuralbrain restore ~/.neuralbrain/data/backups/brain-20261218-041500.db [--target <db-path>]
+neuralbrain start
+curl -X POST http://127.0.0.1:3737/maintenance/reembed -H "Authorization: Bearer $BRAIN_API_KEY"
+```
+
+- Resolves the target database from `--target`, `DATABASE_URL`, `BRAIN_DATA_DIR/brain.db`, or `~/.neuralbrain/data/brain.db`.
+- Refuses to run if the service is active (checks host PID file, `/health`, and Docker Compose container state in `docker` / `qdrant-docker` modes). Never opens the live `brain.db`.
+- Opens `<backup-path>` read-only to verify `PRAGMA integrity_check` and warns cleanly if `store_meta.schema_version` is newer than supported.
+- Moves `brain.db`, `brain.db-wal`, and `brain.db-shm` (whichever exist) together under a unique timestamped `brain.db.pre-restore-<ts>` suffix before copying, re-verifying, and atomically renaming the backup into place.
+- Restored `api_keys` replace previous live keys and invalidate existing dashboard browser sessions via key-version mismatch (`src/middleware/auth.ts`).
+
 ### `neuralbrain hygiene check` CLI
 
 Read-only host-side missing-file check (`src/cli.ts`, HTTP-only — never opens SQLite directly):

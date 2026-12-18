@@ -34,7 +34,7 @@ Each of those became a rule here.
    - `notes`: facts, decisions, patterns, bugs, workflows, preferences and lessons. Written on purpose, edited by supersede, never auto-deleted.
 6. **Derived records are extra.** A summary is a new row that cites its sources. It never changes the rows it came from, and you can delete every summary without breaking anything.
 
-One more: **only the service opens the database for writing.** Not a script, not a test, not me with `sqlite3`. A direct write skips the embed queue, so the row lands in SQLite but never in Qdrant and silently drops out of search. It also skips failure-pattern counting, dead-letter routing and tracing. Repairs go through `POST /maintenance/*`, the dashboard or the CLI. Read-only inspection (`?mode=ro`) is fine when the service is stopped.
+One more: **only the service opens the database for writing.** Not a script, not a test, not me with `sqlite3`. A direct write skips the embed queue, so the row lands in SQLite but never in Qdrant and silently drops out of search. It also skips failure-pattern counting, dead-letter routing and tracing. Repairs go through `POST /maintenance/*`, the dashboard or the CLI. Read-only inspection (`?mode=ro`) and offline restore (`neuralbrain restore` while the service is stopped) are the only exceptions.
 
 ## How it fits together
 
@@ -145,6 +145,7 @@ neuralbrain doctor         # health checks via the running service (--ai adds th
 neuralbrain consolidate    # run session consolidation (--provider vendor|remote|claude|gemini|codex)
 neuralbrain install-agent  # wire up your agents
 neuralbrain init           # write .brainrc here: one project_id for this folder and below
+neuralbrain restore <path> # offline SQLite restore (service must be stopped)
 neuralbrain mcp            # run the stdio MCP server
 neuralbrain -v             # show CLI version (--version, version)
 ```
@@ -292,7 +293,7 @@ It builds a new collection and swaps an alias when it's done, so search never se
 4. **Observations**: raw trajectories, observations, summaries with links to their sources, and session replay.
 5. **Graph**: notes, concepts, files, sessions, actions and summaries as a graph.
 6. **Search & Inject**: run a search and see the dense, BM25 and fused scores; preview what `/inject` would send.
-7. **System & AI**: failure patterns, dead letters, and the AI conformance tests.
+7. **System & AI**: online SQLite backups, full JSON/Markdown exports, offline CLI restore instructions, failure patterns, dead letters, and the AI conformance tests.
 
 It doesn't use `innerHTML` or `localStorage`, and it runs under a strict CSP. Login is an `HttpOnly` cookie tied to the current API key, so rotating or revoking the key logs out every browser session.
 

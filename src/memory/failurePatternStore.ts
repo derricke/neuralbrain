@@ -3,12 +3,14 @@ import { getDb } from '../lib/db';
 import { logger } from '../lib/logger';
 import { redactSecrets } from '../lib/redactSecrets';
 import {
+  buildExportScopeSql,
   buildHierarchicalScopeSql,
   classifyMatchTier,
   MatchTier,
   resolveScope,
 } from '../lib/scope';
 import { transaction } from '../lib/sqlite';
+import { clampLimit } from '../lib/validation';
 
 export type FailureScope = 'project' | 'global' | 'unknown';
 
@@ -361,4 +363,69 @@ export function formatCriticalWarnings(
     .join('\n');
 
   return `CRITICAL WARNINGS (Learn from past failures in this project):\n${patternsText}`;
+}
+
+const EXPORT_FAILURE_PATTERNS_PAGE_SIZE = 500;
+const FAILURE_PATTERN_EXPORT_COLUMNS =
+  'id, scope, project_id, user_id, agent_id, session_id, task_type, error_text, count, first_seen_at, last_seen_at';
+
+export interface ExportFailurePatternsOptions {
+  projectId?: string;
+  includeAncestors?: boolean;
+  includeChildren?: boolean;
+  includeGlobal?: boolean;
+  pageSize?: number;
+}
+
+/**
+ * Cursor-paged read-only export of all matching failure patterns.
+ */
+export function exportAllFailurePatterns(options?: ExportFailurePatternsOptions): FailurePattern[] {
+  const db = getDb();
+  const pageSize = clampLimit(options?.pageSize, EXPORT_FAILURE_PATTERNS_PAGE_SIZE, 2000);
+
+  const baseConditions: string[] = [];
+  const baseParams: unknown[] = [];
+
+  const scopeSql = buildExportScopeSql({
+    projectId: options?.projectId,
+    includeAncestors: options?.includeAncestors ?? false,
+    includeChildren: options?.includeChildren ?? false,
+    includeGlobal: options?.includeGlobal ?? false,
+  });
+  if (scopeSql.clause) {
+    baseConditions.push(scopeSql.clause);
+    baseParams.push(...scopeSql.params);
+  }
+
+  const results: FailurePattern[] = [];
+  let lastRowId = 0;
+
+  while (true) {
+    const conditions = [...baseConditions, 'rowid > ?'];
+    const params = [...baseParams, lastRowId, pageSize];
+    const rows = db
+      .prepare(
+        `
+        SELECT rowid AS _export_rowid, ${FAILURE_PATTERN_EXPORT_COLUMNS}
+        FROM failure_patterns
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY rowid ASC
+        LIMIT ?
+        `
+      )
+      .all(...params) as Array<FailurePattern & { _export_rowid: number }>;
+
+    if (rows.length === 0) break;
+    lastRowId = Number(rows[rows.length - 1]._export_rowid);
+
+    for (const row of rows) {
+      const { _export_rowid: _ignored, ...record } = row;
+      results.push(record);
+    }
+
+    if (rows.length < pageSize) break;
+  }
+
+  return results;
 }

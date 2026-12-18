@@ -1368,6 +1368,7 @@ export const dashboardJs = `
       renderFailurePatternsTable();
       renderDeadLettersSection();
       loadEmbedQueueInspector();
+      loadBackupsList();
     }
   }
 
@@ -1384,6 +1385,7 @@ export const dashboardJs = `
       renderFailurePatternsTable();
       renderDeadLettersSection();
       loadEmbedQueueInspector();
+      loadBackupsList();
     }
   }
 
@@ -5162,6 +5164,197 @@ export const dashboardJs = `
     const btnClearFp = document.getElementById('btnClearFailurePatterns');
     if (btnClearFp) {
       btnClearFp.addEventListener('click', () => handlePruneFailurePatterns(true));
+    }
+    const btnCreateBackup = document.getElementById('btnCreateBackup');
+    if (btnCreateBackup) {
+      btnCreateBackup.addEventListener('click', handleCreateBackup);
+    }
+    const btnRefreshBackups = document.getElementById('btnRefreshBackups');
+    if (btnRefreshBackups) {
+      btnRefreshBackups.addEventListener('click', () => loadBackupsList());
+    }
+    const btnExportJson = document.getElementById('btnExportJson');
+    if (btnExportJson) {
+      btnExportJson.addEventListener('click', () => handleDownloadExport('json'));
+    }
+    const btnExportMarkdown = document.getElementById('btnExportMarkdown');
+    if (btnExportMarkdown) {
+      btnExportMarkdown.addEventListener('click', () => handleDownloadExport('markdown'));
+    }
+  }
+
+  function formatBytesCompact(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return '0 B';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / (1024 * 1024)).toFixed(2) + ' MB';
+  }
+
+  function renderBackupsTable(backups, errorMessage) {
+    const container = document.getElementById('backupsListContainer');
+    if (!container) return;
+
+    if (errorMessage) {
+      container.replaceChildren(
+        el('div', { className: 'text-muted', style: { padding: '16px', textAlign: 'center' } }, errorMessage)
+      );
+      return;
+    }
+
+    if (!Array.isArray(backups) || backups.length === 0) {
+      container.replaceChildren(
+        el('div', { className: 'text-muted', style: { padding: '16px', textAlign: 'center' } },
+          'No backup snapshots yet. Select Create Backup to write a verified SQLite snapshot.'
+        )
+      );
+      return;
+    }
+
+    const tbody = el('tbody', {},
+      ...backups.map((item) => {
+        const downloadUrl = '/maintenance/backups/' + encodeURIComponent(item.name);
+        const downloadLink = el('a', {
+          className: 'btn',
+          href: downloadUrl,
+          download: item.name
+        }, 'Download');
+        return el('tr', {},
+          el('td', { className: 'table-cell-nowrap' },
+            el('code', {}, item.name)
+          ),
+          el('td', { className: 'table-cell-nowrap' }, formatBytesCompact(item.size_bytes)),
+          el('td', { className: 'table-cell-nowrap' }, formatDate(item.created_at)),
+          el('td', { className: 'table-cell-nowrap' }, downloadLink)
+        );
+      })
+    );
+
+    const table = el('table', { className: 'data-table' },
+      el('thead', {},
+        el('tr', {},
+          el('th', {}, 'Snapshot File'),
+          el('th', {}, 'Size'),
+          el('th', {}, 'Created (UTC)'),
+          el('th', {}, 'Action')
+        )
+      ),
+      tbody
+    );
+    container.replaceChildren(table);
+  }
+
+  async function loadBackupsList() {
+    const container = document.getElementById('backupsListContainer');
+    if (!container) return;
+    try {
+      const resp = await apiFetch('/maintenance/backups');
+      if (resp.status === 403) {
+        renderBackupsTable([], 'Verified API key or authenticated dashboard session required to list and create backups.');
+        return;
+      }
+      if (!resp.ok) {
+        let detail = 'HTTP ' + resp.status;
+        try {
+          const errData = await resp.json();
+          if (errData && errData.error && errData.error.message) detail = errData.error.message;
+        } catch {
+          // keep HTTP status detail
+        }
+        renderBackupsTable([], 'Could not load backups: ' + detail);
+        return;
+      }
+      const data = await resp.json();
+      renderBackupsTable(Array.isArray(data.backups) ? data.backups : [], null);
+    } catch (err) {
+      renderBackupsTable([], 'Could not load backups: ' + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  async function handleCreateBackup() {
+    const btn = document.getElementById('btnCreateBackup');
+    if (btn) {
+      btn.disabled = true;
+      setButtonLabel(btn, 'Creating Backup...');
+    }
+    try {
+      const resp = await apiFetch('/maintenance/backup', {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        maxRetries: 0
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        const msg = (data && data.error && data.error.message) ? data.error.message : ('Backup failed: HTTP ' + resp.status);
+        throw new Error(msg);
+      }
+      showToast('Backup created: ' + data.name + ' (' + formatBytesCompact(data.size_bytes) + ')', 'emerald');
+      await loadBackupsList();
+    } catch (err) {
+      showToast('Backup error: ' + (err && err.message ? err.message : String(err)), 'rose');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        setButtonLabel(btn, 'Create Backup');
+      }
+    }
+  }
+
+  async function handleDownloadExport(format) {
+    const btn = document.getElementById(format === 'markdown' ? 'btnExportMarkdown' : 'btnExportJson');
+    const projectInput = document.getElementById('exportProjectInput');
+    const checkAncestors = document.getElementById('exportCheckAncestors');
+    const checkSuperseded = document.getElementById('exportCheckSuperseded');
+
+    const params = new URLSearchParams({ format: format });
+    const projectVal = projectInput ? projectInput.value.trim() : '';
+    if (projectVal) {
+      params.set('project', projectVal);
+    }
+    if (checkAncestors && checkAncestors.checked) {
+      params.set('include_ancestors', 'true');
+    }
+    if (checkSuperseded && checkSuperseded.checked) {
+      params.set('include_superseded', 'true');
+    }
+
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await apiFetch('/maintenance/export?' + params.toString(), { maxRetries: 0 });
+      if (!resp.ok) {
+        let msg = 'Export failed: HTTP ' + resp.status;
+        try {
+          const errData = await resp.json();
+          if (errData && errData.error && errData.error.message) msg = errData.error.message;
+        } catch {
+          // keep HTTP status detail
+        }
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const disposition = resp.headers.get('content-disposition') || '';
+      const marker = 'filename=';
+      const markerIdx = disposition.indexOf(marker);
+      let filename = 'neuralbrain-export.' + (format === 'markdown' ? 'md' : 'json');
+      if (markerIdx !== -1) {
+        const rest = disposition.slice(markerIdx + marker.length).trim();
+        const extracted = rest.split(';')[0].split('"').join('').trim();
+        if (extracted) filename = extracted;
+      }
+
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      showToast('Export downloaded: ' + filename, 'emerald');
+    } catch (err) {
+      showToast('Export error: ' + (err && err.message ? err.message : String(err)), 'rose');
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 

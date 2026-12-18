@@ -99,7 +99,7 @@ export interface InitializeAgentClientHomeResult {
   createdEnv: boolean;
 }
 
-const COMPOSE_PROJECT_NAME = 'neuralbrain';
+export const COMPOSE_PROJECT_NAME = 'neuralbrain';
 
 function getPackageRoot(): string {
   return path.resolve(__dirname, '..');
@@ -109,7 +109,7 @@ function getModeFilePath(homeDir?: string): string {
   return path.join(getBrainHomeDir(homeDir), 'mode');
 }
 
-function getPidFilePath(homeDir?: string): string {
+export function getPidFilePath(homeDir?: string): string {
   return path.join(getBrainHomeDir(homeDir), 'brain.pid');
 }
 
@@ -439,7 +439,7 @@ function runCompose(
   return res.status ?? 1;
 }
 
-function isPidAlive(pid: number): boolean {
+export function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -508,7 +508,7 @@ function stopHostDaemon(): boolean {
   }
 }
 
-function isHttpsEnabled(): boolean {
+export function isHttpsEnabled(): boolean {
   return (
     process.env.BRAIN_HTTPS === '1' ||
     process.env.BRAIN_HTTPS === 'true' ||
@@ -516,7 +516,7 @@ function isHttpsEnabled(): boolean {
   );
 }
 
-async function checkHealth(
+export async function checkHealth(
   port: number,
   useHttps: boolean
 ): Promise<{ ok: boolean; status: number } | null> {
@@ -2234,6 +2234,8 @@ Commands:
     --project <id>  Check notes for exact project_id (defaults to .brainrc / git root)
     --json          Print machine-readable JSON output
   rename-project  Rename a project_id across SQLite and Qdrant (<from> <to>)
+  restore <path>  Offline SQLite restore (service must be stopped first)
+    --target <path> Override target brain.db path
   dashboard       Serve the Operator Dashboard locally, proxying to a local or remote Brain
     --target <url>  Upstream Brain URL (default: BRAIN_API_URL or http://127.0.0.1:3737)
     --host <addr>   Bind address (default: 127.0.0.1; use 0.0.0.0 for Windows/WSL/LAN)
@@ -2356,6 +2358,12 @@ async function main(): Promise<void> {
       console.warn(`Warning: Qdrant payload update failed: ${data.qdrant_error}`);
     }
     return;
+  }
+  if (sub === 'restore') {
+    loadBrainEnv();
+    const restorePath = path.join(getPackageRoot(), 'dist', 'scripts', 'restore.js');
+    const res = spawnSync(process.execPath, [restorePath, ...args.slice(1)], { stdio: 'inherit' });
+    process.exit(res.status ?? 0);
   }
   if (sub === 'dashboard') {
     loadBrainEnv();

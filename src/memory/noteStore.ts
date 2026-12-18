@@ -3,6 +3,7 @@ import { getDb } from '../lib/db';
 import { emitBrainEvent } from '../lib/eventBus';
 import { normalizeUtcIso, parseTimestampMs } from '../lib/recurrence';
 import {
+  buildExportScopeSql,
   buildHierarchicalScopeSql,
   classifyMatchTier,
   MatchTier,
@@ -678,4 +679,79 @@ export function retireNote(
     // Never disrupt note retirement
   }
   return updated;
+}
+
+const EXPORT_NOTES_PAGE_SIZE = 500;
+
+export interface ExportNotesOptions {
+  projectId?: string;
+  includeAncestors?: boolean;
+  includeChildren?: boolean;
+  includeGlobal?: boolean;
+  onlyLatest?: boolean;
+  pageSize?: number;
+}
+
+/**
+ * Cursor-paged read-only export of curated notes with `concepts` and `files`
+ * attached. Never uses the limit-clamped `listNotes` helper and omits the
+ * `embedding` BLOB column via `NOTE_COLUMNS`.
+ */
+export function exportAllNotes(options?: ExportNotesOptions): NoteWithRelations[] {
+  const db = getDb();
+  const pageSize = clampLimit(options?.pageSize, EXPORT_NOTES_PAGE_SIZE, 2000);
+  const onlyLatest = options?.onlyLatest ?? true;
+
+  const baseConditions: string[] = [];
+  const baseParams: unknown[] = [];
+
+  if (onlyLatest) {
+    baseConditions.push('n.is_latest = 1');
+  }
+
+  const scopeSql = buildExportScopeSql({
+    tableAlias: 'n',
+    projectId: options?.projectId,
+    includeAncestors: options?.includeAncestors ?? false,
+    includeChildren: options?.includeChildren ?? false,
+    includeGlobal: options?.includeGlobal ?? false,
+  });
+  if (scopeSql.clause) {
+    baseConditions.push(scopeSql.clause);
+    baseParams.push(...scopeSql.params);
+  }
+
+  const results: NoteWithRelations[] = [];
+  let lastRowId = 0;
+
+  while (true) {
+    const conditions = [...baseConditions, 'n.rowid > ?'];
+    const params = [...baseParams, lastRowId, pageSize];
+    const rows = db
+      .prepare(
+        `
+        SELECT n.rowid AS _export_rowid, ${NOTE_COLUMNS_ALIASED}
+        FROM notes n
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY n.rowid ASC
+        LIMIT ?
+        `
+      )
+      .all(...params) as Array<NoteRecord & { _export_rowid: number }>;
+
+    if (rows.length === 0) break;
+    lastRowId = Number(rows[rows.length - 1]._export_rowid);
+
+    const cleaned: NoteRecord[] = rows.map(({ _export_rowid: _ignored, ...rest }) => rest);
+    const enriched = attachNoteRelations(cleaned, db, scopeSql.normalizedProjectId);
+    for (const item of enriched) {
+      // Export records represent stored state without query-time match_tier noise
+      const { match_tier: _tier, ...record } = item;
+      results.push(record);
+    }
+
+    if (rows.length < pageSize) break;
+  }
+
+  return results;
 }

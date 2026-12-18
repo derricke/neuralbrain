@@ -317,3 +317,48 @@ export function buildHierarchicalScopeSql(options: HierarchicalScopeSqlOptions):
     normalizedProjectId,
   };
 }
+
+export interface ExportScopeOptions {
+  tableAlias?: string;
+  projectId?: string | null;
+  includeAncestors?: boolean;
+  includeChildren?: boolean;
+  includeGlobal?: boolean;
+}
+
+/**
+ * Scope filter for read-only exports (`GET /maintenance/export`).
+ *
+ * Unlike interactive search/list helpers (which default to inheriting ancestors
+ * and global records), an export scoped to `project=<id>` explicitly defaults to
+ * `includeAncestors: false`, `includeChildren: false`, `includeGlobal: false` so
+ * project exports never leak global, unknown, child, or sibling records unless
+ * opted in. When `projectId` is omitted, no scope predicate is returned so the
+ * full store (`project`, `global`, and `unknown`) is exported.
+ */
+export function buildExportScopeSql(options?: ExportScopeOptions): {
+  clause: string | null;
+  params: unknown[];
+  normalizedProjectId: string | null;
+} {
+  const rawProjectId =
+    typeof options?.projectId === 'string' && options.projectId.trim() !== ''
+      ? options.projectId.trim()
+      : null;
+
+  if (!rawProjectId) {
+    return {
+      clause: null,
+      params: [],
+      normalizedProjectId: null,
+    };
+  }
+
+  return buildHierarchicalScopeSql({
+    tableAlias: options?.tableAlias,
+    projectId: rawProjectId,
+    includeAncestors: options?.includeAncestors ?? false,
+    includeChildren: options?.includeChildren ?? false,
+    includeGlobal: options?.includeGlobal ?? false,
+  });
+}

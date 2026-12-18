@@ -5,6 +5,7 @@ import { toIsoTimestamp } from '../lib/recurrence';
 import { redactSecrets } from '../lib/redactSecrets';
 import { clampLimit, optionalString } from '../lib/validation';
 import {
+  buildExportScopeSql,
   buildHierarchicalScopeSql,
   classifyMatchTier,
   getProjectAncestors,
@@ -1002,4 +1003,69 @@ export function getLatestSessionSummary(
   );
   const row = pickPreferredLatestSession(newestGlobalStmt, handoffGlobalStmt);
   return row ? { ...row, match_tier: 'global' } : null;
+}
+
+const EXPORT_SESSIONS_PAGE_SIZE = 500;
+const SESSION_EXPORT_COLUMNS =
+  'id, scope, project_id, user_id, agent_id, agent_name, cwd, status, started_at, ended_at, summary, files_touched_json, handoff_summary_id';
+
+export interface ExportSessionsOptions {
+  projectId?: string;
+  includeAncestors?: boolean;
+  includeChildren?: boolean;
+  includeGlobal?: boolean;
+  pageSize?: number;
+}
+
+/**
+ * Cursor-paged read-only export of all matching sessions.
+ */
+export function exportAllSessions(options?: ExportSessionsOptions): SessionRecord[] {
+  const db = getDb();
+  const pageSize = clampLimit(options?.pageSize, EXPORT_SESSIONS_PAGE_SIZE, 2000);
+
+  const baseConditions: string[] = [];
+  const baseParams: unknown[] = [];
+
+  const scopeSql = buildExportScopeSql({
+    projectId: options?.projectId,
+    includeAncestors: options?.includeAncestors ?? false,
+    includeChildren: options?.includeChildren ?? false,
+    includeGlobal: options?.includeGlobal ?? false,
+  });
+  if (scopeSql.clause) {
+    baseConditions.push(scopeSql.clause);
+    baseParams.push(...scopeSql.params);
+  }
+
+  const results: SessionRecord[] = [];
+  let lastRowId = 0;
+
+  while (true) {
+    const conditions = [...baseConditions, 'rowid > ?'];
+    const params = [...baseParams, lastRowId, pageSize];
+    const rows = db
+      .prepare(
+        `
+        SELECT rowid AS _export_rowid, ${SESSION_EXPORT_COLUMNS}
+        FROM sessions
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY rowid ASC
+        LIMIT ?
+        `
+      )
+      .all(...params) as Array<SessionRecord & { _export_rowid: number }>;
+
+    if (rows.length === 0) break;
+    lastRowId = Number(rows[rows.length - 1]._export_rowid);
+
+    for (const row of rows) {
+      const { _export_rowid: _ignored, ...record } = row;
+      results.push(record);
+    }
+
+    if (rows.length < pageSize) break;
+  }
+
+  return results;
 }

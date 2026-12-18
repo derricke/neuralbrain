@@ -61,3 +61,18 @@ export function parseBoundedLimit(raw: unknown, defaultLimit = 50, maxLimit = 20
   if (!Number.isFinite(parsed) || parsed <= 0) return defaultLimit;
   return Math.min(parsed, maxLimit);
 }
+
+/**
+ * Parses an optional boolean query or body parameter (`true`/`false`/`'true'`/`'false'`/`'1'`/`'0'`),
+ * returning `undefined` when omitted or unrecognized.
+ */
+export function parseOptionalBoolQuery(raw: unknown): boolean | undefined {
+  if (raw === true) return true;
+  if (raw === false) return false;
+  if (typeof raw === 'string') {
+    const norm = raw.trim().toLowerCase();
+    if (norm === 'true' || norm === '1') return true;
+    if (norm === 'false' || norm === '0') return false;
+  }
+  return undefined;
+}
