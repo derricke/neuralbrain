@@ -1,3 +1,4 @@
+import os from 'os';
 import fs from 'fs';
 import path from 'path';
 import { getDbPath, withIsolatedDb } from '../lib/db';
@@ -40,6 +41,11 @@ import {
 } from '../consolidation/fixtures';
 import { describeAiConfig } from '../ai/config';
 import { resolveApiKey, resolveApiUrl } from './installAgent';
+import {
+  GLOBAL_AGENT_TARGETS,
+  inspectAgentIntegrations,
+  type AgentInspectionReport,
+} from './agentInspector';
 
 export interface DoctorCheck {
   name: string;
@@ -93,6 +99,17 @@ export interface DoctorResourceProbes {
   envSource?: string;
 }
 
+export interface DoctorAgentsOption {
+  /** Override home directory inspected for global agent integrations (required under test). */
+  homeDir?: string;
+  /** Override repository/package root used for canonical hooks/skills/mcp comparison. */
+  brainRepoDir?: string;
+  /** Override expected API URL. */
+  apiUrl?: string;
+  /** Override expected API key. */
+  apiKey?: string;
+}
+
 export interface DoctorOptions {
   ai?: boolean;
   exitOnFinish?: boolean;
@@ -107,6 +124,13 @@ export interface DoctorOptions {
   db?: Database;
   /** Pure injectable probes for Host Resources checks (tests). */
   resourceProbes?: DoctorResourceProbes;
+  /**
+   * Read-only global coding-agent integration checks.
+   * Pass `false` to skip, or `{ homeDir }` to inspect an isolated directory (tests).
+   * Under test (`isTestRun()`), omitting `homeDir` when passing an object throws;
+   * omitting `agents` skips reading real `os.homedir()`.
+   */
+  agents?: DoctorAgentsOption | false;
   /** Suppress the printed report (tests). */
   quiet?: boolean;
 }
@@ -693,6 +717,55 @@ function isTestRun(): boolean {
   return process.env.NODE_ENV === 'test' || Boolean(process.env.JEST_WORKER_ID);
 }
 
+const AGENT_DISPLAY_NAMES = {
+  antigravity: 'Antigravity',
+  claude: 'Claude Code',
+  cursor: 'Cursor',
+} as const;
+
+function buildAgentDoctorChecks(report: AgentInspectionReport): DoctorCheck[] {
+  const checks: DoctorCheck[] = [];
+  for (const target of GLOBAL_AGENT_TARGETS) {
+    const entry = report.agents[target];
+    const name = `Agent: ${AGENT_DISPLAY_NAMES[target]}`;
+    if (entry.status === 'drifted') {
+      const reasons = entry.reasons.length > 0 ? ` (${entry.reasons.join(', ')})` : '';
+      const keyWarn = entry.apiKeyRemovalWarning
+        ? ' — WARNING: no BRAIN_API_KEY resolved; sync would remove existing key'
+        : '';
+      checks.push({
+        name,
+        pass: false,
+        message: `drifted${reasons}${keyWarn} — run: neuralbrain install-agent --sync`,
+      });
+    } else if (entry.status === 'not_installed') {
+      checks.push({ name, pass: true, message: 'not installed' });
+    } else if (entry.status === 'not_configured') {
+      checks.push({ name, pass: true, message: 'not configured' });
+    } else {
+      checks.push({ name, pass: true, message: 'ok' });
+    }
+  }
+
+  const rt = report.runtime;
+  if (rt.status === 'drifted') {
+    const reasons = rt.reasons.length > 0 ? ` (${rt.reasons.join(', ')})` : '';
+    checks.push({
+      name: 'Agent: Runtime',
+      pass: false,
+      message: `drifted${reasons} — run: neuralbrain install-agent --sync`,
+    });
+  } else {
+    checks.push({
+      name: 'Agent: Runtime',
+      pass: true,
+      message: rt.status === 'not_configured' ? 'not configured' : 'ok',
+    });
+  }
+
+  return checks;
+}
+
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
   const mode = options.mode ?? 'auto';
   // Mirrors db.ts refusing real database paths under test: a test must name the
@@ -701,6 +774,11 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   if (isTestRun() && mode !== 'local' && !options.apiUrl && !options.fetchFn) {
     throw new Error(
       "runDoctor() under test must pass mode: 'local' or an explicit apiUrl/fetchFn; refusing to probe a real service."
+    );
+  }
+  if (isTestRun() && options.agents !== undefined && options.agents !== false && !options.agents.homeDir) {
+    throw new Error(
+      'runDoctor() under test must pass agents: { homeDir } or agents: false; refusing to read real os.homedir().'
     );
   }
   const runAi = options.ai !== false;
@@ -741,6 +819,22 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     } finally {
       db?.close();
     }
+  }
+
+  // Read-only global coding-agent integration & drift checks.
+  // Under test, only inspect when an explicit homeDir is supplied.
+  const shouldCheckAgents =
+    options.agents !== false &&
+    (options.agents?.homeDir ? true : !isTestRun());
+  if (shouldCheckAgents) {
+    const agentOpts = options.agents && typeof options.agents === 'object' ? options.agents : {};
+    const agentReport = inspectAgentIntegrations({
+      homeDir: agentOpts.homeDir ?? os.homedir(),
+      brainRepoDir: agentOpts.brainRepoDir ?? packageRoot(),
+      apiUrl: agentOpts.apiUrl ?? options.apiUrl,
+      apiKey: agentOpts.apiKey ?? options.apiKey,
+    });
+    findings.checks.push(...buildAgentDoctorChecks(agentReport));
   }
 
   const { checks, aiDiagnostics, counts } = findings;

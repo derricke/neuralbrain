@@ -139,11 +139,11 @@ Install flags: `--mode`, `--agents-only`, `--api-url`, `--port`, `--https`, `--g
 neuralbrain start          # start whatever mode you installed
 neuralbrain stop
 neuralbrain restart        # stop, wait for the port to free, start (docker rebuilds the image)
-neuralbrain status         # BRAIN_HOME, mode, daemon PID, /health
+neuralbrain status         # BRAIN_HOME, mode, daemon PID, /health, global agent status
 neuralbrain logs
-neuralbrain doctor         # health checks via the running service (--ai adds the AI conformance tests)
+neuralbrain doctor         # health & read-only global agent drift checks (--ai adds AI conformance)
 neuralbrain consolidate    # run session consolidation (--provider vendor|remote|claude|gemini|codex)
-neuralbrain install-agent  # wire up your agents
+neuralbrain install-agent  # wire up your agents (--check / --sync for global drift)
 neuralbrain init           # write .brainrc here: one project_id for this folder and below
 neuralbrain restore <path> # offline SQLite restore (service must be stopped)
 neuralbrain mcp            # run the stdio MCP server
@@ -179,7 +179,7 @@ For vector search, start Qdrant (`npm run qdrant:start`) and leave `BRAIN_EMBED=
 
 ### API key
 
-If `BRAIN_API_KEY` is set, the service registers it on startup. Change it and restart, and the stored key is updated; re-run `install-agent` so your agents pick it up.
+If `BRAIN_API_KEY` is set, the service registers it on startup. Change it and restart, and the stored key is updated; run `neuralbrain install-agent --sync` (or re-run `install-agent`) so your agents pick it up.
 
 If it's not set, open the dashboard at <http://127.0.0.1:3737/dashboard> and click **Claim First API Key**. To make more keys:
 
@@ -213,7 +213,15 @@ npm run install-agent -- --target claude,antigravity
 
 # show what would change without writing anything
 npm run install-agent -- --dry-run
+
+# check global targets (Antigravity, Claude Code, Cursor + shared runtime) for drift (read-only)
+neuralbrain install-agent --check
+
+# selectively sync only drifted global targets (close Claude Code / Cursor first)
+neuralbrain install-agent --sync
 ```
+
+`neuralbrain status` and `neuralbrain doctor` also report read-only drift for global targets (Antigravity, Claude Code, Cursor, plus shared `~/.neuralbrain/` runtime files and `~/.agents/skills`). Project-local `.brainrc` / repo configs, Claude Desktop, and Codex are not included in `--check` / `--sync` drift tracking.
 
 ### Brain on another machine
 

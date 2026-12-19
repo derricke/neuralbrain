@@ -6,10 +6,51 @@ import { normalizeProjectId } from '../lib/scope';
 import {
   getBrainDataDir,
   getBrainEnvCandidates,
+  getBrainHomeDir,
   getBrainHooksDir,
   getBrainMcpDir,
 } from '../lib/brainHome';
 import { getAppVersion } from '../lib/version';
+
+export type GlobalAgentTarget = 'antigravity' | 'claude' | 'cursor';
+
+export interface AgentMarkerEntry {
+  enableHooks: boolean;
+  installedVersion: string;
+}
+
+export interface AgentsMarkerFile {
+  version: 1;
+  agents: Partial<Record<GlobalAgentTarget, AgentMarkerEntry>>;
+}
+
+export function getAgentsMarkerPath(homeDir?: string): string {
+  return path.join(getBrainHomeDir(homeDir), 'agents.json');
+}
+
+export function readAgentsMarker(homeDir?: string): AgentsMarkerFile | null {
+  const markerPath = getAgentsMarkerPath(homeDir);
+  const raw = safeReadJson<any>(markerPath);
+  if (!raw || typeof raw !== 'object' || raw.version !== 1 || !raw.agents || typeof raw.agents !== 'object') {
+    return null;
+  }
+  const agents: Partial<Record<GlobalAgentTarget, AgentMarkerEntry>> = {};
+  for (const key of ['antigravity', 'claude', 'cursor'] as GlobalAgentTarget[]) {
+    const entry = raw.agents[key];
+    if (
+      entry &&
+      typeof entry === 'object' &&
+      typeof entry.enableHooks === 'boolean' &&
+      typeof entry.installedVersion === 'string'
+    ) {
+      agents[key] = {
+        enableHooks: entry.enableHooks,
+        installedVersion: entry.installedVersion,
+      };
+    }
+  }
+  return { version: 1, agents };
+}
 
 export interface InstallAgentOptions {
   homeDir?: string; // defaults to os.homedir() (overridable in tests)
@@ -23,6 +64,8 @@ export interface InstallAgentOptions {
   enableHooks?: boolean; // defaults to true
   dryRun?: boolean; // defaults to false
   global?: boolean; // if true alongside projectDir, installs both global and project
+  sync?: boolean; // CLI flag: selectively sync drifted global targets
+  check?: boolean; // CLI flag: check global target drift without writing
 }
 
 export interface InstallAgentReport {
@@ -47,7 +90,7 @@ export const BRAIN_BLOCK_END = '<!-- neuralbrain:end -->';
 export const AGENTMEMORY_BLOCK_START = '<!-- agentmemory:start -->';
 export const AGENTMEMORY_BLOCK_END = '<!-- agentmemory:end -->';
 
-const BRAIN_BLOCK_REGEX =
+export const BRAIN_BLOCK_REGEX =
   /<!-- neuralbrain:start -->[\s\S]*?<!-- neuralbrain:end -->/;
 const AGENTMEMORY_BLOCK_REGEX = /<!-- agentmemory:start -->[\s\S]*?<!-- agentmemory:end -->/;
 
@@ -306,8 +349,19 @@ function resolveProjectSlug(rawDir: string, explicitId?: string): string {
   );
 }
 
-function isClaudeHookRegistered(list: any[], scriptName: string): boolean {
-  return list.some((item: any) => {
+export const CLAUDE_HOOK_EVENTS: ReadonlyArray<{
+  event: 'SessionStart' | 'PostToolUse' | 'Stop' | 'SessionEnd';
+  script: 'sessionStart.js' | 'postToolUse.js' | 'sessionStop.js';
+  matcher: string;
+}> = [
+  { event: 'SessionStart', script: 'sessionStart.js', matcher: '' },
+  { event: 'PostToolUse', script: 'postToolUse.js', matcher: '*' },
+  { event: 'Stop', script: 'sessionStop.js', matcher: '' },
+  { event: 'SessionEnd', script: 'sessionStop.js', matcher: '' },
+];
+
+export function findClaudeHookIndex(list: any[], scriptName: string): number {
+  return list.findIndex((item: any) => {
     if (typeof item === 'string') return item.includes(scriptName);
     if (item && typeof item.command === 'string') return item.command.includes(scriptName);
     if (item && Array.isArray(item.hooks)) {
@@ -519,8 +573,43 @@ function syncCanonicalSkills(
 }
 
 /**
+ * Returns true when destDir is a real directory whose files match srcDir's
+ * regular files byte-for-byte (same filenames, no extra entries or subdirs).
+ */
+function areDirsByteIdentical(srcDir: string, destDir: string): boolean {
+  try {
+    const srcEntries = fs.readdirSync(srcDir, { withFileTypes: true }).filter((d) => d.isFile());
+    const destEntries = fs.readdirSync(destDir, { withFileTypes: true });
+    if (destEntries.length !== srcEntries.length) {
+      return false;
+    }
+    const srcNames = srcEntries.map((d) => d.name).sort();
+    const destNames = destEntries.map((d) => d.name).sort();
+    for (let i = 0; i < srcNames.length; i++) {
+      if (srcNames[i] !== destNames[i]) {
+        return false;
+      }
+      const destEntry = destEntries.find((d) => d.name === destNames[i]);
+      if (!destEntry || !destEntry.isFile()) {
+        return false;
+      }
+      const srcBuf = fs.readFileSync(path.join(srcDir, srcNames[i]));
+      const destBuf = fs.readFileSync(path.join(destDir, destNames[i]));
+      if (!srcBuf.equals(destBuf)) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Creates or verifies a symlink from linkSkillsDir/<skillName> -> canonicalSkillsDir/<skillName>.
  * Falls back to copying files if symlinks are not supported.
+ * Treats an existing non-symlink directory whose files are byte-identical to canonical files
+ * as already linked (eliminating perpetual false drift on Windows/restricted-symlink setups).
  */
 function linkSkillsIntoTarget(
   skillNames: string[],
@@ -543,6 +632,8 @@ function linkSkillsIntoTarget(
         if (target === path.resolve(canonicalDir)) {
           alreadyLinked = true;
         }
+      } else if (stat.isDirectory() && fs.existsSync(canonicalDir)) {
+        alreadyLinked = areDirsByteIdentical(canonicalDir, linkPath);
       }
     } catch {
       exists = false;
@@ -863,30 +954,10 @@ export function installAgentIntegration(options: InstallAgentOptions = {}): Inst
         settings.hooks = {};
       }
 
-      const hookEvents: Array<{
-        event: 'SessionStart' | 'PostToolUse' | 'Stop' | 'SessionEnd';
-        script: string;
-        matcher: string;
-      }> = [
-        { event: 'SessionStart', script: 'sessionStart.js', matcher: '' },
-        { event: 'PostToolUse', script: 'postToolUse.js', matcher: '*' },
-        { event: 'Stop', script: 'sessionStop.js', matcher: '' },
-        { event: 'SessionEnd', script: 'sessionStop.js', matcher: '' },
-      ];
-
-      for (const { event, script, matcher } of hookEvents) {
+      for (const { event, script, matcher } of CLAUDE_HOOK_EVENTS) {
         const cmd = formatNodeHookCommand(path.join(installedHooksDir, script));
         const list = Array.isArray(settings.hooks[event]) ? settings.hooks[event] : [];
-        const existingIdx = list.findIndex((item: any) => {
-          if (typeof item === 'string') return item.includes(script);
-          if (item && typeof item.command === 'string') return item.command.includes(script);
-          if (item && Array.isArray(item.hooks)) {
-            return item.hooks.some(
-              (h: any) => h && typeof h.command === 'string' && h.command.includes(script)
-            );
-          }
-          return false;
-        });
+        const existingIdx = findClaudeHookIndex(list, script);
 
         const hookEntry = {
           matcher,
@@ -975,32 +1046,12 @@ export function installAgentIntegration(options: InstallAgentOptions = {}): Inst
           projectClaudeSettings.hooks = {};
         }
 
-        const hookEvents: Array<{
-          event: 'SessionStart' | 'PostToolUse' | 'Stop' | 'SessionEnd';
-          script: string;
-          matcher: string;
-        }> = [
-          { event: 'SessionStart', script: 'sessionStart.js', matcher: '' },
-          { event: 'PostToolUse', script: 'postToolUse.js', matcher: '*' },
-          { event: 'Stop', script: 'sessionStop.js', matcher: '' },
-          { event: 'SessionEnd', script: 'sessionStop.js', matcher: '' },
-        ];
-
-        for (const { event, script, matcher } of hookEvents) {
+        for (const { event, script, matcher } of CLAUDE_HOOK_EVENTS) {
           const cmd = formatNodeHookCommand(path.join(installedHooksDir, script));
           const list = Array.isArray(projectClaudeSettings.hooks[event])
             ? projectClaudeSettings.hooks[event]
             : [];
-          const existingIdx = list.findIndex((item: any) => {
-            if (typeof item === 'string') return item.includes(script);
-            if (item && typeof item.command === 'string') return item.command.includes(script);
-            if (item && Array.isArray(item.hooks)) {
-              return item.hooks.some(
-                (h: any) => h && typeof h.command === 'string' && h.command.includes(script)
-              );
-            }
-            return false;
-          });
+          const existingIdx = findClaudeHookIndex(list, script);
 
           const hookEntry = {
             matcher,
@@ -1142,6 +1193,27 @@ export function installAgentIntegration(options: InstallAgentOptions = {}): Inst
     }
   }
 
+  // Persist per-agent marker state (enableHooks + installedVersion only; no keys or URLs)
+  // when writing global targets. Merge so partial runs preserve other agents' entries.
+  const configuredGlobalTargets = report.configuredTargets.filter(
+    (t): t is GlobalAgentTarget => t === 'antigravity' || t === 'claude' || t === 'cursor'
+  );
+  if (!dryRun && configuredGlobalTargets.length > 0) {
+    const markerPath = getAgentsMarkerPath(homeDir);
+    const existingMarker = readAgentsMarker(homeDir);
+    const mergedAgents: Partial<Record<GlobalAgentTarget, AgentMarkerEntry>> = {
+      ...(existingMarker?.agents ?? {}),
+    };
+    const appVersion = getAppVersion();
+    for (const target of configuredGlobalTargets) {
+      mergedAgents[target] = {
+        enableHooks,
+        installedVersion: appVersion,
+      };
+    }
+    safeWriteJson(markerPath, { version: 1, agents: mergedAgents }, false, report);
+  }
+
   return report;
 }
 
@@ -1221,6 +1293,16 @@ export function parseCliArgs(argv: string[]): InstallAgentOptions {
       continue;
     }
 
+    if (arg === '--sync') {
+      options.sync = true;
+      continue;
+    }
+
+    if (arg === '--check') {
+      options.check = true;
+      continue;
+    }
+
     if (arg === '--target' || arg === '--targets') {
       const rawTargets = requireFlagValue(argv, i, arg).split(',').map((t) => t.trim().toLowerCase());
       i++;
@@ -1289,6 +1371,8 @@ Options:
   --replace-agentmemory    Replace legacy agentmemory MCP configs and rule blocks
   --keep-agentmemory       Preserve legacy agentmemory MCP configs and rule blocks (default)
   --dry-run                Simulate actions without writing files to disk
+  --check                  Check global agent integrations for drift (read-only)
+  --sync                   Selectively sync drifted global agent integrations
   -h, --help               Show this help message
 `);
 }
@@ -1354,6 +1438,22 @@ export function printInstallAgentReport(report: InstallAgentReport): void {
 function main(): void {
   try {
     const options = parseCliArgs(process.argv.slice(2));
+    if (options.check || options.sync) {
+      // Lazy require avoids circular top-level imports with agentInspector.
+      const { runAgentCheckOrSyncCli } = require('./agentInspector') as typeof import('./agentInspector');
+      const exitCode = runAgentCheckOrSyncCli({
+        mode: options.check ? 'check' : 'sync',
+        homeDir: options.homeDir,
+        brainRepoDir: options.brainRepoDir,
+        apiUrl: options.apiUrl,
+        apiKey: options.apiKey,
+        dryRun: options.dryRun,
+      });
+      if (exitCode !== 0) {
+        process.exit(exitCode);
+      }
+      return;
+    }
     const report = installAgentIntegration(options);
     printInstallAgentReport(report);
   } catch (error: any) {

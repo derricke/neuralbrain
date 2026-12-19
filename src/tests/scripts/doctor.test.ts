@@ -6,6 +6,7 @@ import { openDatabase } from '../../lib/sqlite';
 import { runDoctor } from '../../scripts/doctor';
 import { createNote } from '../../memory/noteStore';
 import { verifyOrCreateStoreMeta } from '../../learning/storeMeta';
+import { installAgentIntegration } from '../../scripts/installAgent';
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -690,5 +691,96 @@ describe('neuralbrain doctor', () => {
 describe('doctor test isolation', () => {
   it('refuses to probe a real service from a test run', async () => {
     await expect(runDoctor({ ai: false, quiet: true })).rejects.toThrow('refusing to probe a real service');
+  });
+
+  it('refuses to read real os.homedir() for agent checks under test when homeDir is omitted', async () => {
+    await expect(runDoctor({ mode: 'local', agents: {}, ai: false, quiet: true })).rejects.toThrow(
+      'refusing to read real os.homedir()'
+    );
+  });
+});
+
+describe('doctor read-only agent integration checks', () => {
+  const originalEnv = { ...process.env };
+  const repoRoot = path.resolve(__dirname, '../../..');
+
+  beforeEach(() => {
+    process.env.DATABASE_URL = ':memory:';
+    process.env.BRAIN_EMBED = 'none';
+    resetDb();
+    verifyOrCreateStoreMeta();
+  });
+
+  afterEach(() => {
+    process.env = { ...originalEnv };
+    resetDb();
+  });
+
+  it('passes ok, not installed, and not configured agents while failing drifted ones read-only', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-doctor-agents-'));
+    const homeDir = path.join(tmpRoot, 'home');
+    fs.mkdirSync(homeDir, { recursive: true });
+    try {
+      // Configure Claude Code only, leave Cursor dir present (not configured), Antigravity absent (not installed).
+      installAgentIntegration({
+        homeDir,
+        brainRepoDir: repoRoot,
+        apiUrl: 'http://127.0.0.1:3737',
+        targets: ['claude'],
+        enableHooks: true,
+      });
+      fs.mkdirSync(path.join(homeDir, '.cursor'), { recursive: true });
+
+      const cleanReport = await runDoctor({
+        mode: 'local',
+        db: getDb(),
+        ai: false,
+        quiet: true,
+        apiUrl: 'http://127.0.0.1:3737',
+        agents: { homeDir, brainRepoDir: repoRoot, apiUrl: 'http://127.0.0.1:3737' },
+      });
+
+      expect(cleanReport.allPassing).toBe(true);
+      expect(cleanReport.checks.find((c) => c.name === 'Agent: Antigravity')).toMatchObject({
+        pass: true,
+        message: 'not installed',
+      });
+      expect(cleanReport.checks.find((c) => c.name === 'Agent: Cursor')).toMatchObject({
+        pass: true,
+        message: 'not configured',
+      });
+      expect(cleanReport.checks.find((c) => c.name === 'Agent: Claude Code')).toMatchObject({
+        pass: true,
+        message: 'ok',
+      });
+      expect(cleanReport.checks.find((c) => c.name === 'Agent: Runtime')).toMatchObject({
+        pass: true,
+        message: 'ok',
+      });
+
+      // Introduce drift in Claude rule block and verify doctor fails without modifying the file
+      const claudeMdPath = path.join(homeDir, '.claude', 'CLAUDE.md');
+      const staleContent = '<!-- neuralbrain:start -->\noutdated\n<!-- neuralbrain:end -->\n';
+      fs.writeFileSync(claudeMdPath, staleContent, 'utf8');
+
+      const driftedReport = await runDoctor({
+        mode: 'local',
+        db: getDb(),
+        ai: false,
+        quiet: true,
+        apiUrl: 'http://127.0.0.1:3737',
+        agents: { homeDir, brainRepoDir: repoRoot, apiUrl: 'http://127.0.0.1:3737' },
+      });
+
+      expect(driftedReport.allPassing).toBe(false);
+      const claudeCheck = driftedReport.checks.find((c) => c.name === 'Agent: Claude Code');
+      expect(claudeCheck?.pass).toBe(false);
+      expect(claudeCheck?.message).toContain('rules-stale');
+      expect(claudeCheck?.message).toContain('neuralbrain install-agent --sync');
+      // Strictly read-only: file content untouched
+      expect(fs.readFileSync(claudeMdPath, 'utf8')).toBe(staleContent);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

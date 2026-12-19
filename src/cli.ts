@@ -40,6 +40,11 @@ import {
   resolveApiKey,
   resolveApiUrl,
 } from './scripts/installAgent';
+import {
+  formatAgentsSummaryLine,
+  inspectAgentIntegrations,
+  runAgentCheckOrSyncCli,
+} from './scripts/agentInspector';
 
 export type RuntimeMode = 'docker' | 'qdrant-docker' | 'local-only';
 export type ConfiguredMode = RuntimeMode | 'agents-only';
@@ -514,11 +519,12 @@ export function isHttpsEnabled(): boolean {
 
 export async function checkHealth(
   port: number,
-  useHttps: boolean
+  useHttps: boolean,
+  fetchFn: typeof fetch = fetch
 ): Promise<{ ok: boolean; status: number } | null> {
   if (!useHttps) {
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/health`);
+      const res = await fetchFn(`http://127.0.0.1:${port}/health`);
       return { ok: res.ok, status: res.status };
     } catch {
       return null;
@@ -1253,16 +1259,37 @@ async function cmdRestart(): Promise<void> {
   await cmdStart();
 }
 
-async function cmdStatus(): Promise<void> {
-  loadBrainEnv();
-  const brainHome = getBrainHomeDir();
-  const mode = readRuntimeMode() || 'unconfigured';
+export interface StatusOptions {
+  homeDir?: string;
+  brainRepoDir?: string;
+  apiUrl?: string;
+  apiKey?: string;
+  fetchFn?: typeof fetch;
+  mode?: ConfiguredMode | 'unconfigured';
+}
+
+export async function cmdStatus(options: StatusOptions = {}): Promise<void> {
+  loadBrainEnv(options.homeDir ? { homeDir: options.homeDir } : undefined);
+  const homeDir = options.homeDir ?? os.homedir();
+  const brainRepoDir = options.brainRepoDir ?? getPackageRoot();
+  const brainHome = getBrainHomeDir(options.homeDir);
+  const mode = options.mode ?? readRuntimeMode(options.homeDir) ?? 'unconfigured';
+
+  const agentReport = inspectAgentIntegrations({
+    homeDir,
+    brainRepoDir,
+    apiUrl: options.apiUrl,
+    apiKey: options.apiKey,
+  });
+  const agentsLine = formatAgentsSummaryLine(agentReport);
 
   if (mode === 'agents-only') {
-    const apiUrl = resolveApiUrl({}, getPackageRoot(), process.cwd(), os.homedir()).replace(/\/+$/, '');
+    const apiUrl = (
+      options.apiUrl ?? resolveApiUrl({}, brainRepoDir, process.cwd(), homeDir)
+    ).replace(/\/+$/, '');
     let healthStatus = 'unreachable';
     try {
-      const tlsFetch = createLocalTlsFetch();
+      const tlsFetch = options.fetchFn ?? createLocalTlsFetch();
       const res = await tlsFetch(`${apiUrl}/health`, { signal: AbortSignal.timeout(3000) });
       healthStatus = res.ok ? `healthy (${res.status})` : `unhealthy (${res.status})`;
     } catch {
@@ -1272,11 +1299,12 @@ async function cmdStatus(): Promise<void> {
     console.log('Mode:   agents-only (remote client)');
     console.log('Daemon: n/a (remote client)');
     console.log(`API:    ${apiUrl} (${healthStatus})`);
+    console.log(agentsLine);
     return;
   }
 
   const port = parseInt(process.env.PORT || '3737', 10);
-  const pidFile = getPidFilePath();
+  const pidFile = getPidFilePath(options.homeDir);
   let pidStatus = 'not running';
   if (fs.existsSync(pidFile)) {
     const pid = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
@@ -1285,7 +1313,7 @@ async function cmdStatus(): Promise<void> {
 
   const useHttps = isHttpsEnabled();
   const protocol = useHttps ? 'https' : 'http';
-  const health = await checkHealth(port, useHttps);
+  const health = await checkHealth(port, useHttps, options.fetchFn);
   const healthStatus = health
     ? health.ok
       ? `healthy (${health.status})`
@@ -1296,6 +1324,7 @@ async function cmdStatus(): Promise<void> {
   console.log(`Mode:   ${mode}`);
   console.log(`Daemon: ${pidStatus}`);
   console.log(`API:    ${protocol}://127.0.0.1:${port} (${healthStatus})`);
+  console.log(agentsLine);
 }
 
 function cmdLogs(): void {
@@ -2294,6 +2323,20 @@ async function main(): Promise<void> {
   if (sub === 'install-agent') {
     loadBrainEnv();
     const parsed = parseInstallAgentArgs(args.slice(1));
+    if (parsed.check || parsed.sync) {
+      const exitCode = runAgentCheckOrSyncCli({
+        mode: parsed.check ? 'check' : 'sync',
+        homeDir: parsed.homeDir,
+        brainRepoDir: getPackageRoot(),
+        apiUrl: parsed.apiUrl,
+        apiKey: parsed.apiKey,
+        dryRun: parsed.dryRun,
+      });
+      if (exitCode !== 0) {
+        process.exit(exitCode);
+      }
+      return;
+    }
     const report = installAgentIntegration({
       ...parsed,
       brainRepoDir: getPackageRoot(),
