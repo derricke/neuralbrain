@@ -1155,6 +1155,62 @@ curl -X POST http://127.0.0.1:3737/maintenance/reembed -H "Authorization: Bearer
         </div>
       </div>
 
+      <!-- Import Memory Stores -->
+      <div id="importMemoryCard" class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+              Import Memory Stores
+            </h2>
+            <div class="card-subtitle">Preview and import AgentMemory, MCP memory.json, or generic JSON/JSONL through the single-writer createNote pipeline</div>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+            <button id="btnImportPreview" type="button" class="btn">
+              <span class="btn-label">Preview Import</span>
+            </button>
+            <button id="btnImportApply" type="button" class="btn btn-primary" disabled>
+              <span class="btn-label">Apply Import</span>
+            </button>
+          </div>
+        </div>
+
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px;">
+          <select id="importSourceSelect" class="form-select" aria-label="Import source format" style="width: auto; min-width: 190px;">
+            <option value="agentmemory">AgentMemory</option>
+            <option value="mcp-memory-json">MCP memory.json</option>
+            <option value="generic">Generic JSON / JSONL</option>
+          </select>
+          <select id="importDefaultScopeSelect" class="form-select" aria-label="Default fallback scope" style="width: auto; min-width: 165px;">
+            <option value="unknown">Fallback: unknown</option>
+            <option value="global">Fallback: global</option>
+            <option value="project">Fallback: project</option>
+          </select>
+          <input id="importDefaultProjectInput" type="text" class="form-input" placeholder="Fallback project_id (for project scope)" aria-label="Fallback project_id" style="width: auto; min-width: 220px;">
+          <label class="checkbox-label"><input id="importEntitiesCheckbox" type="checkbox" checked> Import MCP entities</label>
+        </div>
+
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px;">
+          <input id="importFileInput" type="file" accept=".json,.jsonl,.txt" class="form-input" aria-label="Upload JSON or JSONL import file" style="width: auto; min-width: 240px;">
+          <input id="importSourceUrlInput" type="text" class="form-input" placeholder="Or live source URL (e.g. http://127.0.0.1:3113/memories?limit=1000)" aria-label="Live source URL" style="flex: 1; min-width: 260px;">
+        </div>
+
+        <div id="importStatusMessage" class="card-subtitle" style="margin-bottom: 10px;"></div>
+        <div id="importPreviewContainer" class="table-responsive"></div>
+
+        <div id="cliImportDetectGuide" style="margin-top: 16px; padding: 14px; border: 1px solid var(--border-color); border-radius: 8px; background-color: var(--bg-base);">
+          <div style="font-weight: 600; color: var(--text-primary); margin-bottom: 6px;">Host-Side Auto-Detection (CLI)</div>
+          <div class="card-subtitle" style="margin-bottom: 10px;">The service does not scan host directories (safe for Docker mode). Run the CLI on your host machine to detect AgentMemory or MCP memory.json stores and POST normalized batches over HTTP.</div>
+          <pre class="code-block" style="margin: 0; overflow-x: auto;">neuralbrain import detect
+neuralbrain import preview --source agentmemory
+neuralbrain import run --source agentmemory --yes</pre>
+        </div>
+      </div>
+
       <!-- Failure Patterns Table -->
       <div class="card">
         <div class="card-header">

@@ -145,6 +145,7 @@ neuralbrain doctor         # health & read-only global agent drift checks (--ai 
 neuralbrain consolidate    # run session consolidation (--provider vendor|remote|claude|gemini|codex)
 neuralbrain install-agent  # wire up your agents (--check / --sync for global drift)
 neuralbrain init           # write .brainrc here: one project_id for this folder and below
+neuralbrain import detect  # scan host for external memory stores (preview / run)
 neuralbrain restore <path> # offline SQLite restore (service must be stopped)
 neuralbrain mcp            # run the stdio MCP server
 neuralbrain -v             # show CLI version (--version, version)
@@ -301,7 +302,7 @@ It builds a new collection and swaps an alias when it's done, so search never se
 4. **Observations**: raw trajectories, observations, summaries with links to their sources, and session replay.
 5. **Graph**: notes, concepts, files, sessions, actions and summaries as a graph.
 6. **Search & Inject**: run a search and see the dense, BM25 and fused scores; preview what `/inject` would send.
-7. **System & AI**: online SQLite backups, full JSON/Markdown exports, offline CLI restore instructions, failure patterns, dead letters, and the AI conformance tests.
+7. **System & AI**: online SQLite backups, full JSON/Markdown exports, external memory store import (upload or URL with interactive preview and explicit scope mapping), offline CLI restore instructions, failure patterns, dead letters, and the AI conformance tests.
 
 It doesn't use `innerHTML` or `localStorage`, and it runs under a strict CSP. Login is an `HttpOnly` cookie tied to the current API key, so rotating or revoking the key logs out every browser session.
 

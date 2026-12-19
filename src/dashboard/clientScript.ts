@@ -5181,6 +5181,163 @@ export const dashboardJs = `
     if (btnExportMarkdown) {
       btnExportMarkdown.addEventListener('click', () => handleDownloadExport('markdown'));
     }
+    const btnImportPreview = document.getElementById('btnImportPreview');
+    if (btnImportPreview) {
+      btnImportPreview.addEventListener('click', () => handleRunImport(true));
+    }
+    const btnImportApply = document.getElementById('btnImportApply');
+    if (btnImportApply) {
+      btnImportApply.addEventListener('click', () => handleRunImport(false));
+    }
+    const invalidateImportApply = () => {
+      const applyBtn = document.getElementById('btnImportApply');
+      if (applyBtn) applyBtn.disabled = true;
+    };
+    for (const controlId of [
+      'importFileInput',
+      'importSourceSelect',
+      'importDefaultScopeSelect',
+      'importDefaultProjectInput',
+      'importSourceUrlInput',
+      'importEntitiesCheckbox',
+    ]) {
+      const ctrl = document.getElementById(controlId);
+      if (ctrl) {
+        ctrl.addEventListener('change', invalidateImportApply);
+        if (controlId === 'importDefaultProjectInput' || controlId === 'importSourceUrlInput') {
+          ctrl.addEventListener('input', invalidateImportApply);
+        }
+      }
+    }
+  }
+
+  function renderImportPreview(data) {
+    const container = document.getElementById('importPreviewContainer');
+    const statusEl = document.getElementById('importStatusMessage');
+    if (!container || !statusEl) return;
+
+    const modeLabel = data.dry_run ? 'Preview (dry-run, zero writes)' : 'Import applied';
+    const summaryParts = [
+      modeLabel,
+      'read: ' + (data.total_read || 0),
+      data.dry_run
+        ? 'would import: ' + (data.would_import || 0)
+        : 'imported: ' + (data.imported || 0),
+      'skipped dup: ' + (data.skipped_duplicate || 0),
+      'skipped legacy: ' + (data.skipped_legacy || 0),
+      'failed: ' + (data.failed || 0),
+    ];
+    if (data.entities_imported || data.edges_imported) {
+      summaryParts.push('entities: ' + (data.entities_imported || 0) + ', edges: ' + (data.edges_imported || 0));
+    }
+    statusEl.textContent = summaryParts.join(' | ');
+
+    const rows = Array.isArray(data.preview) ? data.preview : [];
+    if (rows.length === 0) {
+      container.replaceChildren(
+        el('div', { className: 'text-muted', style: { padding: '12px', textAlign: 'center' } }, 'No records returned in preview.')
+      );
+      return;
+    }
+
+    const header = el('thead', {}, [
+      el('tr', {}, [
+        el('th', {}, 'Source ID'),
+        el('th', {}, 'Status'),
+        el('th', {}, 'Type'),
+        el('th', {}, 'Scope'),
+        el('th', {}, 'Title / Reason'),
+      ]),
+    ]);
+    const body = el(
+      'tbody',
+      {},
+      rows.map((item) => {
+        const scopeLabel =
+          item.scope === 'project' && item.project_id
+            ? 'project:' + item.project_id
+            : item.scope || '-';
+        const titleOrReason =
+          item.title && item.reason
+            ? String(item.title) + ' — ' + String(item.reason)
+            : String(item.title || item.reason || '');
+        return el('tr', {}, [
+          el('td', { style: { fontFamily: 'var(--font-mono)', fontSize: '12px' } }, String(item.source_id || '')),
+          el('td', {}, String(item.status || '')),
+          el('td', {}, String(item.type || '-')),
+          el('td', {}, scopeLabel),
+          el('td', {}, titleOrReason),
+        ]);
+      })
+    );
+    container.replaceChildren(el('table', { className: 'data-table' }, [header, body]));
+  }
+
+  async function handleRunImport(dryRun) {
+    const sourceSelect = document.getElementById('importSourceSelect');
+    const scopeSelect = document.getElementById('importDefaultScopeSelect');
+    const projectInput = document.getElementById('importDefaultProjectInput');
+    const entitiesCheckbox = document.getElementById('importEntitiesCheckbox');
+    const fileInput = document.getElementById('importFileInput');
+    const urlInput = document.getElementById('importSourceUrlInput');
+    const statusEl = document.getElementById('importStatusMessage');
+    const btnApply = document.getElementById('btnImportApply');
+
+    if (!statusEl) return;
+
+    const source = sourceSelect ? sourceSelect.value : 'agentmemory';
+    const defaultScope = scopeSelect ? scopeSelect.value : 'unknown';
+    const defaultProject = projectInput ? projectInput.value.trim() : '';
+    const importEntities = entitiesCheckbox ? Boolean(entitiesCheckbox.checked) : true;
+    const sourceUrl = urlInput ? urlInput.value.trim() : '';
+
+    if (defaultScope === 'project' && !defaultProject) {
+      statusEl.textContent = 'Enter a fallback project_id when fallback scope is set to project.';
+      return;
+    }
+
+    const payload = {
+      source,
+      dry_run: dryRun,
+      default_scope: defaultScope,
+      import_entities: importEntities,
+    };
+    if (defaultScope === 'project' && defaultProject) {
+      payload.default_project = defaultProject;
+    }
+
+    const file = fileInput && fileInput.files && fileInput.files.length > 0 ? fileInput.files[0] : null;
+    if (file) {
+      payload.raw = await file.text();
+    } else if (sourceUrl) {
+      payload.source_url = sourceUrl;
+    }
+
+    statusEl.textContent = dryRun ? 'Running import preview...' : 'Applying import...';
+    try {
+      const resp = await apiFetch('/dashboard/api/migrate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        const msg = data && data.error && data.error.message ? data.error.message : 'HTTP ' + resp.status;
+        statusEl.textContent = 'Import failed: ' + msg;
+        if (btnApply) btnApply.disabled = true;
+        return;
+      }
+      renderImportPreview(data);
+      if (btnApply) {
+        btnApply.disabled = dryRun ? (data.would_import || 0) === 0 : true;
+      }
+    } catch (err) {
+      statusEl.textContent = 'Import error: ' + (err && err.message ? err.message : String(err));
+      if (btnApply) btnApply.disabled = true;
+    }
   }
 
   function formatBytesCompact(bytes) {

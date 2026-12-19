@@ -33,6 +33,18 @@ import {
   VENDOR_RERANK_MODELS,
   type RerankVendor,
 } from './learning/rerank';
+import { normalizeBySource, parseFieldMapArg } from './import/adapters';
+import {
+  detectHostMemorySources,
+  fetchJsonOrText,
+  loadAgentMemorySource,
+} from './import/detect';
+import {
+  FieldMap,
+  IMPORT_SOURCES,
+  ImportResult,
+  ImportSourceType,
+} from './import/types';
 import {
   installAgentIntegration,
   parseCliArgs as parseInstallAgentArgs,
@@ -2186,6 +2198,202 @@ export async function runHygieneCheck(
   };
 }
 
+export async function cmdImport(argv: string[]): Promise<void> {
+  loadBrainEnv();
+  const action = argv[0];
+  const rest = argv.slice(1);
+
+  if (!action || action === '-h' || action === '--help') {
+    console.log(
+      [
+        'Usage:',
+        '  neuralbrain import detect [--url <agentmemory-url>] [--json]',
+        '  neuralbrain import preview --source <agentmemory|mcp-memory-json|generic> [--file <path> | --url <url>] [--api-url <url>] [--map k=v,...] [--scope <project|global|unknown>] [--project <id>] [--no-entities] [--json]',
+        '  neuralbrain import run --source <agentmemory|mcp-memory-json|generic> [--file <path> | --url <url>] [--api-url <url>] [--map k=v,...] [--scope <project|global|unknown>] [--project <id>] [--no-entities] [--yes] [--batch-size <n>] [--json]',
+      ].join('\n')
+    );
+    return;
+  }
+
+  const getFlag = (name: string): string | undefined => {
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === name && i + 1 < rest.length) return rest[i + 1];
+      if (rest[i].startsWith(`${name}=`)) return rest[i].slice(name.length + 1);
+    }
+    return undefined;
+  };
+  const hasFlag = (...names: string[]): boolean => rest.some((a) => names.includes(a));
+  const jsonOutput = hasFlag('--json');
+
+  if (action === 'detect') {
+    const sources = await detectHostMemorySources({
+      agentMemoryUrl: getFlag('--url'),
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify({ sources }, null, 2));
+      return;
+    }
+    if (sources.length === 0) {
+      console.log('No known external memory stores detected on this host.');
+      console.log('Tip: pass --file <path> with --source generic --map k=v,... to import any JSON/JSONL export.');
+      return;
+    }
+    console.log(`Detected ${sources.length} external memory source(s):`);
+    for (const s of sources) {
+      const countText = s.estimated_count !== undefined ? ` (~${s.estimated_count} records)` : '';
+      console.log(`  - [${s.source}] ${s.label}: ${s.location}${countText}`);
+    }
+    return;
+  }
+
+  if (action !== 'preview' && action !== 'run') {
+    console.error(`Unknown import subcommand '${action}'. Expected: detect, preview, or run`);
+    process.exit(1);
+  }
+
+  const rawSource = (getFlag('--source') || 'agentmemory').trim().toLowerCase();
+  if (!(IMPORT_SOURCES as readonly string[]).includes(rawSource)) {
+    console.error(`Invalid --source '${rawSource}'. Expected: ${IMPORT_SOURCES.join(' | ')}`);
+    process.exit(1);
+  }
+  const source = rawSource as ImportSourceType;
+
+  const filePath = getFlag('--file');
+  const sourceUrl = getFlag('--url');
+  const rawMap = getFlag('--map');
+  const defaultScope = getFlag('--scope');
+  const defaultProject = getFlag('--project');
+  const importEntities = !hasFlag('--no-entities');
+  const applyWrites = action === 'run' && hasFlag('--yes', '-y');
+  const rawBatchSize = getFlag('--batch-size');
+  const batchSize = rawBatchSize ? Math.max(1, Math.min(500, Number.parseInt(rawBatchSize, 10) || 200)) : 200;
+
+  let map: FieldMap | undefined;
+  if (rawMap) {
+    map = parseFieldMapArg(rawMap);
+  }
+
+  // Load raw source text on the host
+  let rawText: string;
+  let originLabel: string;
+  if (filePath) {
+    const resolved = path.resolve(filePath);
+    if (!fs.existsSync(resolved)) {
+      console.error(`Import file not found: ${resolved}`);
+      process.exit(1);
+    }
+    rawText = fs.readFileSync(resolved, 'utf-8');
+    originLabel = resolved;
+  } else if (sourceUrl) {
+    rawText = await fetchJsonOrText(sourceUrl, 10000);
+    originLabel = sourceUrl;
+  } else if (source === 'agentmemory') {
+    const loaded = await loadAgentMemorySource();
+    rawText = loaded.raw;
+    originLabel = loaded.origin;
+  } else {
+    console.error(`Source '${source}' requires --file <path> or --url <url>`);
+    process.exit(1);
+  }
+
+  const normalized = normalizeBySource(source, rawText, map);
+  const apiUrlOverride = getFlag('--api-url');
+  const apiUrl = (
+    apiUrlOverride || resolveApiUrl({}, getPackageRoot(), process.cwd(), os.homedir())
+  ).replace(/\/+$/, '');
+  const apiKey = resolveApiKey({}, getPackageRoot(), process.cwd(), os.homedir());
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const tlsFetch = createLocalTlsFetch();
+
+  // Aggregate results across chunks so large files never exceed Express 10MB body limit
+  const aggregate: ImportResult = {
+    dry_run: !applyWrites,
+    source,
+    total_read: normalized.total_read,
+    imported: 0,
+    would_import: 0,
+    skipped_duplicate: 0,
+    skipped_legacy: 0,
+    failed: 0,
+    entities_imported: 0,
+    edges_imported: 0,
+    project_scoped: 0,
+    global_scoped: 0,
+    unknown_scoped: 0,
+    preview: [],
+    errors: [],
+  };
+
+  const totalChunks = Math.max(1, Math.ceil(normalized.notes.length / batchSize));
+  for (let i = 0; i < totalChunks; i++) {
+    const noteChunk = normalized.notes.slice(i * batchSize, (i + 1) * batchSize);
+    const isFirst = i === 0;
+    const isLast = i === totalChunks - 1;
+    const body = {
+      source,
+      dry_run: !applyWrites,
+      ...(defaultScope ? { default_scope: defaultScope } : {}),
+      ...(defaultProject ? { default_project: defaultProject } : {}),
+      import_entities: importEntities,
+      records: noteChunk,
+      ...(isFirst && normalized.malformed.length > 0 ? { malformed: normalized.malformed } : {}),
+      ...(isLast && normalized.entities.length > 0 ? { entities: normalized.entities } : {}),
+      ...(isLast && normalized.edges.length > 0 ? { edges: normalized.edges } : {}),
+    };
+
+    const resp = await tlsFetch(`${apiUrl}/maintenance/import`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+    const data = (await resp.json()) as any;
+    if (!resp.ok) {
+      console.error(`Import request failed (${resp.status}): ${data?.error?.message || JSON.stringify(data)}`);
+      process.exit(1);
+    }
+
+    aggregate.imported += Number(data.imported || 0);
+    aggregate.would_import += Number(data.would_import || 0);
+    aggregate.skipped_duplicate += Number(data.skipped_duplicate || 0);
+    aggregate.skipped_legacy += Number(data.skipped_legacy || 0);
+    aggregate.failed += Number(data.failed || 0);
+    aggregate.entities_imported += Number(data.entities_imported || 0);
+    aggregate.edges_imported += Number(data.edges_imported || 0);
+    aggregate.project_scoped += Number(data.project_scoped || 0);
+    aggregate.global_scoped += Number(data.global_scoped || 0);
+    aggregate.unknown_scoped += Number(data.unknown_scoped || 0);
+    if (Array.isArray(data.preview) && aggregate.preview.length < 100) {
+      aggregate.preview.push(...data.preview.slice(0, 100 - aggregate.preview.length));
+    }
+    if (Array.isArray(data.errors)) {
+      aggregate.errors.push(...data.errors);
+    }
+  }
+
+  if (jsonOutput) {
+    console.log(JSON.stringify({ origin: originLabel, ...aggregate }, null, 2));
+    return;
+  }
+
+  const modeLabel = aggregate.dry_run ? 'PREVIEW (dry-run, no writes)' : 'APPLIED';
+  console.log(`Import ${modeLabel} — source=${source}, origin=${originLabel}`);
+  console.log(
+    `  total_read=${aggregate.total_read} imported=${aggregate.imported} would_import=${aggregate.would_import} skipped_duplicate=${aggregate.skipped_duplicate} skipped_legacy=${aggregate.skipped_legacy} failed=${aggregate.failed}`
+  );
+  console.log(
+    `  scopes: project=${aggregate.project_scoped} global=${aggregate.global_scoped} unknown=${aggregate.unknown_scoped}`
+  );
+  if (aggregate.entities_imported > 0 || aggregate.edges_imported > 0) {
+    console.log(
+      `  graph: entities_imported=${aggregate.entities_imported} edges_imported=${aggregate.edges_imported}`
+    );
+  }
+  if (aggregate.dry_run && action === 'run') {
+    console.log('Re-run with --yes to write these records to Neuralbrain.');
+  }
+}
+
 async function cmdHygiene(argv: string[]): Promise<void> {
   const action = argv[0];
   if (!action || action === '-h' || action === '--help' || action === 'help') {
@@ -2257,6 +2465,20 @@ Commands:
     --limit <n>     Max reminders to return
   hygiene check   Check curated notes for missing host files (read-only)
     --project <id>  Check notes for exact project_id (defaults to .brainrc / git root)
+    --json          Print machine-readable JSON output
+  import          Detect, preview, and import external memory stores over HTTP
+    detect          Scan host for AgentMemory / MCP memory.json sources (read-only)
+    preview         Normalize and preview records via POST /maintenance/import (dry-run)
+    run             Import records via POST /maintenance/import (dry-run unless --yes)
+    --source <s>    agentmemory | mcp-memory-json | generic
+    --file <path>   Local JSON/JSONL file to import
+    --url <url>     Live HTTP source URL (e.g. AgentMemory REST endpoint)
+    --api-url <url> Target Brain HTTP API URL (defaults to BRAIN_API_URL or http://127.0.0.1:3737)
+    --map <k=v,...> Field mapping for generic source (e.g. content=memory,project=meta.proj)
+    --scope <s>     Explicit fallback scope: project | global | unknown (Rule 4)
+    --project <id>  Explicit fallback project_id when --scope project
+    --no-entities   Skip importing MCP memory.json entities/entity_edges
+    --yes, -y       Apply writes (dry_run: false)
     --json          Print machine-readable JSON output
   rename-project  Rename a project_id across SQLite and Qdrant (<from> <to>)
   restore <path>  Offline SQLite restore (service must be stopped first)
@@ -2358,6 +2580,10 @@ async function main(): Promise<void> {
   }
   if (sub === 'hygiene') {
     await cmdHygiene(args.slice(1));
+    return;
+  }
+  if (sub === 'import') {
+    await cmdImport(args.slice(1));
     return;
   }
   if (sub === 'rename-project') {

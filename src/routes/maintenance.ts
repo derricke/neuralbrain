@@ -14,6 +14,9 @@ import {
   listBackups,
   resolveBackupFilePath,
 } from '../memory/backupStore';
+import { fetchJsonOrText, loadAgentMemorySource } from '../import/detect';
+import { resolveDefaultScope, runImport } from '../import/importService';
+import { IMPORT_SOURCES, ImportRequest, ImportSourceType } from '../import/types';
 
 export const maintenanceRouter = Router();
 
@@ -335,3 +338,127 @@ maintenanceRouter.get(
     }
   }
 );
+
+/**
+ * Shared request handler for both `POST /maintenance/import` and `POST /dashboard/api/migrate`.
+ * Defaults to `dry_run: true` (preview mode). All writes flow through `runImport` -> `createNote`.
+ */
+export async function handleImportRequest(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const traceId = getCorrelationId(req);
+  try {
+    const body =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+
+    const rawSource =
+      typeof body.source === 'string' && body.source.trim()
+        ? body.source.trim().toLowerCase()
+        : 'agentmemory';
+
+    // Validate source and default scope BEFORE any outbound source_url fetch
+    if (!(IMPORT_SOURCES as readonly string[]).includes(rawSource)) {
+      res.status(400).json({
+        error: {
+          code: 'SCHEMA_INVALID',
+          message: `Invalid import source '${String(body.source)}'. Expected one of: ${IMPORT_SOURCES.join(', ')}`,
+          trace_id: traceId,
+        },
+      });
+      return;
+    }
+    const source = rawSource as ImportSourceType;
+
+    const rawDefaultProject =
+      typeof body.default_project === 'string'
+        ? body.default_project
+        : body.default_project === null
+          ? null
+          : undefined;
+    try {
+      resolveDefaultScope(body.default_scope, rawDefaultProject);
+    } catch (err) {
+      res.status(400).json({
+        error: {
+          code: 'SCHEMA_INVALID',
+          message: err instanceof Error ? err.message : String(err),
+          trace_id: traceId,
+        },
+      });
+      return;
+    }
+
+    let rawPayload: unknown = body.raw;
+    const hasRecords = Array.isArray(body.records);
+    const sourceUrl =
+      typeof body.source_url === 'string' && body.source_url.trim()
+        ? body.source_url.trim()
+        : undefined;
+
+    if (rawPayload === undefined && !hasRecords) {
+      if (sourceUrl) {
+        try {
+          rawPayload = await fetchJsonOrText(sourceUrl, 5000);
+        } catch (err) {
+          res.status(400).json({
+            error: {
+              code: 'SOURCE_FETCH_FAILED',
+              message: err instanceof Error ? err.message : String(err),
+              trace_id: traceId,
+            },
+          });
+          return;
+        }
+      } else if (source === 'agentmemory') {
+        try {
+          const loaded = await loadAgentMemorySource();
+          rawPayload = loaded.raw;
+        } catch (err) {
+          res.status(400).json({
+            error: {
+              code: 'SOURCE_NOT_FOUND',
+              message: err instanceof Error ? err.message : String(err),
+              trace_id: traceId,
+            },
+          });
+          return;
+        }
+      }
+    }
+
+    const importReq: ImportRequest = {
+      source,
+      dry_run: body.dry_run === false ? false : true,
+      default_scope: body.default_scope as ImportRequest['default_scope'],
+      default_project: rawDefaultProject,
+      records: hasRecords ? (body.records as ImportRequest['records']) : undefined,
+      entities: Array.isArray(body.entities) ? (body.entities as ImportRequest['entities']) : undefined,
+      edges: Array.isArray(body.edges) ? (body.edges as ImportRequest['edges']) : undefined,
+      malformed: Array.isArray(body.malformed) ? (body.malformed as ImportRequest['malformed']) : undefined,
+      raw: rawPayload,
+      import_entities: body.import_entities === false ? false : true,
+      map:
+        body.map && typeof body.map === 'object' && !Array.isArray(body.map)
+          ? (body.map as ImportRequest['map'])
+          : undefined,
+      preview_limit: typeof body.preview_limit === 'number' ? body.preview_limit : undefined,
+    };
+
+    const result = runImport(importReq);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ...result,
+      // Legacy camelCase alias retained for backwards compatibility with /dashboard/api/migrate callers
+      totalRead: result.total_read,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// POST /maintenance/import — unified single-writer import pipeline (default dry_run: true)
+maintenanceRouter.post('/import', handleImportRequest);

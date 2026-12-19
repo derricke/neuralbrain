@@ -50,7 +50,7 @@ import {
   getDeadLetterStats,
   listDeadLetters,
 } from '../memory/deadLetterStore';
-import { migrateAgentMemoryNotes } from '../scripts/migrateAgentMemory';
+import { handleImportRequest } from './maintenance';
 import {
   AuthRequest,
   hasActiveApiKeys,
@@ -800,15 +800,8 @@ dashboardRouter.delete('/api/graph/edges', checkDashboardCsrf, (req: Request, re
   }
 });
 
-// POST /dashboard/api/migrate: Imports notes from an existing agentmemory store
-dashboardRouter.post('/api/migrate', checkDashboardCsrf, async (_req: Request, res: Response, next: NextFunction) => {
-  try {
-    const result = await migrateAgentMemoryNotes();
-    res.json(result);
-  } catch (err) {
-    next(err);
-  }
-});
+// POST /dashboard/api/migrate: Thin CSRF-protected alias of POST /maintenance/import
+dashboardRouter.post('/api/migrate', checkDashboardCsrf, handleImportRequest);
 
 // POST /dashboard/api/drain-embed: Drains pending live embeddings
 dashboardRouter.post('/api/drain-embed', checkDashboardCsrf, async (_req: Request, res: Response, next: NextFunction) => {

@@ -601,7 +601,7 @@ and the record tables stay free of model bookkeeping.
 ```sql
 CREATE TABLE IF NOT EXISTS dead_letters (
   id          TEXT PRIMARY KEY,
-  source      TEXT NOT NULL,        -- capture|summarize|consolidate
+  source      TEXT NOT NULL,        -- capture|summarize|consolidate|import
   reason      TEXT NOT NULL,        -- schema_invalid|unparseable|empty_content|
                                     -- truncated|citation_unresolved|not_verbatim
   producer    TEXT,                 -- model/tier, for the per-producer reject rate
@@ -634,6 +634,26 @@ CREATE TABLE IF NOT EXISTS api_keys (
 );
 CREATE INDEX IF NOT EXISTS idx_api_keys_key ON api_keys(key);
 ```
+
+---
+
+## import_sources — provenance & idempotency for external imports
+
+```sql
+CREATE TABLE IF NOT EXISTS import_sources (
+  source      TEXT NOT NULL,
+  source_id   TEXT NOT NULL,
+  note_id     TEXT,
+  entity_id   TEXT,
+  imported_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY (source, source_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_import_sources_note   ON import_sources(note_id) WHERE note_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_import_sources_entity ON import_sources(entity_id) WHERE entity_id IS NOT NULL;
+```
+
+Tracks external `(source, source_id)` provenance for `POST /maintenance/import` so repeated imports are idempotent (`skipped_duplicate`) without mutating existing rows. For `agentmemory`, records written by legacy pre-provenance migrations are detected via raw ID + matching title, recorded in `import_sources`, and reported as `skipped_legacy`.
 
 ---
 

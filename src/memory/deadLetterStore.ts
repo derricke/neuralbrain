@@ -4,7 +4,7 @@ import { logger } from '../lib/logger';
 import { redactSecrets } from '../lib/redactSecrets';
 import { emitBrainEvent } from '../lib/eventBus';
 
-export type DeadLetterSource = 'capture' | 'summarize' | 'consolidate';
+export type DeadLetterSource = 'capture' | 'summarize' | 'consolidate' | 'import';
 export type DeadLetterReason =
   | 'schema_invalid'
   | 'unparseable'

@@ -681,7 +681,8 @@ describe('Web Operator Dashboard & UI Route Tests', () => {
       try {
         const res = await request(app)
           .post('/dashboard/api/migrate')
-          .set('Authorization', `Bearer ${testApiKey}`);
+          .set('Authorization', `Bearer ${testApiKey}`)
+          .send({ dry_run: false });
         expect(res.status).toBe(200);
         expect(res.body.totalRead).toBe(1000);
         expect(res.body.imported).toBe(1000);

@@ -1100,7 +1100,7 @@ function runMigrations(db: Database): void {
     -- dead_letters
     CREATE TABLE IF NOT EXISTS dead_letters (
       id          TEXT PRIMARY KEY,
-      source      TEXT NOT NULL,        -- capture|summarize|consolidate
+      source      TEXT NOT NULL,        -- capture|summarize|consolidate|import
       reason      TEXT NOT NULL,        -- schema_invalid|unparseable|empty_content|
                                         -- truncated|citation_unresolved|not_verbatim
       producer    TEXT,                 -- model/tier, for the per-producer reject rate
@@ -1123,6 +1123,19 @@ function runMigrations(db: Database): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_api_keys_key ON api_keys(key);
+
+    -- import_sources (provenance & idempotency for external memory imports)
+    CREATE TABLE IF NOT EXISTS import_sources (
+      source      TEXT NOT NULL,
+      source_id   TEXT NOT NULL,
+      note_id     TEXT,
+      entity_id   TEXT,
+      imported_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      PRIMARY KEY (source, source_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_import_sources_note   ON import_sources(note_id) WHERE note_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_import_sources_entity ON import_sources(entity_id) WHERE entity_id IS NOT NULL;
   `);
 
   // Legacy grain -> record_type rename before schema alignments/rebuilds

@@ -639,6 +639,56 @@ Query parameters:
 
 JSON payload includes `notes` (with `concepts` and `files`), flat `note_concepts` and `note_files`, `actions`, `entities`, `entity_edges` (filtered strictly to edges where **both** `source_id` and `target_id` are in the exported entity set), `sessions`, `trajectories`, `summaries` (with `claims` and `sources`), and `failure_patterns`. High-volume raw `observations`, `dead_letters`, `embedding` BLOBs, and `api_keys` are excluded.
 
+### `POST /maintenance/import`
+
+Unified single-writer import pipeline (`src/import/importService.ts`) used by the `neuralbrain import` CLI, the Dashboard UI, and `npm run migrate:agentmemory`. Defaults to **`dry_run: true`** (preview mode, zero DB writes).
+
+Request body:
+- `source`: `'agentmemory'` (default) | `'mcp-memory-json'` | `'generic'`
+- `dry_run`: boolean (default `true`; pass `false` to write)
+- `default_scope`: `'project'` | `'global'` | `'unknown'` (default `'unknown'`, Rule 4 fallback when a record omits scope/project)
+- `default_project`: string or `null` (required when `default_scope === 'project'`)
+- `raw`: raw JSON object, array, or JSONL string for service-side normalization
+- `source_url`: `http:` or `https:` URL fetched server-side when `raw` and `records` are omitted (SSRF-hardened against link-local/cloud metadata IPs and hosts; 10 MB limit)
+- `records`, `entities`, `edges`, `malformed`: pre-normalized payloads sent by the host CLI
+- `import_entities`: boolean (default `true`, for `mcp-memory-json`)
+- `map`: field mapping object (`{ id, title, content, type, scope, project, concepts, files, author, created_at, updated_at }`) for `generic` JSON/JSONL imports
+- `preview_limit`: max preview rows returned (default `100`, max `500`)
+
+Guarantees:
+- Routes every created note through `createNote` (`resolveScope`, `project_id` normalization, `redactSecrets`, `embed_queue`, and all 7 note types including `lesson`).
+- Enforces Rule 4 explicit scope: uses source scope/project if present, otherwise `default_scope`/`default_project`, falling back to `'unknown'` (never inferred from file paths).
+- Drops external scoring fields (`strength`, `importance`, `score`, `confidence`) per Rule 6.
+- Routes malformed records to `dead_letters` (`source = 'import'`) when `dry_run: false` (Rule 3).
+- Idempotent via `import_sources` `(source, source_id)` with deterministic `note_<sha256>` IDs; for `agentmemory`, existing legacy rows with matching raw ID and title are recorded in `import_sources` and reported as `skipped_legacy` without mutating the existing row.
+
+Response (`200`):
+
+```json
+{
+  "dry_run": true,
+  "source": "agentmemory",
+  "total_read": 12,
+  "imported": 0,
+  "would_import": 10,
+  "skipped_duplicate": 1,
+  "skipped_legacy": 1,
+  "failed": 0,
+  "entities_imported": 0,
+  "edges_imported": 0,
+  "project_scoped": 6,
+  "global_scoped": 2,
+  "unknown_scoped": 2,
+  "preview": [],
+  "errors": [],
+  "totalRead": 12
+}
+```
+
+### `POST /dashboard/api/migrate`
+
+Thin CSRF-protected alias of `POST /maintenance/import` (`src/routes/dashboard.ts`). Shares the same request/response contract (including `dry_run: true` by default and the `totalRead` legacy alias) and requires a valid dashboard session + CSRF header.
+
 ### `neuralbrain restore` CLI (Offline Only)
 
 Restoring a SQLite backup is strictly an offline CLI operation (`src/scripts/restore.ts`) to preserve Rule 2's single-writer WAL invariant:
@@ -669,6 +719,14 @@ HTTP-only CLI command (`src/cli.ts`) for cron or webhook-based reminder delivery
 - `neuralbrain reminders check [--json] [--webhook <url>] [--project <id>] [--include-children] [--no-ancestors] [--no-global] [--cooldown <dur>] [--dry-run] [--limit <n>]`
 - Without `--webhook`: calls `POST /actions/reminders/check`.
 - With `--webhook`: calls `POST /actions/reminders/check` with `dry_run: true`, POSTs `{ event: "neuralbrain.reminders.due", checked_at, count, reminders }` to the webhook URL, and calls `POST /actions/reminders/ack` only if the webhook returns HTTP 2xx and `--dry-run` is not set.
+
+### `neuralbrain import` CLI
+
+Host-side detection and HTTP-only import (`src/cli.ts`, never opens SQLite directly):
+- `neuralbrain import detect [--url <agentmemory-url>] [--json]` — scans the host for known external memory stores (AgentMemory live URL `http://127.0.0.1:3113/memories?limit=1000` or `AGENTMEMORY_SNAPSHOT_PATH` / common local snapshot/MCP `memory.json` paths).
+- `neuralbrain import preview --source <agentmemory|mcp-memory-json|generic> [--file <path> | --url <url>] [--api-url <url>] [--map k=v,...] [--scope <project|global|unknown>] [--project <id>] [--no-entities] [--json]` — normalizes on the host and POSTs to `POST /maintenance/import` with `dry_run: true`.
+- `neuralbrain import run --source <agentmemory|mcp-memory-json|generic> [--file <path> | --url <url>] [--api-url <url>] [--map k=v,...] [--scope <project|global|unknown>] [--project <id>] [--no-entities] [--yes] [--batch-size <n>] [--json]` — defaults to dry-run; pass `--yes` (`-y`) to apply writes in chunked batches (`1..500`, default `200`).
+- `npm run migrate:agentmemory` (`src/scripts/migrateAgentMemory.ts`) — HTTP-only compatibility wrapper delegating to `POST /maintenance/import` (honors `AGENTMEMORY_SNAPSHOT_PATH`, live-URL-then-snapshot fallback, defaults to dry-run, pass `--yes` to write).
 
 ### `GET /maintenance/api-keys`
 
