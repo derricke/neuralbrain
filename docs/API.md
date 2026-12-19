@@ -129,6 +129,7 @@ and temporal bias/validity adjustments.
   "max_tokens": 2000,
   "expand_session_neighbors": false,
   "dedupe_pairs": false,
+  "debug": false,
   "limit": 10
 }
 ```
@@ -140,6 +141,7 @@ and temporal bias/validity adjustments.
 collapses a prompt/response pair), optional `timeline_group` (`{ entity, position,
 total, is_latest_mention }` for observations in a multi-date timeline cluster,
 where `is_latest_mention` denotes the latest mention among the returned results),
+optional `score_breakdown` (when `debug: true` is passed),
 `record`, and `claims` / `sources` for derived rows. Top-level response metadata
 includes `mode` (`'hybrid' | 'bm25'`), `reranked` (boolean: `true` when
 cross-encoder reranking succeeded and reordered candidates, `false` when skipped
@@ -170,7 +172,15 @@ or `file_path` across `>= 2` distinct UTC dates), optional `tokens_used` and
 - `expand_session_neighbors` (optional boolean, default `false`): when `true`, expands top-K observation seed hits to fetch sibling observations in the same `(scope, project_id, session_id)` within `±3` turns (`turn_index`), scores them against the query (admitting `±2` adjacent turns without lexical/dense overlap and boosting already-gathered siblings), and promotes qualifying siblings into the candidate pool before reranking.
 - `dedupe_pairs` (optional boolean, default `false`; ignored in `snippet_mode: 'raw'`): when `true`, collapses `prompt`/`response` observation pairs sharing `(scope, project_id, session_id, pair_id)` into the higher-scoring primary slot and attaches a condensed 1-line `partner_preview` from its partner.
 - `timeline_group` & `timeline_clusters`: after final ranking, observations sharing a high-IDF extracted entity (or `file_path`) across `>= 2` distinct UTC `event_at` dates are grouped chronologically into top-level `timeline_clusters` (`{ entity, entity_type?, record_ids, dates, latest_record_id }`), and each participating observation receives `timeline_group: { entity, position, total, is_latest_mention }` (where `is_latest_mention` indicates the latest mention among the **returned** results, not necessarily the entire store). Notes are excluded and keep their explicit `supersedes` / `is_latest` chain.
-- `max_tokens` (optional integer in `[1, 1000000]`) greedily packs formatted results in descending relevance order and populates `tokens_used` and `truncated_by_budget` on the response. `tokens_used` is an approximate rendered content-text token estimate (`Math.max(1, Math.ceil(chars / 4))` summed over snippets, returned payload fields, summary claims, and attached `include_sources` metadata/previews, excluding JSON envelope syntax and record metadata keys), ensuring `tokens_used <= max_tokens` always holds. Invalid types or out-of-range values on `min_score`, `score_cliff_ratio`, `min_results`, `max_tokens`, `include_full_record`, `expand_session_neighbors`, or `dedupe_pairs` return `400 SCHEMA_INVALID`.
+- `max_tokens` (optional integer in `[1, 1000000]`) greedily packs formatted results in descending relevance order and populates `tokens_used` and `truncated_by_budget` on the response. `tokens_used` is an approximate rendered content-text token estimate (`Math.max(1, Math.ceil(chars / 4))` summed over snippets, returned payload fields, summary claims, and attached `include_sources` metadata/previews, excluding JSON envelope syntax and record metadata keys), ensuring `tokens_used <= max_tokens` always holds. Invalid types or out-of-range values on `min_score`, `score_cliff_ratio`, `min_results`, `max_tokens`, `include_full_record`, `expand_session_neighbors`, `dedupe_pairs`, or `debug` return `400 SCHEMA_INVALID`.
+- `debug` (optional boolean, default `false`; REST/dashboard-only — intentionally omitted from MCP `brain_search` to keep agent responses lean): when `true`, attaches `score_breakdown` (`SearchScoreBreakdown`) to each `SearchResultItem` with zero allocation/latency overhead when unset or `false` and no effect on result IDs, ordering, scores, filtering, or `max_tokens` packing. Non-boolean values (e.g., `"true"`) return `400 SCHEMA_INVALID`. Each `score_breakdown` contains:
+  - `mode`: `'hybrid' | 'bm25_only'`.
+  - Per-signal ranks (optional, omitted when signal did not match): `rank_dense`, `rank_bm25`, `rank_entity`, `rank_replacement`, `rank_temporal`, `rank_neighbor`.
+  - Effective post-merge signal scores (optional, omitted when inactive/`<= 0`; includes sub-query weighting via max-merge): `dense_score`, `bm25_score`, `entity_link_score`, `temporal_recall_score`, `session_neighbor_score`.
+  - `bm25_lexical_scale` (optional): weak-lexical BM25 dampening factor in temporal queries (omitted when `1.0`).
+  - Mode-specific fusion contributions: in `'hybrid'` mode, `dense_rrf`, `bm25_rrf`, `entity_graph_rrf`, `replacement_rrf`, `temporal_rrf`, `neighbor_rrf` (inactive `*_rrf` keys omitted); in `'bm25_only'` mode, `bm25_norm`, `entity_boost`, `replacement_boost`, `temporal_boost`, `neighbor_boost` (inactive `*_boost` keys emit `0`).
+  - `base_score` and split multipliers: `tier_multiplier`, `temporal_multiplier`, `kind_multiplier`, `density_multiplier`, `signal_multiplier`, `combined_multiplier`.
+  - Rerank diagnostics: `rerank_status` (`'reranked' | 'tail_scaled' | 'not_in_rerank_pool' | 'no_ce_score' | 'skipped' | 'failed_open'`), optional `pre_rerank_score` (captured before reranking; omitted on early-return `'skipped'`/`'failed_open'` paths), optional `reranker_ce_score` (raw cross-encoder score when present), and optional `tail_scale` (present only when `rerank_status === 'tail_scaled'`). Omits redundant `final_score` because it duplicates `item.score`.
 - `timings_ms` (`SearchStageTimingsMs`, always present): per-stage wall-clock latency breakdown in milliseconds with 13 keys: `total`, `parse`, `fts`, `temporal`, `embed`, `qdrant`, `dense_hydrate`, `dense_fallback`, `entity_graph`, `cosine_backfill`, `fusion`, `rerank`, and `post_process`. Because `embed` runs concurrently with `fts` and `temporal`, individual stage wall times can sum to more than `total`. For repeatable profiling, run `npx ts-node src/scripts/searchLatencyCheck.ts` (default isolated `:memory:` mode profiles BM25-only; pass `--url <baseUrl>` to profile the full hybrid dense path against a running service).
 - If `store_meta` mismatches config, this returns `200` with
   `"degraded": "vector search unavailable: <what differs>"` and BM25 + Entity-Graph

@@ -301,7 +301,7 @@ It builds a new collection and swaps an alias when it's done, so search never se
 3. **Short Term**: sessions and the next-actions queue.
 4. **Observations**: raw trajectories, observations, summaries with links to their sources, and session replay.
 5. **Graph**: notes, concepts, files, sessions, actions and summaries as a graph.
-6. **Search & Inject**: run a search and see the dense, BM25 and fused scores; preview what `/inject` would send.
+6. **Search & Inject**: run a search and inspect per-signal scores, multipliers, `reranked` status, and stage `timings_ms` via "Show score details"; preview what `/inject` would send.
 7. **System & AI**: online SQLite backups, full JSON/Markdown exports, external memory store import (upload or URL with interactive preview and explicit scope mapping), offline CLI restore instructions, failure patterns, dead letters, and the AI conformance tests.
 
 It doesn't use `innerHTML` or `localStorage`, and it runs under a strict CSP. Login is an `HttpOnly` cookie tied to the current API key, so rotating or revoking the key logs out every browser session.

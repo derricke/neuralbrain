@@ -497,6 +497,11 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
                 <span>include_history</span>
               </label>
 
+              <label class="checkbox-label">
+                <input id="searchCheckDebug" type="checkbox">
+                <span>Show score details</span>
+              </label>
+
               <div class="form-row-inline">
                 <label for="searchInputUserId" class="text-muted form-label-inline">USER:</label>
                 <input id="searchInputUserId" type="text" class="form-input input-w-130" placeholder="user_id">

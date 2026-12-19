@@ -80,6 +80,10 @@ fields or `snippet_mode: "raw"` for verbatim fields.
 Surfaces `"degraded"` verbatim when vector search is unavailable. An agent must
 be able to tell BM25-only results from hybrid ones.
 
+Note: `debug` and per-result `score_breakdown` diagnostics are intentionally
+**REST/dashboard-only** (`POST /search` and `/dashboard` **Search & Inject**) and
+are omitted from `brain_search` to keep MCP agent responses lean.
+
 Also returns additive `timings_ms` (`SearchStageTimingsMs`) with 13 per-stage
 wall-clock millisecond keys (`total`, `parse`, `fts`, `temporal`, `embed`,
 `qdrant`, `dense_hydrate`, `dense_fallback`, `entity_graph`, `cosine_backfill`,

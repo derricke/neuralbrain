@@ -100,6 +100,8 @@ export interface SearchRequest {
   expand_session_neighbors?: boolean;
   /** Collapse prompt/response observation pairs sharing a (scope, project_id, session_id, pair_id) into 1 result with partner_preview (default false; ignored in raw mode). */
   dedupe_pairs?: boolean;
+  /** Opt-in REST/dashboard flag returning per-result score_breakdown diagnostics (never exposed on MCP). */
+  debug?: boolean;
   limit?: number;
 }
 
@@ -132,6 +134,65 @@ export interface TimelineCluster {
   latest_record_id: string;
 }
 
+export type RerankStatus =
+  | 'reranked'
+  | 'tail_scaled'
+  | 'not_in_rerank_pool'
+  | 'no_ce_score'
+  | 'skipped'
+  | 'failed_open';
+
+/**
+ * Mode-aware per-signal ranking diagnostics for a single search result.
+ * Returned only on REST `POST /search` when `debug: true` (never on MCP `brain_search`).
+ * Omits `final_score` because it duplicates `item.score`.
+ */
+export interface SearchScoreBreakdown {
+  mode: 'hybrid' | 'bm25_only';
+  // Per-signal ranks (competition rank, or average rank for entity links)
+  rank_dense?: number;
+  rank_bm25?: number;
+  rank_entity?: number;
+  rank_replacement?: number;
+  rank_temporal?: number;
+  rank_neighbor?: number;
+  // Effective signal scores entering fusion (after sub-query weighting via max-merge in addCandidateDoc)
+  dense_score?: number;
+  bm25_score?: number;
+  entity_link_score?: number;
+  temporal_recall_score?: number;
+  session_neighbor_score?: number;
+  // Weak-lexical BM25 dampening factor in temporal queries (omitted when 1.0)
+  bm25_lexical_scale?: number;
+  // Hybrid mode RRF contributions
+  dense_rrf?: number;
+  bm25_rrf?: number;
+  entity_graph_rrf?: number;
+  replacement_rrf?: number;
+  temporal_rrf?: number;
+  neighbor_rrf?: number;
+  // BM25-only mode contributions (never mislabeled as *_rrf)
+  bm25_norm?: number;
+  entity_boost?: number;
+  replacement_boost?: number;
+  temporal_boost?: number;
+  neighbor_boost?: number;
+  // Pre-multiplier base score
+  base_score: number;
+  // Split multipliers
+  tier_multiplier: number;
+  temporal_multiplier: number;
+  kind_multiplier: number;
+  density_multiplier: number;
+  signal_multiplier: number;
+  combined_multiplier: number;
+  // Rerank diagnostics (pre_rerank_score is omitted on early-return skipped/failed_open paths)
+  pre_rerank_score?: number;
+  reranker_ce_score?: number;
+  rerank_status: RerankStatus;
+  tail_scale?: number;
+}
+
 export interface SearchResultItem {
   id: string;
   record_type: MemoryRecordType;
@@ -144,6 +205,8 @@ export interface SearchResultItem {
   partner_preview?: string;
   /** Deterministic chronological position within the most specific multi-date observation timeline cluster. */
   timeline_group?: TimelineGroupMeta;
+  /** Opt-in per-signal ranking diagnostics (present only when request `debug: true`). */
+  score_breakdown?: SearchScoreBreakdown;
   record: Record<string, any>;
   sources?: SearchSummarySource[];
   sources_total?: number;

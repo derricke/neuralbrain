@@ -2784,6 +2784,7 @@ export const dashboardJs = `
     const checkAncestors = document.getElementById('searchCheckAncestors');
     const checkChildren = document.getElementById('searchCheckChildren');
     const checkHistory = document.getElementById('searchCheckHistory');
+    const checkDebug = document.getElementById('searchCheckDebug');
     const fileInput = document.getElementById('searchInputFilePath');
     const userInput = document.getElementById('searchInputUserId');
     const afterInput = document.getElementById('searchInputAfter');
@@ -2834,6 +2835,9 @@ export const dashboardJs = `
       filters: Object.keys(filters).length > 0 ? filters : undefined,
       limit: 20
     };
+    if (checkDebug && checkDebug.checked) {
+      payload.debug = true;
+    }
 
     const resultsContainer = document.getElementById('searchResultsContainer');
     const metaBar = document.getElementById('searchMetaBar');
@@ -2870,6 +2874,115 @@ export const dashboardJs = `
     }
   }
 
+  function formatScoreNumber(val) {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return String(val);
+    return val.toFixed(4);
+  }
+
+  function createScoreBreakdownRow(label, value) {
+    return el('div', { className: 'score-breakdown-row' },
+      el('span', { className: 'score-breakdown-key' }, label),
+      el('span', { className: 'score-breakdown-val' }, value)
+    );
+  }
+
+  function createScoreBreakdownSection(title, entries) {
+    const valid = entries.filter((pair) => pair[1] !== undefined && pair[1] !== null && pair[1] !== '');
+    if (valid.length === 0) return null;
+    const rows = valid.map((pair) => createScoreBreakdownRow(pair[0], String(pair[1])));
+    return el('div', { className: 'score-breakdown-section' },
+      el('div', { className: 'score-breakdown-section-title' }, title),
+      el('div', { className: 'score-breakdown-grid' }, rows)
+    );
+  }
+
+  function createScoreBreakdownDetails(breakdown) {
+    if (!breakdown || typeof breakdown !== 'object') return null;
+
+    const isBm25Only = breakdown.mode === 'bm25_only';
+    const summaryText = 'Score details · ' + breakdown.mode + ' · rerank: ' + (breakdown.rerank_status || 'skipped');
+
+    const signalEntries = [
+      breakdown.rank_dense !== undefined ? ['rank_dense', breakdown.rank_dense] : null,
+      breakdown.rank_bm25 !== undefined ? ['rank_bm25', breakdown.rank_bm25] : null,
+      breakdown.rank_entity !== undefined ? ['rank_entity', breakdown.rank_entity] : null,
+      breakdown.rank_replacement !== undefined ? ['rank_replacement', breakdown.rank_replacement] : null,
+      breakdown.rank_temporal !== undefined ? ['rank_temporal', breakdown.rank_temporal] : null,
+      breakdown.rank_neighbor !== undefined ? ['rank_neighbor', breakdown.rank_neighbor] : null,
+      breakdown.dense_score !== undefined ? ['dense_score', formatScoreNumber(breakdown.dense_score)] : null,
+      breakdown.bm25_score !== undefined ? ['bm25_score', formatScoreNumber(breakdown.bm25_score)] : null,
+      breakdown.entity_link_score !== undefined ? ['entity_link_score', formatScoreNumber(breakdown.entity_link_score)] : null,
+      breakdown.temporal_recall_score !== undefined ? ['temporal_recall_score', formatScoreNumber(breakdown.temporal_recall_score)] : null,
+      breakdown.session_neighbor_score !== undefined ? ['session_neighbor_score', formatScoreNumber(breakdown.session_neighbor_score)] : null,
+      breakdown.bm25_lexical_scale !== undefined ? ['bm25_lexical_scale', formatScoreNumber(breakdown.bm25_lexical_scale)] : null
+    ].filter(Boolean);
+
+    const contribEntries = isBm25Only
+      ? [
+          breakdown.bm25_norm !== undefined ? ['bm25_norm', formatScoreNumber(breakdown.bm25_norm)] : null,
+          breakdown.entity_boost !== undefined ? ['entity_boost', formatScoreNumber(breakdown.entity_boost)] : null,
+          breakdown.replacement_boost !== undefined ? ['replacement_boost', formatScoreNumber(breakdown.replacement_boost)] : null,
+          breakdown.temporal_boost !== undefined ? ['temporal_boost', formatScoreNumber(breakdown.temporal_boost)] : null,
+          breakdown.neighbor_boost !== undefined ? ['neighbor_boost', formatScoreNumber(breakdown.neighbor_boost)] : null,
+          ['base_score', formatScoreNumber(breakdown.base_score)]
+        ].filter(Boolean)
+      : [
+          breakdown.dense_rrf !== undefined ? ['dense_rrf', formatScoreNumber(breakdown.dense_rrf)] : null,
+          breakdown.bm25_rrf !== undefined ? ['bm25_rrf', formatScoreNumber(breakdown.bm25_rrf)] : null,
+          breakdown.entity_graph_rrf !== undefined ? ['entity_graph_rrf', formatScoreNumber(breakdown.entity_graph_rrf)] : null,
+          breakdown.replacement_rrf !== undefined ? ['replacement_rrf', formatScoreNumber(breakdown.replacement_rrf)] : null,
+          breakdown.temporal_rrf !== undefined ? ['temporal_rrf', formatScoreNumber(breakdown.temporal_rrf)] : null,
+          breakdown.neighbor_rrf !== undefined ? ['neighbor_rrf', formatScoreNumber(breakdown.neighbor_rrf)] : null,
+          ['base_score', formatScoreNumber(breakdown.base_score)]
+        ].filter(Boolean);
+
+    const multEntries = [
+      ['tier_multiplier', formatScoreNumber(breakdown.tier_multiplier)],
+      ['temporal_multiplier', formatScoreNumber(breakdown.temporal_multiplier)],
+      ['kind_multiplier', formatScoreNumber(breakdown.kind_multiplier)],
+      ['density_multiplier', formatScoreNumber(breakdown.density_multiplier)],
+      ['signal_multiplier', formatScoreNumber(breakdown.signal_multiplier)],
+      ['combined_multiplier', formatScoreNumber(breakdown.combined_multiplier)]
+    ];
+
+    const rerankEntries = [
+      ['rerank_status', breakdown.rerank_status || 'skipped'],
+      breakdown.pre_rerank_score !== undefined ? ['pre_rerank_score', formatScoreNumber(breakdown.pre_rerank_score)] : null,
+      breakdown.reranker_ce_score !== undefined ? ['reranker_ce_score', formatScoreNumber(breakdown.reranker_ce_score)] : null,
+      breakdown.tail_scale !== undefined ? ['tail_scale', formatScoreNumber(breakdown.tail_scale)] : null
+    ].filter(Boolean);
+
+    const body = el('div', { className: 'score-breakdown-body' });
+    const sigSection = createScoreBreakdownSection('SIGNALS & RANKS', signalEntries);
+    const contribSection = createScoreBreakdownSection(isBm25Only ? 'BM25-ONLY CONTRIBUTIONS' : 'RRF CONTRIBUTIONS', contribEntries);
+    const multSection = createScoreBreakdownSection('MULTIPLIERS', multEntries);
+    const rerankSection = createScoreBreakdownSection('RERANK', rerankEntries);
+
+    if (sigSection) body.appendChild(sigSection);
+    if (contribSection) body.appendChild(contribSection);
+    if (multSection) body.appendChild(multSection);
+    if (rerankSection) body.appendChild(rerankSection);
+
+    return el('details', { className: 'accordion-card score-breakdown-details' },
+      el('summary', { className: 'accordion-summary score-breakdown-summary' }, summaryText),
+      body
+    );
+  }
+
+  function createTimingsDetails(timings) {
+    if (!timings || typeof timings !== 'object') return null;
+    const keys = Object.keys(timings).filter((k) => typeof timings[k] === 'number' && Number.isFinite(timings[k]));
+    if (keys.length === 0) return null;
+    const entries = keys.map((k) => [k, timings[k] + 'ms']);
+    const totalLabel = typeof timings.total === 'number' ? 'Stage timings (' + timings.total + 'ms total)' : 'Stage timings';
+    return el('details', { className: 'accordion-card score-timings-details' },
+      el('summary', { className: 'accordion-summary score-breakdown-summary' }, totalLabel),
+      el('div', { className: 'score-breakdown-body' },
+        createScoreBreakdownSection('STAGE LATENCIES', entries)
+      )
+    );
+  }
+
   function renderSearchResults(data, durationMs) {
     const resultsContainer = document.getElementById('searchResultsContainer');
     const metaBar = document.getElementById('searchMetaBar');
@@ -2885,6 +2998,12 @@ export const dashboardJs = `
     metaBar.appendChild(modeBadge);
     metaBar.appendChild(countBadge);
 
+    if (typeof data.reranked === 'boolean') {
+      metaBar.appendChild(
+        createBadge(data.reranked ? 'RERANKED: YES' : 'RERANKED: NO', data.reranked ? 'emerald' : 'subtle', true)
+      );
+    }
+
     if (data.degraded) {
       const degradedBanner = createBadge(data.degraded, 'rose', true, 'alert');
       degradedBanner.style.marginLeft = 'auto';
@@ -2892,6 +3011,11 @@ export const dashboardJs = `
     }
 
     resultsContainer.replaceChildren();
+
+    const timingsDetails = createTimingsDetails(data.timings_ms);
+    if (timingsDetails) {
+      resultsContainer.appendChild(timingsDetails);
+    }
 
     if (!data.results || data.results.length === 0) {
       resultsContainer.appendChild(
@@ -2997,6 +3121,11 @@ export const dashboardJs = `
       card.appendChild(createProvenanceLine(
         'source: ' + recordType + ' · ' + item.id + ' · ' + formatTimestamp(tsVal)
       ));
+
+      const scoreDetails = createScoreBreakdownDetails(item.score_breakdown);
+      if (scoreDetails) {
+        card.appendChild(scoreDetails);
+      }
 
       resultsContainer.appendChild(card);
     });
