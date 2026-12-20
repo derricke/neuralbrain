@@ -296,7 +296,7 @@ It builds a new collection and swaps an alias when it's done, so search never se
 
 <http://127.0.0.1:3737/dashboard> has seven tabs:
 
-1. **Overview**: counts for every table, dead-letter and embed-queue depth, scope breakdown.
+1. **Overview**: counts for every table, dead-letter and embed-queue depth, scope breakdown, plus a guided **First-run setup** checklist on fresh stores (API key check/claim, `neuralbrain install-agent` / `brain_save` setup, and a shortcut to **Search & Inject**). It hides automatically once any memory record exists, and in-session dismissal resets on full page reload (zero `localStorage`).
 2. **Long Term**: notes and lessons, their concepts and files, the queue for fixing `unknown` scope, and hygiene indicators (expired notes, sibling-head conflicts, potential overlaps) with Retire/Supersede actions.
 3. **Short Term**: sessions and the next-actions queue.
 4. **Observations**: raw trajectories, observations, summaries with links to their sources, and session replay.

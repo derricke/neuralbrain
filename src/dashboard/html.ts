@@ -283,6 +283,9 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
     <main class="app-main">
     <!-- Tab 1: Overview & Memory Layers -->
     <section id="paneOverview" class="tab-pane active" role="tabpanel" aria-labelledby="tabBtnOverview">
+      <!-- First-run Onboarding Checklist (zero-schema, in-session dismiss) -->
+      <div id="onboardingChecklistContainer" class="onboarding-checklist-container hidden" aria-label="First-run onboarding checklist"></div>
+
       <!-- 2-Column Overview Hero: Live Feed (1/2) + Brain Health & Store Stats (1/2) -->
       <div class="overview-hero-grid">
         <!-- Left Column: Real-Time Live Feed (SSE) -->

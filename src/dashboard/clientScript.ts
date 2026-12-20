@@ -1,3 +1,5 @@
+import { computeOnboardingState } from './onboarding';
+
 export const dashboardJs = `
 // Neuralbrain - Operator Command Center Frontend Logic
 // Built with 100% safe DOM methods (createElement, textContent, replaceChildren)
@@ -47,6 +49,11 @@ export const dashboardJs = `
   let isSessionAuthenticated = false;
   let sessionKeyName = '';
   let authRequiredFlag = true;
+
+  // In-session onboarding dismissal (intentionally resets on full page reload:
+  // zero localStorage and zero new DB table by design).
+  let onboardingDismissed = false;
+  ${computeOnboardingState.toString()}
 
   // Real-time SSE Live Feed state
   const MAX_LIVE_FEED_ROWS = 100;
@@ -1456,8 +1463,149 @@ export const dashboardJs = `
     }
   }
 
+  function renderOnboardingChecklist() {
+    const container = document.getElementById('onboardingChecklistContainer');
+    if (!container) return;
+
+    const authStatus = {
+      bootstrap_required: isBootstrapRequired,
+      auth_required: authRequiredFlag
+    };
+    const state = computeOnboardingState(authStatus, statsData, onboardingDismissed);
+
+    if (!state.visible) {
+      container.classList.add('hidden');
+      container.replaceChildren();
+      return;
+    }
+
+    const createCopyCmdRow = (cmdText, label) => {
+      const btnCopy = el('button', {
+        type: 'button',
+        className: 'btn onboarding-copy-btn',
+        title: 'Copy ' + label
+      }, el('span', { className: 'btn-label' }, 'Copy'));
+      btnCopy.addEventListener('click', async () => {
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(cmdText);
+            setButtonLabel(btnCopy, 'Copied');
+            showToast('Copied command: ' + cmdText, 'emerald', 2500);
+            setTimeout(() => setButtonLabel(btnCopy, 'Copy'), 1800);
+          } else {
+            showToast('Clipboard unavailable. Copy manually: ' + cmdText, 'amber', 4000);
+          }
+        } catch {
+          showToast('Copy failed. Copy manually: ' + cmdText, 'amber', 4000);
+        }
+      });
+      return el('div', { className: 'onboarding-cmd-row' },
+        el('code', { className: 'onboarding-cmd-code', textContent: cmdText }),
+        btnCopy
+      );
+    };
+
+    const step1Done = state.steps.apiKey.done;
+    const step1Actions = [];
+    if (state.steps.apiKey.showClaimCta) {
+      const btnClaim = el('button', {
+        id: 'btnOnboardingClaimKey',
+        type: 'button',
+        className: 'btn btn-primary onboarding-action-btn',
+        title: 'Claim initial operator API key'
+      }, el('span', { className: 'btn-label' }, 'Claim First API Key'));
+      btnClaim.addEventListener('click', () => runGenerateApiKey());
+      step1Actions.push(btnClaim);
+    }
+
+    const step2Done = state.steps.firstMemory.done;
+
+    const btnSearchCta = el('button', {
+      id: 'btnOnboardingTrySearch',
+      type: 'button',
+      className: 'btn onboarding-action-btn',
+      title: 'Open Search & Inject workbench'
+    }, el('span', { className: 'btn-label' }, 'Open Search & Inject'));
+    btnSearchCta.addEventListener('click', () => switchTab('search'));
+
+    const btnDismiss = el('button', {
+      id: 'btnOnboardingDismiss',
+      type: 'button',
+      className: 'btn onboarding-dismiss-btn',
+      title: 'Hide checklist for this browser session'
+    }, el('span', { className: 'btn-label' }, 'Dismiss'));
+    btnDismiss.addEventListener('click', () => {
+      onboardingDismissed = true;
+      renderOnboardingChecklist();
+    });
+
+    const card = el('section', {
+      className: 'card onboarding-card',
+      'aria-labelledby': 'onboardingHeading'
+    },
+      el('div', { className: 'card-header onboarding-header' },
+        el('div', {},
+          el('h2', { id: 'onboardingHeading', className: 'card-title onboarding-title' }, 'First-run setup'),
+          el('div', { className: 'card-subtitle' },
+            'Complete these steps to verify your store and capture your first memory. Dismissal applies to this browser session only.'
+          )
+        ),
+        el('div', { className: 'onboarding-header-actions' },
+          createBadge('FRESH STORE', 'amber', true),
+          btnDismiss
+        )
+      ),
+      el('ol', { className: 'onboarding-steps' },
+        el('li', { className: 'onboarding-step' + (step1Done ? ' is-done' : '') },
+          el('div', { className: 'onboarding-step-head' },
+            el('span', { className: 'onboarding-step-index', 'aria-hidden': 'true' }, step1Done ? '✓' : '1'),
+            el('span', { className: 'onboarding-step-title' }, 'Claim or verify API key'),
+            createBadge(step1Done ? 'DONE' : 'PENDING', step1Done ? 'emerald' : 'amber', true)
+          ),
+          el('p', { className: 'onboarding-step-desc' },
+            step1Done
+              ? 'An active API key is configured. Keys are never displayed here.'
+              : state.steps.apiKey.showClaimCta
+                ? 'No active API key exists yet. Claim the initial operator key to protect this instance.'
+                : 'No active API key is registered yet. Sign in or create a key from your CLI before connecting agents.'
+          ),
+          step1Actions.length > 0 ? el('div', { className: 'onboarding-step-actions' }, ...step1Actions) : null
+        ),
+        el('li', { className: 'onboarding-step' + (step2Done ? ' is-done' : '') },
+          el('div', { className: 'onboarding-step-head' },
+            el('span', { className: 'onboarding-step-index', 'aria-hidden': 'true' }, step2Done ? '✓' : '2'),
+            el('span', { className: 'onboarding-step-title' }, 'Connect an agent or store your first memory'),
+            createBadge(step2Done ? 'DONE' : 'WAITING', step2Done ? 'emerald' : 'subtle', true)
+          ),
+          el('p', { className: 'onboarding-step-desc' },
+            'Connect Antigravity, Claude Code, or Cursor with the CLI below. Saving a note via MCP brain_save (or a capture hook) completes this step, even if BRAIN_CAPTURE=0 is set.'
+          ),
+          el('div', { className: 'onboarding-cmd-list' },
+            createCopyCmdRow('neuralbrain install-agent', 'install-agent command'),
+            createCopyCmdRow('neuralbrain install-agent --check', 'agent check command')
+          )
+        ),
+        el('li', { className: 'onboarding-step' },
+          el('div', { className: 'onboarding-step-head' },
+            el('span', { className: 'onboarding-step-index', 'aria-hidden': 'true' }, '3'),
+            el('span', { className: 'onboarding-step-title' }, 'Run a test search'),
+            createBadge('OPTIONAL', 'subtle', true)
+          ),
+          el('p', { className: 'onboarding-step-desc' },
+            'Inspect hybrid dense + BM25 retrieval and /inject payloads in the Search & Inject tab.'
+          ),
+          el('div', { className: 'onboarding-step-actions' }, btnSearchCta)
+        )
+      )
+    );
+
+    container.classList.remove('hidden');
+    container.replaceChildren(card);
+  }
+
   // Render Header & Tab 1 Overview (supports SWR 'updating' label)
   function renderHeaderAndOverview(isStaleRevalidating = false) {
+    renderOnboardingChecklist();
     if (!statsData) return;
 
     const health = statsData.health || {};

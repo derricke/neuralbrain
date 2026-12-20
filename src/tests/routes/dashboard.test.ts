@@ -14,6 +14,7 @@ import { createAction } from '../../memory/actionStore';
 import { upsertEntity } from '../../memory/graphStore';
 import { startSession } from '../../memory/sessionStore';
 import { recordDeadLetter } from '../../memory/deadLetterStore';
+import { computeOnboardingState } from '../../dashboard/onboarding';
 
 describe('Web Operator Dashboard & UI Route Tests', () => {
   const originalEnv = { ...process.env };
@@ -1249,6 +1250,196 @@ describe('Web Operator Dashboard & UI Route Tests', () => {
       expect(jsRes.text).toContain('liveReconnectTimer');
       expect(jsRes.text).not.toContain('scheduleStatsRefresh');
       expect(() => new vm.Script(jsRes.text)).not.toThrow();
+    });
+  });
+
+  describe('First-Run Onboarding Checklist (NB-12)', () => {
+    const emptyStats = {
+      counts: {
+        observations: { total: 0, archived: 0 },
+        notes: { total: 0 },
+        trajectories: { total: 0, archived: 0 },
+      },
+      sessions: { total: 0 },
+    };
+
+    it('computeOnboardingState handles fresh, auth, sessions-only, archived-only, populated, unknown, and dismissed states', () => {
+      // Fresh + bootstrap_required + auth disabled -> Claim CTA visible
+      expect(
+        computeOnboardingState({ bootstrap_required: true, auth_required: false }, emptyStats, false)
+      ).toEqual({
+        status: 'fresh',
+        visible: true,
+        fresh: true,
+        totalRecords: 0,
+        steps: {
+          apiKey: { done: false, showClaimCta: true },
+          firstMemory: { done: false },
+          testSearch: { optional: true },
+        },
+      });
+
+      // Fresh + bootstrap_required + auth enabled -> Claim CTA hidden (handled by login gate)
+      const freshBootstrapAuthReq = computeOnboardingState(
+        { bootstrap_required: true, auth_required: true },
+        emptyStats,
+        false
+      );
+      expect(freshBootstrapAuthReq.status).toBe('fresh');
+      expect(freshBootstrapAuthReq.visible).toBe(true);
+      expect(freshBootstrapAuthReq.steps.apiKey).toEqual({ done: false, showClaimCta: false });
+
+      // Fresh + authenticated -> Step 1 done, checklist visible
+      const freshAuthed = computeOnboardingState(
+        { bootstrap_required: false, auth_required: true },
+        emptyStats,
+        false
+      );
+      expect(freshAuthed.status).toBe('fresh');
+      expect(freshAuthed.visible).toBe(true);
+      expect(freshAuthed.steps.apiKey.done).toBe(true);
+      expect(freshAuthed.steps.apiKey.showClaimCta).toBe(false);
+      expect(freshAuthed.steps.firstMemory.done).toBe(false);
+
+      // Sessions-only store -> not fresh, hidden
+      const sessionsOnly = computeOnboardingState(
+        { bootstrap_required: false, auth_required: true },
+        { ...emptyStats, sessions: { total: 1 } },
+        false
+      );
+      expect(sessionsOnly.status).toBe('populated');
+      expect(sessionsOnly.visible).toBe(false);
+      expect(sessionsOnly.steps.firstMemory.done).toBe(true);
+
+      // Archived observations only -> not fresh, hidden
+      const obsArchivedOnly = computeOnboardingState(
+        { bootstrap_required: false, auth_required: true },
+        {
+          ...emptyStats,
+          counts: {
+            ...emptyStats.counts,
+            observations: { total: 0, archived: 2 },
+          },
+        },
+        false
+      );
+      expect(obsArchivedOnly.status).toBe('populated');
+      expect(obsArchivedOnly.visible).toBe(false);
+      expect(obsArchivedOnly.totalRecords).toBe(2);
+
+      // Archived trajectories only -> not fresh, hidden
+      const trajArchivedOnly = computeOnboardingState(
+        { bootstrap_required: false, auth_required: true },
+        {
+          ...emptyStats,
+          counts: {
+            ...emptyStats.counts,
+            trajectories: { total: 0, archived: 1 },
+          },
+        },
+        false
+      );
+      expect(trajArchivedOnly.status).toBe('populated');
+      expect(trajArchivedOnly.visible).toBe(false);
+      expect(trajArchivedOnly.totalRecords).toBe(1);
+
+      // Populated notes -> not fresh, hidden
+      const populatedNotes = computeOnboardingState(
+        { bootstrap_required: false, auth_required: true },
+        {
+          ...emptyStats,
+          counts: {
+            ...emptyStats.counts,
+            notes: { total: 3 },
+          },
+        },
+        false
+      );
+      expect(populatedNotes.status).toBe('populated');
+      expect(populatedNotes.visible).toBe(false);
+      expect(populatedNotes.totalRecords).toBe(3);
+
+      // Missing / null / malformed / NaN stats -> unknown, hidden
+      for (const badStats of [
+        null,
+        undefined,
+        {},
+        { counts: null },
+        {
+          counts: {
+            observations: { total: Number.NaN, archived: 0 },
+            notes: { total: 0 },
+            trajectories: { total: 0, archived: 0 },
+          },
+          sessions: { total: 0 },
+        },
+      ]) {
+        const res = computeOnboardingState({ bootstrap_required: false, auth_required: true }, badStats as any, false);
+        expect(res.status).toBe('unknown');
+        expect(res.visible).toBe(false);
+      }
+
+      // Dismissed fresh store -> dismissed, hidden
+      const dismissed = computeOnboardingState(
+        { bootstrap_required: false, auth_required: true },
+        emptyStats,
+        true
+      );
+      expect(dismissed.status).toBe('dismissed');
+      expect(dismissed.visible).toBe(false);
+      expect(dismissed.fresh).toBe(true);
+    });
+
+    it('renders onboarding container and ships valid computeOnboardingState in /dashboard/app.js', async () => {
+      const [htmlRes, jsRes] = await Promise.all([
+        request(app).get('/dashboard'),
+        request(app).get('/dashboard/app.js'),
+      ]);
+
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.text).toContain('id="onboardingChecklistContainer"');
+      expect(jsRes.status).toBe(200);
+      expect(jsRes.text).toContain('function computeOnboardingState');
+      expect(jsRes.text).toContain('function renderOnboardingChecklist');
+      expect(jsRes.text).toContain('onboardingDismissed');
+      expect(jsRes.text).toContain("switchTab('search')");
+      expect(jsRes.text).toContain('neuralbrain install-agent');
+      expect(jsRes.text).toContain('brain_save');
+      expect(() => new vm.Script(jsRes.text)).not.toThrow();
+
+      // Verify the exact serialized helper inside app.js executes identically in vm
+      const match = jsRes.text.match(/function computeOnboardingState\([\s\S]*?\n  \}/);
+      expect(match).not.toBeNull();
+      const fnSource = match![0].replace(/\n  \}$/, '\n}');
+      const sandboxResult = vm.runInNewContext(
+        `${fnSource}; computeOnboardingState({ bootstrap_required: true, auth_required: false }, { counts: { observations: { total: 0, archived: 0 }, notes: { total: 0 }, trajectories: { total: 0, archived: 0 } }, sessions: { total: 0 } }, false);`
+      );
+      expect(sandboxResult.status).toBe('fresh');
+      expect(sandboxResult.visible).toBe(true);
+      expect(sandboxResult.steps.apiKey.showClaimCta).toBe(true);
+    });
+
+    it('empty :memory: DB /dashboard/api/stats returns zero totals for every field read by computeOnboardingState', async () => {
+      const res = await request(app)
+        .get('/dashboard/api/stats')
+        .set('Authorization', `Bearer ${testApiKey}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.counts.observations.total).toBe(0);
+      expect(res.body.counts.observations.archived).toBe(0);
+      expect(res.body.counts.notes.total).toBe(0);
+      expect(res.body.counts.trajectories.total).toBe(0);
+      expect(res.body.counts.trajectories.archived).toBe(0);
+      expect(res.body.sessions.total).toBe(0);
+
+      const state = computeOnboardingState(
+        { bootstrap_required: false, auth_required: true },
+        res.body,
+        false
+      );
+      expect(state.status).toBe('fresh');
+      expect(state.visible).toBe(true);
+      expect(state.totalRecords).toBe(0);
     });
   });
 });
