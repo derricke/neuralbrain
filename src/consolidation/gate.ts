@@ -277,9 +277,9 @@ export function verifyAndStoreSummary(
           const placeholders = chunk.map(() => '?').join(',');
           const archivedRows = db
             .prepare(`
-              SELECT original_observation_id AS id, scope, project_id, note_ref, task_ref,
-                     session_id, agent, kind, tool_name, file_path, input, output,
-                     duration_ms, failed, created_at, archived_at
+              SELECT original_observation_id AS id, scope, project_id, user_id, agent_id,
+                     note_ref, task_ref, session_id, agent, kind, tool_name, file_path,
+                     input, output, duration_ms, failed, created_at, archived_at
               FROM observations_archive
               WHERE original_observation_id IN (${placeholders})
             `)
@@ -383,16 +383,31 @@ export function verifyAndStoreSummary(
       const producerModel = submission.producer_model || null;
       const promptVersion = submission.prompt_version || 'extract-v1';
 
+      const distinctUserIds = new Set(
+        sourceObservations
+          .map((o) => (typeof o.user_id === 'string' ? o.user_id.trim() : ''))
+          .filter(Boolean)
+      );
+      const summaryUserId = distinctUserIds.size === 1 ? Array.from(distinctUserIds)[0] : null;
+      const distinctAgentIds = new Set(
+        sourceObservations
+          .map((o) => (typeof o.agent_id === 'string' ? o.agent_id.trim() : ''))
+          .filter(Boolean)
+      );
+      const summaryAgentId = distinctAgentIds.size === 1 ? Array.from(distinctAgentIds)[0] : null;
+
       db.prepare(`
         INSERT INTO summaries (
-          id, scope, project_id, kind, window_from, window_to, outcome,
+          id, scope, project_id, user_id, agent_id, kind, window_from, window_to, outcome,
           producer_tier, producer_model, prompt_version, verified, version,
           supersedes, is_latest, sources_expired, embedding, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, NULL, 1, 0, NULL, unixepoch())
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, NULL, 1, 0, NULL, unixepoch())
       `).run(
         summaryId,
         lease.scope,
         lease.project_id,
+        summaryUserId,
+        summaryAgentId,
         lease.kind,
         windowFrom,
         windowTo,

@@ -536,6 +536,87 @@ describe('HTTP API routes', () => {
     ]);
   });
 
+  it('filters GET /inject latest_session_summary and GET /summaries by user_id', async () => {
+    const db = getDb();
+
+    // Create ended sessions for Alice and Bob in the same project (Bob's is newer + explicit handoff)
+    await request(app)
+      .post('/sessions/start')
+      .set('Authorization', `Bearer ${testApiKey}`)
+      .send({
+        id: 'sess-inject-alice',
+        scope: 'project',
+        project_id: 'acme',
+        user_id: 'alice',
+        agent_id: 'claude-a',
+      })
+      .expect(201);
+    await request(app)
+      .post('/sessions/sess-inject-alice/end')
+      .set('Authorization', `Bearer ${testApiKey}`)
+      .send({ status: 'completed', summary: 'Alice finished auth refactor' })
+      .expect(200);
+
+    await request(app)
+      .post('/sessions/start')
+      .set('Authorization', `Bearer ${testApiKey}`)
+      .send({
+        id: 'sess-inject-bob',
+        scope: 'project',
+        project_id: 'acme',
+        user_id: 'bob',
+        agent_id: 'cursor-b',
+      })
+      .expect(201);
+    await request(app)
+      .post('/sessions/sess-inject-bob/end')
+      .set('Authorization', `Bearer ${testApiKey}`)
+      .send({ status: 'completed', summary: 'Bob secret billing migration' })
+      .expect(200);
+
+    // Without user_id, newest session (Bob) is returned
+    const sharedInject = await request(app)
+      .get('/inject?project_id=acme')
+      .set('Authorization', `Bearer ${testApiKey}`)
+      .expect(200);
+    expect(sharedInject.body.latest_session_summary?.id).toBe('sess-inject-bob');
+
+    // With user_id=alice, latest_session_summary is isolated to Alice
+    const aliceInject = await request(app)
+      .get('/inject?project_id=acme&user_id=alice')
+      .set('Authorization', `Bearer ${testApiKey}`)
+      .expect(200);
+    expect(aliceInject.body.latest_session_summary?.id).toBe('sess-inject-alice');
+    expect(aliceInject.body.latest_session_summary?.user_id).toBe('alice');
+
+    // With user_id=charlie (no sessions), latest_session_summary is null (never leaks Bob)
+    const charlieInject = await request(app)
+      .get('/inject?project_id=acme&user_id=charlie')
+      .set('Authorization', `Bearer ${testApiKey}`)
+      .expect(200);
+    expect(charlieInject.body.latest_session_summary).toBeNull();
+
+    // GET /summaries filters by user_id and normalizes project_id
+    db.prepare(`
+      INSERT INTO summaries (id, scope, project_id, user_id, kind, producer_tier, prompt_version, verified, is_latest)
+      VALUES
+        ('sum-alice-1', 'project', 'acme', 'alice', 'session', 'agent', 'v1', 1, 1),
+        ('sum-bob-1', 'project', 'acme', 'bob', 'session', 'agent', 'v1', 1, 1)
+    `).run();
+
+    const aliceSummaries = await request(app)
+      .get('/summaries?project_id=Acme&user_id=alice')
+      .set('Authorization', `Bearer ${testApiKey}`)
+      .expect(200);
+    expect(aliceSummaries.body.map((s: any) => s.id)).toEqual(['sum-alice-1']);
+
+    const allSummaries = await request(app)
+      .get('/summaries?project_id=Acme')
+      .set('Authorization', `Bearer ${testApiKey}`)
+      .expect(200);
+    expect(allSummaries.body.map((s: any) => s.id).sort()).toEqual(['sum-alice-1', 'sum-bob-1']);
+  });
+
   it('supports Entity Graph HTTP CRUD (entities, edges, multi-hop /graph, DELETE) and 3-signal RRF search', async () => {
     // 1. Create entities in two sibling subprojects + global
     const entGenRes = await request(app)

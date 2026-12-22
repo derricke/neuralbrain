@@ -623,4 +623,35 @@ describe('trajectory schema alignment on an existing store', () => {
     };
     expect(stored.description.length).toBeLessThanOrEqual(1000);
   });
+
+  it('preserves unanimous user_id and mode agent_id when sweeping idle sessions and leaves mixed-user user_id null', () => {
+    process.env.DATABASE_URL = ':memory:';
+    const db = getDb();
+    const twoHoursAgo = nowSec() - 7200;
+
+    db.prepare(`
+      INSERT INTO observations (
+        id, scope, project_id, user_id, agent_id, session_id, agent, kind, tool_name,
+        input, output, duration_ms, failed, created_at
+      ) VALUES
+        ('obs_u1', 'project', 'proj-user-sweep', 'alice', 'claude-1', 'sess-alice-idle', 'claude-code', 'prompt', NULL, 'Fix login bug', NULL, 100, 0, ?),
+        ('obs_u2', 'project', 'proj-user-sweep', 'alice', 'claude-1', 'sess-alice-idle', 'claude-code', 'tool_call', 'Edit', 'login.ts', 'ok', 150, 0, ?),
+        ('obs_m1', 'project', 'proj-user-sweep', 'alice', 'claude-1', 'sess-mixed-idle', 'claude-code', 'prompt', NULL, 'Shared session', NULL, 50, 0, ?),
+        ('obs_m2', 'project', 'proj-user-sweep', 'bob', 'cursor-2', 'sess-mixed-idle', 'cursor', 'tool_call', 'Bash', 'npm test', 'ok', 50, 0, ?)
+    `).run(twoHoursAgo, twoHoursAgo + 1, twoHoursAgo, twoHoursAgo + 1);
+
+    const res = sweepIdleSessions({ idleMinutes: 30 });
+    expect(res.swept).toBe(2);
+
+    const aliceTraj = db
+      .prepare('SELECT user_id, agent_id FROM trajectories WHERE session_id = ?')
+      .get('sess-alice-idle') as { user_id: string | null; agent_id: string | null };
+    expect(aliceTraj.user_id).toBe('alice');
+    expect(aliceTraj.agent_id).toBe('claude-1');
+
+    const mixedTraj = db
+      .prepare('SELECT user_id, agent_id FROM trajectories WHERE session_id = ?')
+      .get('sess-mixed-idle') as { user_id: string | null; agent_id: string | null };
+    expect(mixedTraj.user_id).toBeNull();
+  });
 });

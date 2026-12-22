@@ -926,10 +926,14 @@ function pickPreferredLatestSession(
  */
 export function getLatestSessionSummary(
   projectId?: string,
-  options?: { includeAncestors?: boolean }
+  options?: { includeAncestors?: boolean; userId?: string }
 ): SessionRecord | null {
   const db = getDb();
   const cleanProject = typeof projectId === 'string' ? projectId.trim() || null : null;
+  const cleanUserId =
+    typeof options?.userId === 'string' && options.userId.trim() ? options.userId.trim() : null;
+  const userClause = cleanUserId ? ' AND user_id = ?' : '';
+  const userParams = cleanUserId ? [cleanUserId] : [];
 
   if (cleanProject) {
     const norm = normalizeProjectId(cleanProject);
@@ -937,7 +941,7 @@ export function getLatestSessionSummary(
     const newestStmt = db.prepare(
       `
       SELECT * FROM sessions
-      WHERE project_id = ? AND scope = 'project'
+      WHERE project_id = ? AND scope = 'project'${userClause}
         AND ended_at IS NOT NULL
         AND summary IS NOT NULL AND summary != ''
       ORDER BY ended_at DESC, rowid DESC
@@ -947,7 +951,7 @@ export function getLatestSessionSummary(
     const handoffStmt = db.prepare(
       `
       SELECT * FROM sessions
-      WHERE project_id = ? AND scope = 'project'
+      WHERE project_id = ? AND scope = 'project'${userClause}
         AND ended_at IS NOT NULL
         AND summary IS NOT NULL AND summary != ''
         AND ${EXPLICIT_HANDOFF_PREDICATE}
@@ -956,7 +960,7 @@ export function getLatestSessionSummary(
       `
     );
 
-    const exactRow = pickPreferredLatestSession(newestStmt, handoffStmt, targetProject);
+    const exactRow = pickPreferredLatestSession(newestStmt, handoffStmt, targetProject, ...userParams);
     if (exactRow) {
       return {
         ...exactRow,
@@ -967,7 +971,7 @@ export function getLatestSessionSummary(
     if (options?.includeAncestors !== false) {
       const ancestors = getProjectAncestors(targetProject).slice(0, -1).reverse();
       for (const ancestor of ancestors) {
-        const ancestorRow = pickPreferredLatestSession(newestStmt, handoffStmt, ancestor);
+        const ancestorRow = pickPreferredLatestSession(newestStmt, handoffStmt, ancestor, ...userParams);
         if (ancestorRow) {
           return {
             ...ancestorRow,
@@ -983,7 +987,7 @@ export function getLatestSessionSummary(
   const newestGlobalStmt = db.prepare(
     `
     SELECT * FROM sessions
-    WHERE scope = 'global'
+    WHERE scope = 'global'${userClause}
       AND ended_at IS NOT NULL
       AND summary IS NOT NULL AND summary != ''
     ORDER BY ended_at DESC, rowid DESC
@@ -993,7 +997,7 @@ export function getLatestSessionSummary(
   const handoffGlobalStmt = db.prepare(
     `
     SELECT * FROM sessions
-    WHERE scope = 'global'
+    WHERE scope = 'global'${userClause}
       AND ended_at IS NOT NULL
       AND summary IS NOT NULL AND summary != ''
       AND ${EXPLICIT_HANDOFF_PREDICATE}
@@ -1001,7 +1005,7 @@ export function getLatestSessionSummary(
     LIMIT 1
     `
   );
-  const row = pickPreferredLatestSession(newestGlobalStmt, handoffGlobalStmt);
+  const row = pickPreferredLatestSession(newestGlobalStmt, handoffGlobalStmt, ...userParams);
   return row ? { ...row, match_tier: 'global' } : null;
 }
 

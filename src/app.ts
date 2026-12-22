@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { getDb, isDatabaseUnavailableError } from './lib/db';
 import { logger } from './lib/logger';
 import { parseDurationMs } from './lib/recurrence';
+import { normalizeProjectId } from './lib/scope';
 import { optionalString, parseBoundedLimit, parseOptionalBoolQuery } from './lib/validation';
 export { parseOptionalBoolQuery };
 import { getAppVersion } from './lib/version';
@@ -622,13 +623,20 @@ export function createApp(): express.Application {
     const conditions: string[] = [];
     const params: unknown[] = [];
 
-    if (req.query.project_id || req.query.projectId) {
+    const rawProjectId = (req.query.project_id || req.query.projectId) as string | undefined;
+    if (typeof rawProjectId === 'string' && rawProjectId.trim() !== '') {
+      const norm = normalizeProjectId(rawProjectId);
       conditions.push('project_id = ?');
-      params.push((req.query.project_id || req.query.projectId) as string);
+      params.push(norm.ok ? norm.projectId : rawProjectId.trim());
     }
     if (req.query.scope) {
       conditions.push('scope = ?');
       params.push(req.query.scope as string);
+    }
+    const rawUserId = (req.query.user_id || req.query.userId) as string | undefined;
+    if (typeof rawUserId === 'string' && rawUserId.trim() !== '') {
+      conditions.push('user_id = ?');
+      params.push(rawUserId.trim());
     }
     if (req.query.kind) {
       conditions.push('kind = ?');
@@ -1155,7 +1163,7 @@ export function createApp(): express.Application {
       limit,
     });
 
-    const latest_session_summary = getLatestSessionSummary(projectId);
+    const latest_session_summary = getLatestSessionSummary(projectId, { userId });
 
     const lessons = listNotes({
       projectId,

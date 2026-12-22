@@ -914,6 +914,78 @@ describe('Phase 1+2: Sessions, Next Actions, Provenance, and Lesson Notes', () =
       expect(getLatestSessionSummary('acme/socials/calendar')?.id).toBe('sess-leaf');
     });
 
+    it('filters getLatestSessionSummary by userId across exact, ancestor, global, and handoff preference paths without filtering on agent_id', () => {
+      startSession({
+        id: 'sess-alice-anc',
+        scope: 'project',
+        project_id: 'acme',
+        user_id: 'alice',
+        agent_id: 'claude-1',
+      });
+      endSession('sess-alice-anc', { status: 'completed', summary: 'Alice ancestor handoff' });
+
+      startSession({
+        id: 'sess-bob-exact',
+        scope: 'project',
+        project_id: 'acme/socials',
+        user_id: 'bob',
+        agent_id: 'cursor-1',
+      });
+      endSession('sess-bob-exact', { status: 'completed', summary: 'Bob exact handoff' });
+
+      startSession({
+        id: 'sess-alice-global',
+        scope: 'global',
+        user_id: 'alice',
+        agent_id: 'codex-1',
+      });
+      endSession('sess-alice-global', { status: 'completed', summary: 'Alice global handoff' });
+
+      startSession({
+        id: 'sess-bob-global',
+        scope: 'global',
+        user_id: 'bob',
+        agent_id: 'cursor-2',
+      });
+      endSession('sess-bob-global', { status: 'completed', summary: 'Bob global handoff' });
+
+      // Without userId, Bob's exact project session wins
+      expect(getLatestSessionSummary('acme/socials')?.id).toBe('sess-bob-exact');
+
+      // With userId='alice', Bob's exact session is skipped and Alice's ancestor session is returned
+      const aliceSummary = getLatestSessionSummary('acme/socials', { userId: 'alice' });
+      expect(aliceSummary?.id).toBe('sess-alice-anc');
+      expect(aliceSummary?.user_id).toBe('alice');
+      expect(aliceSummary?.match_tier).toBe('ancestor');
+
+      // With includeAncestors=false and userId='alice', Bob's exact session is NOT leaked
+      expect(
+        getLatestSessionSummary('acme/socials', { includeAncestors: false, userId: 'alice' })
+      ).toBeNull();
+
+      // Global fallback (no projectId) respects userId
+      expect(getLatestSessionSummary(undefined, { userId: 'alice' })?.id).toBe('sess-alice-global');
+      expect(getLatestSessionSummary(undefined, { userId: 'bob' })?.id).toBe('sess-bob-global');
+      expect(getLatestSessionSummary(undefined, { userId: 'charlie' })).toBeNull();
+
+      // Cross-agent visibility for same user: Alice's newer session from another agent_id wins
+      startSession({
+        id: 'sess-alice-exact-other-agent',
+        scope: 'project',
+        project_id: 'acme/socials',
+        user_id: 'alice',
+        agent_id: 'antigravity-2',
+      });
+      endSession('sess-alice-exact-other-agent', {
+        status: 'completed',
+        summary: 'Alice exact handoff from another agent',
+      });
+      const aliceExact = getLatestSessionSummary('acme/socials', { userId: 'alice' });
+      expect(aliceExact?.id).toBe('sess-alice-exact-other-agent');
+      expect(aliceExact?.agent_id).toBe('antigravity-2');
+      expect(aliceExact?.match_tier).toBe('exact');
+    });
+
     it('creates actions with reminder fields, omits embedding BLOB, and enqueues for embedding on create and text/status updates', () => {
       const db = getDb();
       const act = createAction({
