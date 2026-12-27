@@ -157,14 +157,16 @@ export function dequeueRecord(recordId: string, recordType: EmbedRecordType): nu
 /**
  * Returns a claimed ('running') item to 'pending' without counting it as a
  * failure. Used when embedding cannot run at all (the embedder is not
- * installed or not configured): that is a dependency outage, not a bad record,
- * so the record waits for the embedder instead of being marked failed (rule 3).
+ * installed, not configured or not reachable): that is a dependency outage, not
+ * a bad record, so the record waits for the embedder instead of being marked
+ * failed (rule 3). The claim's attempt is refunded so a long outage does not
+ * use up the retries the record needs afterwards.
  */
 export function releaseEmbedClaim(recordId: string, recordType: EmbedRecordType, target = 'live', reason?: string): void {
   const db = getDb();
   db.prepare(`
     UPDATE embed_queue
-    SET status = 'pending', last_error = ?
+    SET status = 'pending', attempts = MAX(attempts - 1, 0), last_error = ?
     WHERE record_id = ? AND record_type = ? AND target = ? AND status = 'running'
   `).run(reason ?? null, recordId, recordType, target);
 }

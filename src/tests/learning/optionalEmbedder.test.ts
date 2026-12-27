@@ -2,9 +2,15 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { resetDb } from '../../lib/db';
-import { EmbeddingConfigurationError, setCustomEmbedder } from '../../learning/embedding';
+import net from 'net';
+import {
+  EmbeddingConfigurationError,
+  isEmbedderUnavailableError,
+  resetOpenAIClients,
+  setCustomEmbedder,
+} from '../../learning/embedding';
 import { drainEmbedQueue } from '../../learning/embedWorker';
-import { getPendingEmbedCount } from '../../memory/embedQueueStore';
+import { MAX_EMBED_ATTEMPTS, getPendingEmbedCount } from '../../memory/embedQueueStore';
 import { createNote } from '../../memory/noteStore';
 import { getDb } from '../../lib/db';
 import { ensureLocalEmbedder, hostNeedsLocalEmbedder } from '../../cli';
@@ -107,6 +113,48 @@ describe('optional local embedder', () => {
       const recovered = await drainEmbedQueue({ target: 'live', batchSize: 10 });
       expect(recovered.processed).toBe(3);
       expect(getPendingEmbedCount('live')).toBe(0);
+    });
+
+    test('a stopped local-gpu embedder leaves records pending past the attempt limit', async () => {
+      // Reserve a free port, then close it so connections are really refused.
+      const server = net.createServer();
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as net.AddressInfo;
+      await new Promise((resolve) => server.close(resolve));
+      Object.assign(process.env, {
+        BRAIN_EMBED: 'local-gpu',
+        BRAIN_EMBED_MODEL: 'qwen3',
+        BRAIN_GPU_ENDPOINT: `http://127.0.0.1:${port}/v1`,
+      });
+      resetOpenAIClients();
+      createNote({ scope: 'project', projectId: 'p', type: 'fact', title: 'offline', content: 'saved offline' });
+
+      for (let i = 0; i < MAX_EMBED_ATTEMPTS + 1; i++) {
+        expect(await drainEmbedQueue({ target: 'live' })).toEqual({ processed: 0, failed: 0, remaining: 1 });
+      }
+      expect(getDb().prepare('SELECT status, attempts FROM embed_queue').get()).toEqual({
+        status: 'pending',
+        attempts: 0,
+      });
+
+      setCustomEmbedder(async () => Array.from({ length: 512 }, () => 0.01));
+      expect((await drainEmbedQueue({ target: 'live' })).processed).toBe(1);
+    }, 30000);
+
+    test('only "cannot reach it" errors count as an outage', () => {
+      const wrapped = (code: string) =>
+        new Error('Connection error.', { cause: new TypeError('fetch failed', { cause: Object.assign(new Error(code), { code }) }) });
+      expect(isEmbedderUnavailableError(wrapped('ENOTFOUND'))).toBe(true);
+      expect(isEmbedderUnavailableError(Object.assign(new Error('Loading model'), { status: 503 }))).toBe(true);
+      expect(isEmbedderUnavailableError(wrapped('ECONNRESET'))).toBe(false);
+      expect(isEmbedderUnavailableError(Object.assign(new Error('too long'), { status: 400 }))).toBe(false);
+      expect(isEmbedderUnavailableError(undefined)).toBe(false);
+    });
+
+    test('BRAIN_EMBED=none still settles queued records as done', async () => {
+      process.env.BRAIN_EMBED = 'none';
+      createNote({ scope: 'project', projectId: 'p', type: 'fact', title: 'none', content: 'no vectors' });
+      expect(await drainEmbedQueue({ target: 'live' })).toEqual({ processed: 1, failed: 0, remaining: 0 });
     });
 
     test('an ordinary embedding error still marks only that record failed', async () => {

@@ -22,10 +22,10 @@ import {
   type EmbedRecordType,
 } from '../memory/embedQueueStore';
 import {
-  EmbeddingConfigurationError,
   buildTrajectoryEmbeddingText,
   embedDocument,
   embedDocuments,
+  isEmbedderUnavailableError,
   resolveEmbedderRecipe,
   serializeEmbedding,
 } from './embedding';
@@ -376,6 +376,15 @@ function toUnixSeconds(raw: unknown): number {
 }
 
 let isDrainRunning = false;
+
+// The worker retries every few seconds, so an outage is logged once, not per tick.
+let embedderOutageLogged = false;
+
+function logEmbedderUnavailable(target: string, error: string): void {
+  if (embedderOutageLogged) return;
+  embedderOutageLogged = true;
+  logger.error({ target, error }, 'embedder unavailable; queue left pending');
+}
 
 export async function drainEmbedQueue(
   options?: DrainOptions
@@ -821,9 +830,10 @@ export async function drainEmbedQueue(
         try {
           batchVectors = await embedDocuments(preparedItems.map((p) => p.text));
         } catch (err) {
-          if (err instanceof EmbeddingConfigurationError) {
-            releasePendingRecords(preparedItems, err.message);
-            logger.error({ target, error: err.message }, 'embedder unavailable; queue left pending');
+          if (isEmbedderUnavailableError(err)) {
+            const errorMsg = err instanceof Error ? err.message : String(err);
+            releasePendingRecords(preparedItems, errorMsg);
+            logEmbedderUnavailable(target, errorMsg);
             embedderUnavailable = true;
           } else {
             // Fall back to per-item embedding so one bad payload never fails the whole batch
@@ -843,9 +853,9 @@ export async function drainEmbedQueue(
                 persistVector(prepared, vector);
               } catch (itemErr) {
                 const errorMsg = itemErr instanceof Error ? itemErr.message : String(itemErr);
-                if (itemErr instanceof EmbeddingConfigurationError) {
+                if (isEmbedderUnavailableError(itemErr)) {
                   releasePendingRecords(preparedItems.slice(idx), errorMsg);
-                  logger.error({ target, error: errorMsg }, 'embedder unavailable; queue left pending');
+                  logEmbedderUnavailable(target, errorMsg);
                   embedderUnavailable = true;
                   break;
                 }
@@ -857,6 +867,10 @@ export async function drainEmbedQueue(
         }
 
         if (batchVectors) {
+          if (embedderOutageLogged) {
+            embedderOutageLogged = false;
+            logger.info({ target }, 'embedder available again; draining pending queue');
+          }
           for (let idx = 0; idx < preparedItems.length; idx++) {
             persistVector(preparedItems[idx], batchVectors[idx] ?? []);
           }

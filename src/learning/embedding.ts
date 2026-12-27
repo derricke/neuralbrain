@@ -20,6 +20,38 @@ export function isEmbeddingConfigurationError(error: unknown): error is Embeddin
   return error instanceof EmbeddingConfigurationError;
 }
 
+/**
+ * Codes meaning the request never reached the embedder (stopped container, DNS
+ * miss, host down). Resets and response timeouts are left out on purpose: one
+ * bad payload can cause those, and it must still use up its attempts.
+ */
+const EMBEDDER_UNREACHABLE_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+const EMBEDDER_LOADING_STATUS = 503; // llama-server while a model is still loading
+const MAX_ERROR_CAUSE_DEPTH = 5;
+
+/**
+ * True when embedding cannot run at all right now, as opposed to one record
+ * failing. Callers leave work pending instead of failing it (Rule 3).
+ */
+export function isEmbedderUnavailableError(error: unknown): boolean {
+  if (isEmbeddingConfigurationError(error)) return true;
+  if ((error as { status?: unknown } | null)?.status === EMBEDDER_LOADING_STATUS) return true;
+  // fetch and the OpenAI SDK wrap the socket error in nested `cause`s
+  let current = error as { code?: unknown; cause?: unknown } | null | undefined;
+  for (let depth = 0; current && depth < MAX_ERROR_CAUSE_DEPTH; depth++) {
+    if (typeof current.code === 'string' && EMBEDDER_UNREACHABLE_CODES.has(current.code)) return true;
+    current = current.cause as typeof current;
+  }
+  return false;
+}
+
 export function matryoshkaTruncate(vec: number[], targetDim: number): number[] {
   if (!vec || vec.length === 0 || targetDim <= 0) return [];
   const d = vec.length;
