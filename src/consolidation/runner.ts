@@ -26,7 +26,7 @@ import { CONSOLIDATION_SYSTEM_PROMPT, verifyAndStoreSummary } from './gate';
 import type { ObservationRecord } from '../memory/observationStore';
 import type { GenerativeTier } from '../learning/types';
 
-export const CONSOLIDATION_PROMPT_VERSION = 'extract-v1';
+export const CONSOLIDATION_PROMPT_VERSION = 'extract-v2';
 
 function clip(value: string | null, limit: number): string {
   if (!value) return '';
@@ -257,11 +257,22 @@ export async function runConsolidation(params?: {
   return report;
 }
 
-function buildUserPrompt(candidate: ConsolidationCandidate, fieldChars: number): string {
+/** The user message that goes with CONSOLIDATION_SYSTEM_PROMPT, for every tier. */
+export function buildUserPrompt(candidate: ConsolidationCandidate, fieldChars: number): string {
+  // The only paths the gate accepts in files_touched, listed so the model copies
+  // them instead of picking paths out of command text.
+  const targetFiles = Array.from(
+    new Set(candidate.observations.map((o) => o.file_path?.trim()).filter(Boolean))
+  );
   return [
+    'TARGET FILES:',
+    ...(targetFiles.length > 0 ? targetFiles : ['(none)']),
+    '',
     `SESSION: ${candidate.session_id}`,
     `PROJECT: ${candidate.project_id ?? '(unscoped)'}`,
     '',
     renderObservationLog(candidate.observations, fieldChars),
+    '---',
+    'END OF LOG. Reply now with the JSON object only, starting with { and ending with }.',
   ].join('\n');
 }
