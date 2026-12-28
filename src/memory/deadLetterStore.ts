@@ -156,6 +156,43 @@ export function getDeadLetterStats(): {
   return { total, byReason, byProducer, bySource };
 }
 
+/**
+ * Dead letters that still need attention. A rejected consolidation reply is
+ * resolved once a verified summary covers every observation in its lease: the
+ * session was retried successfully and only the rejected text is left. Anything
+ * that cannot be shown to be resolved (other sources, unknown lease, partly
+ * covered) still counts.
+ */
+export function countUnresolvedDeadLetters(): number {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS count
+         FROM dead_letters d
+        WHERE NOT (
+          d.source = 'consolidate'
+          AND EXISTS (
+            SELECT 1
+              FROM consolidation_leases l
+             WHERE l.lease_id = CASE WHEN json_valid(d.payload) THEN json_extract(d.payload, '$.lease_id') END
+               AND json_array_length(l.observation_ids) > 0
+               AND NOT EXISTS (
+                 SELECT 1
+                   FROM json_each(l.observation_ids) j
+                  WHERE NOT EXISTS (
+                    SELECT 1
+                      FROM summary_sources ss
+                      JOIN summaries s ON s.id = ss.summary_id
+                     WHERE ss.record_id = j.value AND s.verified = 1
+                  )
+               )
+          )
+        )`
+    )
+    .get() as { count: number } | undefined;
+  return row?.count ?? 0;
+}
+
 export function clearDeadLetters(filters?: {
   source?: string;
   reason?: string;

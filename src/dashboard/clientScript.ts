@@ -1743,6 +1743,10 @@ export const dashboardJs = `
       const unconsolidatedObs = consolidation.unconsolidated_observations || 0;
       const eqFailed = eqStats.failed || 0;
       const dlCount = counts.dead_letters || 0;
+      // Rejected summaries whose session was later summarized no longer need attention
+      const dlUnresolved = typeof counts.dead_letters_unresolved === 'number'
+        ? counts.dead_letters_unresolved
+        : dlCount;
       const entitiesCount = typeof statsData.entities_count === 'number' ? statsData.entities_count : 0;
       const dueActionsCount = typeof statsData.due_actions_count === 'number' ? statsData.due_actions_count : 0;
       const spoolPending = statsData.spool && typeof statsData.spool.pending_entries === 'number' ? statsData.spool.pending_entries : 0;
@@ -1875,11 +1879,11 @@ export const dashboardJs = `
           onClick: openEmbedQueueView
         });
       }
-      if (dlCount > 0) {
-        const penalty = dlCount > 10 ? 12 : 8;
+      if (dlUnresolved > 0) {
+        const penalty = dlUnresolved > 10 ? 12 : 8;
         score -= penalty;
         factors.push({
-          label: dlCount + ' malformed dead ' + (dlCount === 1 ? 'letter' : 'letters'),
+          label: dlUnresolved + ' unresolved dead ' + (dlUnresolved === 1 ? 'letter' : 'letters'),
           delta: '-' + penalty,
           tone: 'rose',
           onClick: openDeadLettersView
@@ -2087,7 +2091,7 @@ export const dashboardJs = `
           onClick: openConsolidationModal
         },
         { label: 'Failure Patterns', value: String(fpCount), tone: fpCount > 0 ? 'amber' : '', onClick: () => switchTab('conformance') },
-        { label: 'Dead Letters', value: String(dlCount), tone: dlCount > 0 ? 'rose' : '', onClick: openDeadLettersView }
+        { label: 'Dead Letters', value: dlCount > dlUnresolved ? dlUnresolved + ' open · ' + dlCount + ' total' : String(dlCount), tone: dlUnresolved > 0 ? 'rose' : '', onClick: openDeadLettersView }
       ];
       for (const item of statItems) {
         const valClass = 'health-stat-value' + (item.tone ? ' health-stat-value-' + item.tone : '');

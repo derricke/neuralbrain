@@ -47,6 +47,7 @@ import {
 import { getDueActions } from '../memory/actionStore';
 import {
   clearDeadLetters,
+  countUnresolvedDeadLetters,
   getDeadLetterStats,
   listDeadLetters,
 } from '../memory/deadLetterStore';
@@ -391,6 +392,7 @@ dashboardRouter.get('/api/stats', async (_req: Request, res: Response, next: Nex
       },
       failure_patterns: fpTotal,
       dead_letters: dlTotal,
+      dead_letters_unresolved: countUnresolvedDeadLetters(),
     };
 
     // 3. Projects Breakdown

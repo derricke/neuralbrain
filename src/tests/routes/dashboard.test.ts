@@ -1152,6 +1152,12 @@ describe('Web Operator Dashboard & UI Route Tests', () => {
       expect(listAll.body.bySource.capture).toBe(1);
       expect(listAll.body.bySource.consolidate).toBe(1);
 
+      const stats = await request(app)
+        .get('/dashboard/api/stats')
+        .set('Authorization', `Bearer ${testApiKey}`);
+      expect(stats.body.counts.dead_letters).toBe(2);
+      expect(stats.body.counts.dead_letters_unresolved).toBe(2);
+
       const listFiltered = await request(app)
         .get('/dashboard/api/dead-letters?source=capture&reason=schema_invalid')
         .set('Authorization', `Bearer ${testApiKey}`);
