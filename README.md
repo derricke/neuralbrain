@@ -34,7 +34,7 @@ Each of those became a rule here.
    - `notes`: facts, decisions, patterns, bugs, workflows, preferences and lessons. Written on purpose, edited by supersede, never auto-deleted.
 6. **Derived records are extra.** A summary is a new row that cites its sources. It never changes the rows it came from, and you can delete every summary without breaking anything.
 
-One more: **only the service opens the database for writing.** Not a script, not a test, not me with `sqlite3`. A direct write skips the embed queue, so the row lands in SQLite but never in Qdrant and silently drops out of search. It also skips failure-pattern counting, dead-letter routing and tracing. Repairs go through `POST /maintenance/*`, the dashboard or the CLI. Read-only inspection (`?mode=ro`) is fine when the service is stopped.
+One more: **only the service opens the database for writing.** Not a script, not a test, not me with `sqlite3`. A direct write skips the embed queue, so the row lands in SQLite but never in Qdrant and silently drops out of search. It also skips failure-pattern counting, dead-letter routing and tracing. Repairs go through `POST /maintenance/*`, the dashboard or the CLI. Read-only inspection (`?mode=ro`) and offline restore (`neuralbrain restore` while the service is stopped) are the only exceptions.
 
 ## How it fits together
 
@@ -139,12 +139,14 @@ Install flags: `--mode`, `--agents-only`, `--api-url`, `--port`, `--https`, `--g
 neuralbrain start          # start whatever mode you installed
 neuralbrain stop
 neuralbrain restart        # stop, wait for the port to free, start (docker rebuilds the image)
-neuralbrain status         # BRAIN_HOME, mode, daemon PID, /health
+neuralbrain status         # BRAIN_HOME, mode, daemon PID, /health, global agent status
 neuralbrain logs
-neuralbrain doctor         # health checks via the running service (--ai adds the AI conformance tests)
+neuralbrain doctor         # health & read-only global agent drift checks (--ai adds AI conformance)
 neuralbrain consolidate    # run session consolidation (--provider vendor|remote|claude|gemini|codex)
-neuralbrain install-agent  # wire up your agents
+neuralbrain install-agent  # wire up your agents (--check / --sync for global drift)
 neuralbrain init           # write .brainrc here: one project_id for this folder and below
+neuralbrain import detect  # scan host for external memory stores (preview / run)
+neuralbrain restore <path> # offline SQLite restore (service must be stopped)
 neuralbrain mcp            # run the stdio MCP server
 neuralbrain -v             # show CLI version (--version, version)
 ```
@@ -178,7 +180,7 @@ For vector search, start Qdrant (`npm run qdrant:start`) and leave `BRAIN_EMBED=
 
 ### API key
 
-If `BRAIN_API_KEY` is set, the service registers it on startup. Change it and restart, and the stored key is updated; re-run `install-agent` so your agents pick it up.
+If `BRAIN_API_KEY` is set, the service registers it on startup. Change it and restart, and the stored key is updated; run `neuralbrain install-agent --sync` (or re-run `install-agent`) so your agents pick it up.
 
 If it's not set, open the dashboard at <http://127.0.0.1:3737/dashboard> and click **Claim First API Key**. To make more keys:
 
@@ -212,7 +214,15 @@ npm run install-agent -- --target claude,antigravity
 
 # show what would change without writing anything
 npm run install-agent -- --dry-run
+
+# check global targets (Antigravity, Claude Code, Cursor + shared runtime) for drift (read-only)
+neuralbrain install-agent --check
+
+# selectively sync only drifted global targets (close Claude Code / Cursor first)
+neuralbrain install-agent --sync
 ```
+
+`neuralbrain status` and `neuralbrain doctor` also report read-only drift for global targets (Antigravity, Claude Code, Cursor, plus shared `~/.neuralbrain/` runtime files and `~/.agents/skills`). Project-local `.brainrc` / repo configs, Claude Desktop, and Codex are not included in `--check` / `--sync` drift tracking.
 
 ### Brain on another machine
 
@@ -286,13 +296,13 @@ It builds a new collection and swaps an alias when it's done, so search never se
 
 <http://127.0.0.1:3737/dashboard> has seven tabs:
 
-1. **Overview**: counts for every table, dead-letter and embed-queue depth, scope breakdown.
-2. **Long Term**: notes and lessons, their concepts and files, and the queue for fixing `unknown` scope.
+1. **Overview**: counts for every table, dead-letter and embed-queue depth, scope breakdown, plus a guided **First-run setup** checklist on fresh stores (API key check/claim, `neuralbrain install-agent` / `brain_save` setup, and a shortcut to **Search & Inject**). It hides automatically once any memory record exists, and in-session dismissal resets on full page reload (zero `localStorage`).
+2. **Long Term**: notes and lessons, their concepts and files, the queue for fixing `unknown` scope, and hygiene indicators (expired notes, sibling-head conflicts, potential overlaps) with Retire/Supersede actions.
 3. **Short Term**: sessions and the next-actions queue.
 4. **Observations**: raw trajectories, observations, summaries with links to their sources, and session replay.
 5. **Graph**: notes, concepts, files, sessions, actions and summaries as a graph.
-6. **Search & Inject**: run a search and see the dense, BM25 and fused scores; preview what `/inject` would send.
-7. **System & AI**: failure patterns, dead letters, and the AI conformance tests.
+6. **Search & Inject**: run a search and inspect per-signal scores, multipliers, `reranked` status, and stage `timings_ms` via "Show score details"; preview what `/inject` would send.
+7. **System & AI**: online SQLite backups, full JSON/Markdown exports, external memory store import (upload or URL with interactive preview and explicit scope mapping), offline CLI restore instructions, failure patterns, dead letters, and the AI conformance tests.
 
 It doesn't use `innerHTML` or `localStorage`, and it runs under a strict CSP. Login is an `HttpOnly` cookie tied to the current API key, so rotating or revoking the key logs out every browser session.
 

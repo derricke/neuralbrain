@@ -345,8 +345,17 @@ async function readStdin() {
   });
 }
 
+function isCaptureDisabled(options = {}) {
+  const env = options.env || process.env;
+  const raw = env && env.BRAIN_CAPTURE !== undefined ? String(env.BRAIN_CAPTURE).trim().toLowerCase() : '';
+  return raw === '0' || raw === 'false' || raw === 'no' || raw === 'off';
+}
+
 async function runSessionStop(inputObj = {}, options = {}) {
   try {
+    if (isCaptureDisabled(options)) {
+      return {};
+    }
     const sessionId =
       inputObj?.conversationId ||
       inputObj?.session_id ||
@@ -453,6 +462,7 @@ if (require.main === module) {
 
 module.exports = {
   runSessionStop,
+  isCaptureDisabled,
   readDotEnvValue,
   resolveApiKey,
   resolveApiUrl,

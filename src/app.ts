@@ -3,12 +3,15 @@ import crypto from 'crypto';
 import { getDb, isDatabaseUnavailableError } from './lib/db';
 import { logger } from './lib/logger';
 import { parseDurationMs } from './lib/recurrence';
-import { parseBoundedLimit } from './lib/validation';
+import { normalizeProjectId } from './lib/scope';
+import { optionalString, parseBoundedLimit, parseOptionalBoolQuery } from './lib/validation';
+export { parseOptionalBoolQuery };
 import { getAppVersion } from './lib/version';
 import { getCorrelationId, requestTracing } from './middleware/tracing';
 import { createRateLimiter } from './middleware/rateLimiter';
 import { apiKeyAuth, hashApiKey, setDashboardSessionCookie } from './middleware/auth';
 import { countStoreRecords, inspectDatabaseHealth, inspectSchemaAlignment } from './lib/storeDiagnostics';
+import { getServiceResourceDiagnostics, resolveSafeEmbedderIdentity } from './lib/hostResources';
 import { captureObservations, getObservation, listObservations } from './memory/observationStore';
 import {
   captureTrajectories,
@@ -23,6 +26,7 @@ import {
   listNotes,
   updateNoteScope,
 } from './memory/noteStore';
+import { getNoteHygiene, NOTE_HYGIENE_CONSTANTS } from './memory/noteHygiene';
 import { sweepIdleSessions } from './memory/rollupSweeper';
 import { formatCriticalWarnings, getFailurePatterns } from './memory/failurePatternStore';
 import { listDeadLetters } from './memory/deadLetterStore';
@@ -56,6 +60,7 @@ import {
   updateAction,
 } from './memory/actionStore';
 import { verifyOrCreateStoreMeta } from './learning/storeMeta';
+import { resolveEmbedderRecipe } from './learning/embedding';
 import { hybridSearch, MAX_TOKEN_BUDGET } from './learning/search';
 import {
   drainEmbedQueue,
@@ -77,6 +82,7 @@ import { getBreakerStatus } from './ai/circuitBreaker';
 import { memoriesRouter } from './routes/memories';
 import { learningRouter } from './routes/learning';
 import { dashboardRouter } from './routes/dashboard';
+import { maintenanceRouter } from './routes/maintenance';
 import { mcpRouter } from './routes/mcp';
 
 const SUMMARY_PUBLIC_COLUMNS =
@@ -87,17 +93,6 @@ function parseBoundedOffset(raw: unknown, defaultOffset = 0): number {
   const parsed = parseInt(String(raw), 10);
   if (!Number.isFinite(parsed) || parsed < 0) return defaultOffset;
   return parsed;
-}
-
-export function parseOptionalBoolQuery(raw: unknown): boolean | undefined {
-  if (raw === true) return true;
-  if (raw === false) return false;
-  if (typeof raw === 'string') {
-    const norm = raw.trim().toLowerCase();
-    if (norm === 'true' || norm === '1') return true;
-    if (norm === 'false' || norm === '0') return false;
-  }
-  return undefined;
 }
 
 export function createApp(): express.Application {
@@ -160,12 +155,28 @@ export function createApp(): express.Application {
     const status =
       dbStatus === 'ok' && verification.match ? 'ok' : 'degraded';
 
+    let resourceWarningsCount = 0;
+    try {
+      const { embed_tier, embed_model } =
+        dbStatus === 'ok'
+          ? {
+              embed_tier: verification.recipe.embed_tier,
+              embed_model: verification.recipe.embed_model,
+            }
+          : resolveSafeEmbedderIdentity(resolveEmbedderRecipe);
+      resourceWarningsCount = getServiceResourceDiagnostics(embed_tier, embed_model).warnings.length;
+    } catch {
+      // Resource checks must never affect /health status or HTTP 200.
+      resourceWarningsCount = 0;
+    }
+
     res.json({
       status,
       version: getAppVersion(),
       db: dbStatus,
       qdrant: qdrantStatus,
       embed_queue_pending: pendingEmbedCount,
+      resource_warnings: resourceWarningsCount,
       store_meta: {
         match: Boolean(verification.match),
         embed_tier: verification.recipe?.embed_tier ?? 'none',
@@ -229,6 +240,9 @@ export function createApp(): express.Application {
     }
     if (body.dedupe_pairs !== undefined && typeof body.dedupe_pairs !== 'boolean') {
       return 'dedupe_pairs must be a boolean';
+    }
+    if (body.debug !== undefined && typeof body.debug !== 'boolean') {
+      return 'debug must be a boolean';
     }
     if (body.min_score !== undefined) {
       const v = body.min_score;
@@ -303,6 +317,49 @@ export function createApp(): express.Application {
     }
   });
 
+  app.get('/notes/hygiene', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const projectId =
+        optionalString(req.query.project_id ?? req.query.projectId, 'project_id') ?? undefined;
+      const includeAncestors =
+        parseOptionalBoolQuery(req.query.include_ancestors ?? req.query.includeAncestors) ?? true;
+      const includeChildren =
+        parseOptionalBoolQuery(req.query.include_children ?? req.query.includeChildren) ?? false;
+      const includeGlobal =
+        parseOptionalBoolQuery(req.query.include_global ?? req.query.includeGlobal) ?? true;
+      const userId =
+        optionalString(req.query.user_id ?? req.query.userId, 'user_id') ?? undefined;
+      const limit = parseBoundedLimit(
+        req.query.limit,
+        NOTE_HYGIENE_CONSTANTS.DEFAULT_HYGIENE_LIMIT,
+        NOTE_HYGIENE_CONSTANTS.MAX_HYGIENE_LIMIT
+      );
+      const overlapLimit =
+        req.query.overlap_limit !== undefined || req.query.overlapLimit !== undefined
+          ? parseBoundedLimit(
+              req.query.overlap_limit ?? req.query.overlapLimit,
+              NOTE_HYGIENE_CONSTANTS.DEFAULT_OVERLAP_CAP,
+              NOTE_HYGIENE_CONSTANTS.MAX_HYGIENE_LIMIT
+            )
+          : undefined;
+      const now = optionalString(req.query.as_of ?? req.query.now, 'as_of') ?? undefined;
+
+      const report = getNoteHygiene({
+        projectId,
+        includeAncestors,
+        includeChildren,
+        includeGlobal,
+        userId,
+        limit,
+        overlapLimit,
+        now,
+      });
+      res.json(report);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.get('/notes/:id', (req: Request, res: Response) => {
     const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
     const note = getNote(id);
@@ -345,6 +402,8 @@ export function createApp(): express.Application {
     const userId = (req.query.user_id || req.query.userId) as string | undefined;
     const concept = req.query.concept as string | undefined;
     const filePath = (req.query.file_path || req.query.filePath) as string | undefined;
+    const excludeExpired =
+      parseOptionalBoolQuery(req.query.exclude_expired ?? req.query.excludeExpired) ?? false;
     const limit = parseBoundedLimit(req.query.limit, 50, 200);
     const offset = parseBoundedOffset(req.query.offset, 0);
 
@@ -365,6 +424,7 @@ export function createApp(): express.Application {
       type,
       concept,
       filePath,
+      excludeExpired,
       limit,
       offset,
     });
@@ -395,12 +455,15 @@ export function createApp(): express.Application {
     const includeGlobal =
       parseOptionalBoolQuery(req.query.include_global ?? req.query.includeGlobal) ?? true;
     const userId = (req.query.user_id || req.query.userId) as string | undefined;
+    const excludeExpired =
+      parseOptionalBoolQuery(req.query.exclude_expired ?? req.query.excludeExpired) ?? false;
     const limit = parseBoundedLimit(req.query.limit, 50, 200);
     const notes = getNotesByFile(decodedPath, projectId, limit, {
       includeAncestors,
       includeChildren,
       includeGlobal,
       userId,
+      excludeExpired,
     });
     res.json(notes);
   });
@@ -560,13 +623,20 @@ export function createApp(): express.Application {
     const conditions: string[] = [];
     const params: unknown[] = [];
 
-    if (req.query.project_id || req.query.projectId) {
+    const rawProjectId = (req.query.project_id || req.query.projectId) as string | undefined;
+    if (typeof rawProjectId === 'string' && rawProjectId.trim() !== '') {
+      const norm = normalizeProjectId(rawProjectId);
       conditions.push('project_id = ?');
-      params.push((req.query.project_id || req.query.projectId) as string);
+      params.push(norm.ok ? norm.projectId : rawProjectId.trim());
     }
     if (req.query.scope) {
       conditions.push('scope = ?');
       params.push(req.query.scope as string);
+    }
+    const rawUserId = (req.query.user_id || req.query.userId) as string | undefined;
+    if (typeof rawUserId === 'string' && rawUserId.trim() !== '') {
+      conditions.push('user_id = ?');
+      params.push(rawUserId.trim());
     }
     if (req.query.kind) {
       conditions.push('kind = ?');
@@ -1093,7 +1163,7 @@ export function createApp(): express.Application {
       limit,
     });
 
-    const latest_session_summary = getLatestSessionSummary(projectId);
+    const latest_session_summary = getLatestSessionSummary(projectId, { userId });
 
     const lessons = listNotes({
       projectId,
@@ -1101,6 +1171,7 @@ export function createApp(): express.Application {
       includeGlobal: true,
       userId,
       type: ['lesson', 'bug', 'pattern'],
+      excludeExpired: true,
       prioritizeExact: true,
       limit,
     });
@@ -1111,6 +1182,7 @@ export function createApp(): express.Application {
       includeGlobal: true,
       userId,
       type: ['architecture', 'workflow', 'preference', 'fact'],
+      excludeExpired: true,
       prioritizeExact: true,
       limit,
     });
@@ -1244,6 +1316,8 @@ export function createApp(): express.Application {
   // -------------------------------------------------------------------------
   // Operations & Maintenance
   // -------------------------------------------------------------------------
+  app.use('/maintenance', maintenanceRouter);
+
   app.post('/maintenance/cleanup', (_req: Request, res: Response) => {
     const result = runCleanup();
     res.json(result);
@@ -1591,6 +1665,12 @@ export function createApp(): express.Application {
       auto_consolidate: describeAutoConsolidateConfig(),
       circuit_breakers: getBreakerStatus(),
     });
+  });
+
+  // Authenticated host/container memory and embedder budget diagnostics (D26).
+  app.get('/diagnostics/resources', (_req: Request, res: Response) => {
+    const { embed_tier, embed_model } = resolveSafeEmbedderIdentity(resolveEmbedderRecipe);
+    res.json(getServiceResourceDiagnostics(embed_tier, embed_model));
   });
 
   app.get('/failure-patterns', (req: Request, res: Response) => {

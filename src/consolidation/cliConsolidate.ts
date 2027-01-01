@@ -17,7 +17,7 @@ import os from 'os';
 import { normalizeProjectId } from '../lib/scope';
 import { parseBoundedLimit } from '../lib/validation';
 import { CONSOLIDATION_SYSTEM_PROMPT } from './gate';
-import { CONSOLIDATION_PROMPT_VERSION, renderObservationLog } from './runner';
+import { buildUserPrompt, CONSOLIDATION_PROMPT_VERSION } from './runner';
 import {
   AUTO_CONSOLIDATE_PROVIDERS,
   parseEnvBoolean,
@@ -177,19 +177,13 @@ export function parseConsolidateArgs(argv: string[]): CliConsolidateArgs {
 }
 
 export function buildCliConsolidationPrompt(
+  cli: ConsolidationCliName,
   candidate: ConsolidationCandidate,
   fieldChars = DEFAULT_CLI_CONSOLIDATE_FIELD_CHARS
 ): string {
-  return [
-    CONSOLIDATION_SYSTEM_PROMPT,
-    '',
-    '---',
-    '',
-    `SESSION: ${candidate.session_id}`,
-    `PROJECT: ${candidate.project_id ?? '(unscoped)'}`,
-    '',
-    renderObservationLog(candidate.observations, fieldChars),
-  ].join('\n');
+  const user = buildUserPrompt(candidate, fieldChars);
+  // claude gets the instructions through --system-prompt; the other CLIs have no such flag
+  return cli === 'claude' ? user : [CONSOLIDATION_SYSTEM_PROMPT, '', '---', '', user].join('\n');
 }
 
 /**
@@ -220,6 +214,9 @@ export function buildLocalConsolidationCliCommand(
         resolvedEffort,
         '--safe-mode',
         '--no-session-persistence',
+        // Pasted into the user message instead, haiku answers like a chat and declines
+        '--system-prompt',
+        CONSOLIDATION_SYSTEM_PROMPT,
       ],
     };
   }
@@ -330,6 +327,7 @@ export function invokeLocalConsolidationCli(
 
   const res = spawnSync(command, args, {
     cwd: os.tmpdir(),
+    env: { ...process.env, BRAIN_CAPTURE: '0' },
     input: prompt,
     encoding: 'utf8',
     timeout: timeoutMs,
@@ -580,7 +578,7 @@ export async function runCliConsolidate(
     options.onProgress?.(
       `[${idx + 1}] Consolidating session ${candidate.session_id} (${obsCount} obs) via ${cli}...`
     );
-    const prompt = buildCliConsolidationPrompt(candidate, fieldChars);
+    const prompt = buildCliConsolidationPrompt(cli, candidate, fieldChars);
     const cliResult = invoke(cli, prompt, timeoutMs, model, effort);
     const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
     if (!cliResult.ok) {

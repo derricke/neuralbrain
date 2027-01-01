@@ -56,6 +56,7 @@ import type {
   SearchRequest,
   SearchResponse,
   SearchResultItem,
+  SearchScoreBreakdown,
   SearchStageTimingsMs,
   SearchSummarySource,
   SnippetMode,
@@ -1270,6 +1271,7 @@ interface CandidateDoc {
   matchTier?: MatchTier;
   combinedMultiplier?: number;
   rrfScore?: number;
+  scoreBreakdown?: SearchScoreBreakdown;
 }
 
 interface FilterContext {
@@ -3631,6 +3633,96 @@ function backfillLocalCosineScores(gathered: GatheredCandidates): void {
   }
 }
 
+interface ScoreBreakdownInputs {
+  mode: 'hybrid' | 'bm25_only';
+  rankDense?: number;
+  rankBm25?: number;
+  rankEntity?: number;
+  rankReplacement?: number;
+  rankTemporal?: number;
+  rankNeighbor?: number;
+  denseScore?: number;
+  bm25Score?: number;
+  entityLinkScore?: number;
+  temporalRecallScore?: number;
+  sessionNeighborScore?: number;
+  bm25LexicalScale: number;
+  denseRrf?: number;
+  bm25Rrf?: number;
+  entityGraphRrf?: number;
+  replacementRrf?: number;
+  temporalRrf?: number;
+  neighborRrf?: number;
+  bm25Norm?: number;
+  entityBoost?: number;
+  replacementBoost?: number;
+  temporalBoost?: number;
+  neighborBoost?: number;
+  baseScore: number;
+  tierMultiplier: number;
+  temporalMultiplier: number;
+  kindMultiplier: number;
+  densityMultiplier: number;
+  signalMultiplier: number;
+  combinedMultiplier: number;
+}
+
+/**
+ * Pure assembly helper for opt-in `score_breakdown` diagnostics (REST `debug: true`).
+ * Keeps breakdown formatting in one place with zero allocation when disabled.
+ */
+function buildScoreBreakdown(
+  enabled: boolean,
+  input: ScoreBreakdownInputs
+): SearchScoreBreakdown | undefined {
+  if (!enabled) return undefined;
+  return {
+    mode: input.mode,
+    ...(input.rankDense !== undefined ? { rank_dense: input.rankDense } : {}),
+    ...(input.rankBm25 !== undefined ? { rank_bm25: input.rankBm25 } : {}),
+    ...(input.rankEntity !== undefined ? { rank_entity: input.rankEntity } : {}),
+    ...(input.rankReplacement !== undefined ? { rank_replacement: input.rankReplacement } : {}),
+    ...(input.rankTemporal !== undefined ? { rank_temporal: input.rankTemporal } : {}),
+    ...(input.rankNeighbor !== undefined ? { rank_neighbor: input.rankNeighbor } : {}),
+    ...(input.denseScore !== undefined && input.denseScore > 0 ? { dense_score: input.denseScore } : {}),
+    ...(input.bm25Score !== undefined && input.bm25Score > 0 ? { bm25_score: input.bm25Score } : {}),
+    ...(input.entityLinkScore !== undefined && input.entityLinkScore > 0
+      ? { entity_link_score: input.entityLinkScore }
+      : {}),
+    ...(input.temporalRecallScore !== undefined && input.temporalRecallScore > 0
+      ? { temporal_recall_score: input.temporalRecallScore }
+      : {}),
+    ...(input.sessionNeighborScore !== undefined && input.sessionNeighborScore > 0
+      ? { session_neighbor_score: input.sessionNeighborScore }
+      : {}),
+    ...(input.bm25LexicalScale !== 1.0 ? { bm25_lexical_scale: input.bm25LexicalScale } : {}),
+    ...(input.mode === 'hybrid'
+      ? {
+          ...(input.denseRrf !== undefined ? { dense_rrf: input.denseRrf } : {}),
+          ...(input.bm25Rrf !== undefined ? { bm25_rrf: input.bm25Rrf } : {}),
+          ...(input.entityGraphRrf !== undefined ? { entity_graph_rrf: input.entityGraphRrf } : {}),
+          ...(input.replacementRrf !== undefined ? { replacement_rrf: input.replacementRrf } : {}),
+          ...(input.temporalRrf !== undefined ? { temporal_rrf: input.temporalRrf } : {}),
+          ...(input.neighborRrf !== undefined ? { neighbor_rrf: input.neighborRrf } : {}),
+        }
+      : {
+          ...(input.bm25Norm !== undefined ? { bm25_norm: input.bm25Norm } : {}),
+          ...(input.entityBoost !== undefined ? { entity_boost: input.entityBoost } : {}),
+          ...(input.replacementBoost !== undefined ? { replacement_boost: input.replacementBoost } : {}),
+          ...(input.temporalBoost !== undefined ? { temporal_boost: input.temporalBoost } : {}),
+          ...(input.neighborBoost !== undefined ? { neighbor_boost: input.neighborBoost } : {}),
+        }),
+    base_score: input.baseScore,
+    tier_multiplier: input.tierMultiplier,
+    temporal_multiplier: input.temporalMultiplier,
+    kind_multiplier: input.kindMultiplier,
+    density_multiplier: input.densityMultiplier,
+    signal_multiplier: input.signalMultiplier,
+    combined_multiplier: input.combinedMultiplier,
+    rerank_status: 'skipped',
+  };
+}
+
 /**
  * Stage 3b: Rank signals independently and fuse via RRF + multipliers.
  */
@@ -3649,6 +3741,7 @@ function fuseAndScoreCandidates(
     querySignals,
     signalIntent,
   } = parsed;
+  const captureDebug = params.debug === true;
 
   // Score auxiliary temporal recall for candidates inside [windowStart, windowEnd]
   let residualTopicalTokens: string[] = [];
@@ -3762,33 +3855,59 @@ function fuseAndScoreCandidates(
         : 1.0;
 
     let baseScore = 0;
+    let denseRrf: number | undefined;
+    let bm25Rrf: number | undefined;
+    let entityGraphRrf: number | undefined;
+    let replacementRrf: number | undefined;
+    let temporalRrf: number | undefined;
+    let neighborRrf: number | undefined;
+    let bm25Norm: number | undefined;
+    let entityBoost: number | undefined;
+    let replacementBoost: number | undefined;
+    let temporalBoost: number | undefined;
+    let neighborBoost: number | undefined;
+
     if (mode === 'hybrid') {
-      if (rankDense !== undefined) baseScore += 1 / (RRF_K + rankDense);
-      if (rankBm25 !== undefined) baseScore += bm25LexicalScale / (RRF_K + rankBm25);
-      if (rankEntity !== undefined) baseScore += 1 / (RRF_K + rankEntity);
-      if (rankReplacement !== undefined) {
-        baseScore += RRF_REPLACEMENT_WEIGHT / (RRF_K + rankReplacement);
+      if (rankDense !== undefined) {
+        denseRrf = 1 / (RRF_K + rankDense);
+        baseScore += denseRrf;
       }
-      if (rankTemporal !== undefined) baseScore += RRF_TEMPORAL_WEIGHT / (RRF_K + rankTemporal);
+      if (rankBm25 !== undefined) {
+        bm25Rrf = bm25LexicalScale / (RRF_K + rankBm25);
+        baseScore += bm25Rrf;
+      }
+      if (rankEntity !== undefined) {
+        entityGraphRrf = 1 / (RRF_K + rankEntity);
+        baseScore += entityGraphRrf;
+      }
+      if (rankReplacement !== undefined) {
+        replacementRrf = RRF_REPLACEMENT_WEIGHT / (RRF_K + rankReplacement);
+        baseScore += replacementRrf;
+      }
+      if (rankTemporal !== undefined) {
+        temporalRrf = RRF_TEMPORAL_WEIGHT / (RRF_K + rankTemporal);
+        baseScore += temporalRrf;
+      }
       if (rankNeighbor !== undefined) {
-        baseScore += RRF_SESSION_NEIGHBOR_WEIGHT / (RRF_K + rankNeighbor);
+        neighborRrf = RRF_SESSION_NEIGHBOR_WEIGHT / (RRF_K + rankNeighbor);
+        baseScore += neighborRrf;
       }
     } else {
-      const bm25Norm =
+      bm25Norm =
         maxBm25 > 0 && (c.bm25Score ?? 0) > 0 ? (c.bm25Score! / maxBm25) * bm25LexicalScale : 0;
-      const entityBoost =
+      entityBoost =
         rankEntity !== undefined
           ? BM25_ONLY_ENTITY_WEIGHT * ((RRF_K + 1) / (RRF_K + rankEntity))
           : 0;
-      const replacementBoost =
+      replacementBoost =
         rankReplacement !== undefined
           ? BM25_ONLY_REPLACEMENT_WEIGHT * ((RRF_K + 1) / (RRF_K + rankReplacement))
           : 0;
-      const temporalBoost =
+      temporalBoost =
         rankTemporal !== undefined
           ? BM25_ONLY_TEMPORAL_WEIGHT * ((RRF_K + 1) / (RRF_K + rankTemporal))
           : 0;
-      const neighborBoost =
+      neighborBoost =
         rankNeighbor !== undefined
           ? BM25_ONLY_SESSION_NEIGHBOR_WEIGHT * ((RRF_K + 1) / (RRF_K + rankNeighbor))
           : 0;
@@ -3805,15 +3924,17 @@ function fuseAndScoreCandidates(
         queryProjectNorm !== null
       );
       const temporalMult = computeTemporalMultiplier(c, params, nowMs, parsedWindow);
+      let kindMult = 1.0;
+      let densityMult = 1.0;
+      let signalMult = 1.0;
       let obsMult = 1.0;
       if (c.record_type === 'observation') {
         const obsKind = c.record.kind as ObservationSearchKind;
-        const kindMult =
+        kindMult =
           obsKind === 'prompt' || obsKind === 'response' || obsKind === 'tool_call'
             ? kindWeights[obsKind]
             : 1.0;
-        const densityMult = computeObservationDensityMultiplier(c.record, querySignals);
-        let signalMult = 1.0;
+        densityMult = computeObservationDensityMultiplier(c.record, querySignals);
         if (signalIntent.wantsPreference || signalIntent.wantsStateUpdate) {
           const tags = parseSignalTags(c.record.signal_tags);
           if (tags.length > 0) {
@@ -3842,6 +3963,41 @@ function fuseAndScoreCandidates(
       const combinedMult = tierMult * temporalMult * obsMult;
       c.combinedMultiplier = combinedMult;
       c.rrfScore = baseScore * combinedMult;
+      if (captureDebug) {
+        c.scoreBreakdown = buildScoreBreakdown(true, {
+          mode: mode === 'hybrid' ? 'hybrid' : 'bm25_only',
+          rankDense,
+          rankBm25,
+          rankEntity,
+          rankReplacement,
+          rankTemporal,
+          rankNeighbor,
+          denseScore: mode === 'hybrid' ? denseScoresMap.get(key) : undefined,
+          bm25Score: c.bm25Score,
+          entityLinkScore: c.entityLinkScore,
+          temporalRecallScore: c.temporalRecallScore,
+          sessionNeighborScore: c.sessionNeighborScore,
+          bm25LexicalScale,
+          denseRrf,
+          bm25Rrf,
+          entityGraphRrf,
+          replacementRrf,
+          temporalRrf,
+          neighborRrf,
+          bm25Norm,
+          entityBoost,
+          replacementBoost,
+          temporalBoost,
+          neighborBoost,
+          baseScore,
+          tierMultiplier: tierMult,
+          temporalMultiplier: temporalMult,
+          kindMultiplier: kindMult,
+          densityMultiplier: densityMult,
+          signalMultiplier: signalMult,
+          combinedMultiplier: combinedMult,
+        });
+      }
     } else {
       c.combinedMultiplier = 1.0;
       c.rrfScore = 0;
@@ -3983,12 +4139,19 @@ async function rerankSearchCandidates(
   gathered: GatheredCandidates,
   ranked: CandidateDoc[]
 ): Promise<RerankStageResult> {
+  const captureDebug = parsed.params.debug === true;
   if (gathered.mode !== 'hybrid' || ranked.length <= 1) {
     return { candidates: ranked, reranked: false, failedOpen: false };
   }
 
   const availability = getRerankerAvailability();
   if (availability !== 'available') {
+    if (captureDebug) {
+      const status = availability === 'cooldown' ? 'failed_open' : 'skipped';
+      for (const c of ranked) {
+        if (c.scoreBreakdown) c.scoreBreakdown.rerank_status = status;
+      }
+    }
     return { candidates: ranked, reranked: false, failedOpen: availability === 'cooldown' };
   }
 
@@ -4014,6 +4177,11 @@ async function rerankSearchCandidates(
   );
   const scores = await rerankPassages(parsed.q, passages);
   if (!scores || scores.length === 0) {
+    if (captureDebug) {
+      for (const c of ranked) {
+        if (c.scoreBreakdown) c.scoreBreakdown.rerank_status = 'failed_open';
+      }
+    }
     return { candidates: ranked, reranked: false, failedOpen: true };
   }
 
@@ -4027,13 +4195,21 @@ async function rerankSearchCandidates(
 
   for (let i = 0; i < pool.length; i++) {
     const c = pool[i];
-    const normRrf = (c.rrfScore ?? 0) / maxPoolRrf;
+    const preRerankScore = c.rrfScore ?? 0;
+    const normRrf = preRerankScore / maxPoolRrf;
     const ceScore = scoreByIdx.get(i);
     const blendedBase =
       ceScore !== undefined
         ? RERANK_SCORE_WEIGHT * ceScore + RERANK_RRF_WEIGHT * normRrf
         : RERANK_RRF_WEIGHT * normRrf;
     const nextScore = blendedBase * (c.combinedMultiplier ?? 1.0);
+    if (captureDebug && c.scoreBreakdown) {
+      c.scoreBreakdown.pre_rerank_score = preRerankScore;
+      c.scoreBreakdown.rerank_status = ceScore !== undefined ? 'reranked' : 'no_ce_score';
+      if (ceScore !== undefined) {
+        c.scoreBreakdown.reranker_ce_score = ceScore;
+      }
+    }
     c.rrfScore = nextScore;
     if (nextScore < minPoolBlended) {
       minPoolBlended = nextScore;
@@ -4049,7 +4225,26 @@ async function rerankSearchCandidates(
     if (maxTailRrf >= tailCeiling) {
       const scale = tailCeiling / maxTailRrf;
       for (const c of tail) {
+        if (captureDebug && c.scoreBreakdown) {
+          c.scoreBreakdown.pre_rerank_score = c.rrfScore ?? 0;
+          c.scoreBreakdown.rerank_status = 'tail_scaled';
+          c.scoreBreakdown.tail_scale = scale;
+        }
         c.rrfScore = (c.rrfScore ?? 0) * scale;
+      }
+    } else if (captureDebug) {
+      for (const c of tail) {
+        if (c.scoreBreakdown) {
+          c.scoreBreakdown.pre_rerank_score = c.rrfScore ?? 0;
+          c.scoreBreakdown.rerank_status = 'not_in_rerank_pool';
+        }
+      }
+    }
+  } else if (tail.length > 0 && captureDebug) {
+    for (const c of tail) {
+      if (c.scoreBreakdown) {
+        c.scoreBreakdown.pre_rerank_score = c.rrfScore ?? 0;
+        c.scoreBreakdown.rerank_status = 'not_in_rerank_pool';
       }
     }
   }
@@ -4257,6 +4452,9 @@ function postProcessSearchResults(
         : {}),
       ...(snippetOut !== undefined ? { snippet: snippetOut } : {}),
       ...(partnerPreview !== undefined ? { partner_preview: partnerPreview } : {}),
+      ...(params.debug === true && c.scoreBreakdown
+        ? { score_breakdown: c.scoreBreakdown }
+        : {}),
       record: recordOut,
     };
     if (c.record_type === 'summary') {

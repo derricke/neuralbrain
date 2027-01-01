@@ -129,6 +129,7 @@ and temporal bias/validity adjustments.
   "max_tokens": 2000,
   "expand_session_neighbors": false,
   "dedupe_pairs": false,
+  "debug": false,
   "limit": 10
 }
 ```
@@ -140,6 +141,7 @@ and temporal bias/validity adjustments.
 collapses a prompt/response pair), optional `timeline_group` (`{ entity, position,
 total, is_latest_mention }` for observations in a multi-date timeline cluster,
 where `is_latest_mention` denotes the latest mention among the returned results),
+optional `score_breakdown` (when `debug: true` is passed),
 `record`, and `claims` / `sources` for derived rows. Top-level response metadata
 includes `mode` (`'hybrid' | 'bm25'`), `reranked` (boolean: `true` when
 cross-encoder reranking succeeded and reordered candidates, `false` when skipped
@@ -170,7 +172,15 @@ or `file_path` across `>= 2` distinct UTC dates), optional `tokens_used` and
 - `expand_session_neighbors` (optional boolean, default `false`): when `true`, expands top-K observation seed hits to fetch sibling observations in the same `(scope, project_id, session_id)` within `±3` turns (`turn_index`), scores them against the query (admitting `±2` adjacent turns without lexical/dense overlap and boosting already-gathered siblings), and promotes qualifying siblings into the candidate pool before reranking.
 - `dedupe_pairs` (optional boolean, default `false`; ignored in `snippet_mode: 'raw'`): when `true`, collapses `prompt`/`response` observation pairs sharing `(scope, project_id, session_id, pair_id)` into the higher-scoring primary slot and attaches a condensed 1-line `partner_preview` from its partner.
 - `timeline_group` & `timeline_clusters`: after final ranking, observations sharing a high-IDF extracted entity (or `file_path`) across `>= 2` distinct UTC `event_at` dates are grouped chronologically into top-level `timeline_clusters` (`{ entity, entity_type?, record_ids, dates, latest_record_id }`), and each participating observation receives `timeline_group: { entity, position, total, is_latest_mention }` (where `is_latest_mention` indicates the latest mention among the **returned** results, not necessarily the entire store). Notes are excluded and keep their explicit `supersedes` / `is_latest` chain.
-- `max_tokens` (optional integer in `[1, 1000000]`) greedily packs formatted results in descending relevance order and populates `tokens_used` and `truncated_by_budget` on the response. `tokens_used` is an approximate rendered content-text token estimate (`Math.max(1, Math.ceil(chars / 4))` summed over snippets, returned payload fields, summary claims, and attached `include_sources` metadata/previews, excluding JSON envelope syntax and record metadata keys), ensuring `tokens_used <= max_tokens` always holds. Invalid types or out-of-range values on `min_score`, `score_cliff_ratio`, `min_results`, `max_tokens`, `include_full_record`, `expand_session_neighbors`, or `dedupe_pairs` return `400 SCHEMA_INVALID`.
+- `max_tokens` (optional integer in `[1, 1000000]`) greedily packs formatted results in descending relevance order and populates `tokens_used` and `truncated_by_budget` on the response. `tokens_used` is an approximate rendered content-text token estimate (`Math.max(1, Math.ceil(chars / 4))` summed over snippets, returned payload fields, summary claims, and attached `include_sources` metadata/previews, excluding JSON envelope syntax and record metadata keys), ensuring `tokens_used <= max_tokens` always holds. Invalid types or out-of-range values on `min_score`, `score_cliff_ratio`, `min_results`, `max_tokens`, `include_full_record`, `expand_session_neighbors`, `dedupe_pairs`, or `debug` return `400 SCHEMA_INVALID`.
+- `debug` (optional boolean, default `false`; REST/dashboard-only — intentionally omitted from MCP `brain_search` to keep agent responses lean): when `true`, attaches `score_breakdown` (`SearchScoreBreakdown`) to each `SearchResultItem` with zero allocation/latency overhead when unset or `false` and no effect on result IDs, ordering, scores, filtering, or `max_tokens` packing. Non-boolean values (e.g., `"true"`) return `400 SCHEMA_INVALID`. Each `score_breakdown` contains:
+  - `mode`: `'hybrid' | 'bm25_only'`.
+  - Per-signal ranks (optional, omitted when signal did not match): `rank_dense`, `rank_bm25`, `rank_entity`, `rank_replacement`, `rank_temporal`, `rank_neighbor`.
+  - Effective post-merge signal scores (optional, omitted when inactive/`<= 0`; includes sub-query weighting via max-merge): `dense_score`, `bm25_score`, `entity_link_score`, `temporal_recall_score`, `session_neighbor_score`.
+  - `bm25_lexical_scale` (optional): weak-lexical BM25 dampening factor in temporal queries (omitted when `1.0`).
+  - Mode-specific fusion contributions: in `'hybrid'` mode, `dense_rrf`, `bm25_rrf`, `entity_graph_rrf`, `replacement_rrf`, `temporal_rrf`, `neighbor_rrf` (inactive `*_rrf` keys omitted); in `'bm25_only'` mode, `bm25_norm`, `entity_boost`, `replacement_boost`, `temporal_boost`, `neighbor_boost` (inactive `*_boost` keys emit `0`).
+  - `base_score` and split multipliers: `tier_multiplier`, `temporal_multiplier`, `kind_multiplier`, `density_multiplier`, `signal_multiplier`, `combined_multiplier`.
+  - Rerank diagnostics: `rerank_status` (`'reranked' | 'tail_scaled' | 'not_in_rerank_pool' | 'no_ce_score' | 'skipped' | 'failed_open'`), optional `pre_rerank_score` (captured before reranking; omitted on early-return `'skipped'`/`'failed_open'` paths), optional `reranker_ce_score` (raw cross-encoder score when present), and optional `tail_scale` (present only when `rerank_status === 'tail_scaled'`). Omits redundant `final_score` because it duplicates `item.score`.
 - `timings_ms` (`SearchStageTimingsMs`, always present): per-stage wall-clock latency breakdown in milliseconds with 13 keys: `total`, `parse`, `fts`, `temporal`, `embed`, `qdrant`, `dense_hydrate`, `dense_fallback`, `entity_graph`, `cosine_backfill`, `fusion`, `rerank`, and `post_process`. Because `embed` runs concurrently with `fts` and `temporal`, individual stage wall times can sum to more than `total`. For repeatable profiling, run `npx ts-node src/scripts/searchLatencyCheck.ts` (default isolated `:memory:` mode profiles BM25-only; pass `--url <baseUrl>` to profile the full hybrid dense path against a running service).
 - If `store_meta` mismatches config, this returns `200` with
   `"degraded": "vector search unavailable: <what differs>"` and BM25 + Entity-Graph
@@ -185,13 +195,32 @@ defaults when omitted):
 
 | Endpoint | Default `include_ancestors` | Default `include_children` | Default `include_global` | Extra Params |
 |---|---|---|---|---|
-| `GET /notes` | `true` | `false` | `true` | `scope`, `project_id`, `user_id`, `type`, `concept`, `file_path`, `limit`, `offset` |
-| `GET /files/:path/notes` | `true` | `false` | `true` | `project_id`, `user_id`, `limit` |
+| `GET /notes` | `true` | `false` | `true` | `scope`, `project_id`, `user_id`, `type`, `concept`, `file_path`, `exclude_expired` (default `false`), `limit`, `offset` |
+| `GET /files/:path/notes` | `true` | `false` | `true` | `project_id`, `user_id`, `exclude_expired` (default `false`), `limit` |
 | `GET /sessions` | `true` | `false` | `false` | `project_id`, `user_id`, `status`, `agent_name`, `limit` |
 | `GET /actions` | `true` | `false` | `true` | `project_id`, `user_id`, `status`, `session_id`, `due_only`, `before`, `limit` |
 | `GET /failure-patterns` | `true` | `false` | `true` | `project_id`, `task_type`, `user_id`, `limit` |
 | `GET /trajectories` | `true` | `false` | `false` | `project_id`, `scope`, `user_id`, `task_type`, `success`, `rollup_source`, `limit`, `offset` |
 | `GET /observations` | `true` | `false` | `false` | `project_id`, `scope`, `user_id`, `session_id`, `failed`, `limit`, `offset` |
+
+### `GET /notes/hygiene`
+
+Read-only server-side SQLite curated-note hygiene report (registered before `GET /notes/:id`). Accepts optional query parameters:
+- `project_id` (optional project or hierarchical slug)
+- `include_ancestors` (boolean, default `true`), `include_children` (boolean, default `false`), `include_global` (boolean, default `true`), `user_id`
+- `limit` (integer `1..200`, default `50`), `overlap_limit` (integer `1..200`, default `50`), `as_of` / `now` (optional UTC ISO-8601 reference timestamp)
+
+Returns:
+- `expired`: active (`is_latest = 1`) notes with `valid_until IS NOT NULL AND valid_until <= now`.
+- `sibling_head_conflicts`: active (`is_latest = 1`) notes sharing the same `supersedes` parent (catches concurrent or MCP `brain_save` forks).
+- `potential_overlaps`: bounded single-SQL self-join over `note_files` (`idx_note_files_f`) matching active non-expired `scope = 'project'` notes with equal non-null `project_id`, identical `type`, and shared non-hot `file_path` (excluding hot files referenced by `> 4` active notes in the same project, labeled `"potential overlap"`).
+- **Hierarchical & `global`/`unknown` handling**: `expired` and `sibling_head_conflicts` follow the requested project hierarchy (and include `global`/`unknown` notes when unfiltered); `potential_overlaps` strictly compare equal non-null `project_id` rows (never cross-joining subprojects, and excluding `global`/`unknown` notes).
+
+### `POST /dashboard/api/notes/:id/retire` · `POST /dashboard/api/notes/:id/supersede`
+
+CSRF-protected (`checkDashboardCsrf` — requires same-origin or `X-Requested-With` / JSON content-type) operator actions backing the Dashboard **Long Term** tab:
+- `POST /dashboard/api/notes/:id/retire`: updates `valid_until` in place (Rule 5 metadata mutation precedent, no Qdrant re-embed). Defaults to current UTC ISO when omitted; never overwrites an already-past `valid_until` unless `{ "restore": true }` is explicitly passed for Dashboard undo-restore of a prior future `valid_until`; clamps to `valid_from` when `valid_from` is in the future; pass `{ "valid_until": null }` to clear expiry. Returns `200 { "note": ... }` or `404`.
+- `POST /dashboard/api/notes/:id/supersede`: fork-guarded Rule 5 supersede wrapper (strictly inherits `parent.scope` and `parent.project_id`). Returns **`409 ALREADY_SUPERSEDED`** if the target note already has `is_latest = 0` (preventing double-click/stale UI forks), `404` if not found, or `201 { "note": ..., "superseded_id": "<id>" }`.
 
 ### `GET /notes/:id` · `GET /trajectories/:id` · `GET /observations/:id`
 
@@ -240,8 +269,8 @@ named project, its ancestor projects, and `global`.
 - `ready_actions`: Open (`ready` or `in_progress`) next actions ordered by priority (`urgent` → `high` → `normal` → `low`) then recency.
 - `due_actions`: Open (`ready` or `in_progress`) actions whose `remind_at <= now` or `due_at <= now` and not snoozed (`snooze_until IS NULL OR snooze_until <= now`), with `overdue` and `match_tier` fields.
 - `latest_session_summary`: Most recent ended session with a non-empty `summary` for the project (falling back through ancestor projects if none exist on the child, or global if `project_id` is omitted), or `null`.
-- `lessons`: Scoped notes with `type` in `('lesson', 'bug', 'pattern')`.
-- `notes`: Scoped notes with `type` in `('architecture', 'workflow', 'preference', 'fact')`.
+- `lessons`: Scoped active non-expired (`excludeExpired: true`) notes with `type` in `('lesson', 'bug', 'pattern')`.
+- `notes`: Scoped active non-expired (`excludeExpired: true`) notes with `type` in `('architecture', 'workflow', 'preference', 'fact')`.
 - `formatted_warnings`: Pre-rendered `CRITICAL WARNINGS` block for prompt injection.
 
 ---
@@ -422,6 +451,7 @@ Creates or updates a directed edge in `entity_edges` (supports cross-subproject 
 ### `GET /dashboard/api/graph` & Dashboard BFF Endpoints
 
 Dashboard BFF endpoints (cookie/Bearer auth + CSRF protection on writes):
+- `POST /dashboard/api/notes/:id/retire` · `POST /dashboard/api/notes/:id/supersede` (see Notes section above)
 - `GET /dashboard/api/graph` (same params/payload as `GET /graph`)
 - `GET /dashboard/api/graph/entities` · `POST /dashboard/api/graph/entities`
 - `POST /dashboard/api/graph/edges` · `DELETE /dashboard/api/graph/edges`
@@ -489,11 +519,11 @@ cannot omit it.
 No auth, no rate limit. Reports honestly:
 
 ```json
-{"status":"ok","db":"ok","qdrant":"ok","embed_queue_pending":12,
+{"status":"ok","db":"ok","qdrant":"ok","embed_queue_pending":12,"resource_warnings":0,
  "store_meta":{"match":true,"embed_model_id":"nomic-embed-text-v1.5","embed_dim":512}}
 ```
 
-`store_meta.match: false` makes `status` `"degraded"`, never `"ok"`.
+`store_meta.match: false` makes `status` `"degraded"`, never `"ok"`. `resource_warnings` is an additive count of active D26 memory warnings; resource warnings never alter `status` or the HTTP `200` status code (detailed telemetry lives behind authenticated `GET /diagnostics/resources`).
 
 ### `POST /maintenance/cleanup`
 
@@ -571,12 +601,142 @@ manually created edges). Never mutates raw `input` or `output` (Rules 2 & 6).
 
 Renames a `project_id` across SQLite tables (`observations`, `observations_archive`, `trajectories`, `trajectory_archive`, `notes`, `failure_patterns`, `sessions`, `actions`, `summaries`, `entities`, `consolidation_leases`) and updates `project_id` / `project_ancestors` payloads in Qdrant. Body: `{ "from_project_id": "...", "to_project_id": "..." }`.
 
+### `POST /maintenance/backup`
+
+Creates a corruption-safe atomic online SQLite snapshot inside `<dbDir>/backups/` (`path.dirname(path.resolve(getDbPath())) + '/backups'`, aligning automatically with Docker's `/app/data` bind mount).
+
+- **Authentication & CSRF**: Requires a verified API key identity (either `Authorization: Bearer <key>` or a signed `brain_session` cookie). Returns `403 FORBIDDEN` when `BRAIN_REQUIRE_API_KEY=0` leaves `req.apiKeyId` unset or during unkeyed `bootstrap-claim` / `dashboard-session` states. Also explicitly requires the `X-Requested-With` header for **all** callers (including Bearer API key clients; returns `403 CSRF_REJECTED` if omitted).
+- **Atomicity & Safety**: Creates `<dbDir>/backups` with `0700` permissions, sweeps orphan `*.db.tmp*` files left by prior crashes, verifies free disk space (`507 INSUFFICIENT_DISK_SPACE` if low), executes `VACUUM INTO '<escapedTmp>'` synchronously on the single writer connection (brief WAL backpressure per Rule 3), sets `0600` file permissions, verifies `PRAGMA integrity_check` via a read-only handle, and atomically `rename()`s into `brain-YYYYMMDD-HHMMSS[-N].db`. Returns `400 MEMORY_DB_UNSUPPORTED` for `:memory:` databases and `409 BACKUP_IN_PROGRESS` on concurrent backup attempts. Note: raw SQLite snapshots are byte-for-byte database copies and therefore contain `api_keys` hashes.
+- **Retention**: Keeps the newest `BRAIN_BACKUP_KEEP` snapshots (default `7`, clamped to `1..365`) and prunes older snapshots. Emits a structured `backup_created` audit log entry.
+
+`201` →
+
+```json
+{
+  "name": "brain-20261218-041500.db",
+  "size_bytes": 245760,
+  "created_at": "2026-12-18T04:15:00.000Z",
+  "sha256": "...",
+  "pruned": [],
+  "retention_keep": 7
+}
+```
+
+### `GET /maintenance/backups`
+
+Lists available SQLite snapshots in `<dbDir>/backups/` sorted newest-first. Requires a verified API key identity (`403 FORBIDDEN` without one; `400` for `:memory:`).
+
+`200` → `{ "backups": [{ "name": "brain-20261218-041500.db", "size_bytes": 245760, "created_at": "..." }] }`
+
+### `GET /maintenance/backups/:name`
+
+Streams a verified SQLite backup file as `application/octet-stream` (`Content-Disposition: attachment`, `Cache-Control: no-store`).
+
+- Validates `:name` strictly against `^brain-\d{8}-\d{6}(-\d+)?\.db$` (`400 INVALID_BACKUP_NAME` on traversal or malformed names, `404 NOT_FOUND` if missing).
+- Requires a verified API key identity (Bearer key or signed `SameSite=Strict` `brain_session` cookie) and emits an explicit `backup_downloaded` audit log entry.
+
+### `GET /maintenance/export`
+
+Complete cursor-paged read-only export (no SQLite `list*` limit clamping, zero `embedding` BLOBs, and strictly excludes `api_keys`). Requires a verified API key identity (`403 FORBIDDEN` without one).
+
+Query parameters:
+- `format`: `'json'` (default) or `'markdown'` (`400 SCHEMA_INVALID` otherwise).
+- `project` (alias `project_id`): optional normalized project ID.
+  - **When `project` is supplied**: exports only that project (`includeGlobal: false`, `includeChildren: false`, `includeAncestors: false` by default, `onlyLatest: true` by default — excluding `global`, `unknown`, children, and siblings).
+  - **When `project` is omitted**: exports **all scopes** (`project`, `global`, and `unknown`).
+- `include_ancestors`: optional boolean (default `false`); applies only when `project` is supplied (ignored when `project` is omitted) to also include ancestor project records.
+- `include_superseded`: optional boolean (default `false`); when `true`, includes historical `is_latest = 0` versions of notes and summaries.
+
+JSON payload includes `notes` (with `concepts` and `files`), flat `note_concepts` and `note_files`, `actions`, `entities`, `entity_edges` (filtered strictly to edges where **both** `source_id` and `target_id` are in the exported entity set), `sessions`, `trajectories`, `summaries` (with `claims` and `sources`), and `failure_patterns`. High-volume raw `observations`, `dead_letters`, `embedding` BLOBs, and `api_keys` are excluded.
+
+### `POST /maintenance/import`
+
+Unified single-writer import pipeline (`src/import/importService.ts`) used by the `neuralbrain import` CLI, the Dashboard UI, and `npm run migrate:agentmemory`. Defaults to **`dry_run: true`** (preview mode, zero DB writes).
+
+Request body:
+- `source`: `'agentmemory'` (default) | `'mcp-memory-json'` | `'generic'`
+- `dry_run`: boolean (default `true`; pass `false` to write)
+- `default_scope`: `'project'` | `'global'` | `'unknown'` (default `'unknown'`, Rule 4 fallback when a record omits scope/project)
+- `default_project`: string or `null` (required when `default_scope === 'project'`)
+- `raw`: raw JSON object, array, or JSONL string for service-side normalization
+- `source_url`: `http:` or `https:` URL fetched server-side when `raw` and `records` are omitted (SSRF-hardened against link-local/cloud metadata IPs and hosts; 10 MB limit)
+- `records`, `entities`, `edges`, `malformed`: pre-normalized payloads sent by the host CLI
+- `import_entities`: boolean (default `true`, for `mcp-memory-json`)
+- `map`: field mapping object (`{ id, title, content, type, scope, project, concepts, files, author, created_at, updated_at }`) for `generic` JSON/JSONL imports
+- `preview_limit`: max preview rows returned (default `100`, max `500`)
+
+Guarantees:
+- Routes every created note through `createNote` (`resolveScope`, `project_id` normalization, `redactSecrets`, `embed_queue`, and all 7 note types including `lesson`).
+- Enforces Rule 4 explicit scope: uses source scope/project if present, otherwise `default_scope`/`default_project`, falling back to `'unknown'` (never inferred from file paths).
+- Drops external scoring fields (`strength`, `importance`, `score`, `confidence`) per Rule 6.
+- Routes malformed records to `dead_letters` (`source = 'import'`) when `dry_run: false` (Rule 3).
+- Idempotent via `import_sources` `(source, source_id)` with deterministic `note_<sha256>` IDs; for `agentmemory`, existing legacy rows with matching raw ID and title are recorded in `import_sources` and reported as `skipped_legacy` without mutating the existing row.
+
+Response (`200`):
+
+```json
+{
+  "dry_run": true,
+  "source": "agentmemory",
+  "total_read": 12,
+  "imported": 0,
+  "would_import": 10,
+  "skipped_duplicate": 1,
+  "skipped_legacy": 1,
+  "failed": 0,
+  "entities_imported": 0,
+  "edges_imported": 0,
+  "project_scoped": 6,
+  "global_scoped": 2,
+  "unknown_scoped": 2,
+  "preview": [],
+  "errors": [],
+  "totalRead": 12
+}
+```
+
+### `POST /dashboard/api/migrate`
+
+Thin CSRF-protected alias of `POST /maintenance/import` (`src/routes/dashboard.ts`). Shares the same request/response contract (including `dry_run: true` by default and the `totalRead` legacy alias) and requires a valid dashboard session + CSRF header.
+
+### `neuralbrain restore` CLI (Offline Only)
+
+Restoring a SQLite backup is strictly an offline CLI operation (`src/scripts/restore.ts`) to preserve Rule 2's single-writer WAL invariant:
+
+```bash
+neuralbrain stop
+neuralbrain restore ~/.neuralbrain/data/backups/brain-20261218-041500.db [--target <db-path>]
+neuralbrain start
+curl -X POST http://127.0.0.1:3737/maintenance/reembed -H "Authorization: Bearer $BRAIN_API_KEY"
+```
+
+- Resolves the target database from `--target`, `DATABASE_URL`, `BRAIN_DATA_DIR/brain.db`, or `~/.neuralbrain/data/brain.db`.
+- Refuses to run if the service is active (checks host PID file, `/health`, and Docker Compose container state in `docker` / `qdrant-docker` modes). Never opens the live `brain.db`.
+- Opens `<backup-path>` read-only to verify `PRAGMA integrity_check` and warns cleanly if `store_meta.schema_version` is newer than supported.
+- Moves `brain.db`, `brain.db-wal`, and `brain.db-shm` (whichever exist) together under a unique timestamped `brain.db.pre-restore-<ts>` suffix before copying, re-verifying, and atomically renaming the backup into place.
+- Restored `api_keys` replace previous live keys and invalidate existing dashboard browser sessions via key-version mismatch (`src/middleware/auth.ts`).
+
+### `neuralbrain hygiene check` CLI
+
+Read-only host-side missing-file check (`src/cli.ts`, HTTP-only — never opens SQLite directly):
+- `neuralbrain hygiene check [--project <id>] [--json]`
+- Resolves the explicit repository root via `.brainrc`/`.brain.json` or `.git`, fetches `GET /notes` with `scope=project`, `include_global=false`, `include_ancestors=false`, `include_children=false` (paginating past the 200-row limit), skips already-expired notes, normalizes paths against the repo root, and rejects `..` path escapes and symlinks resolving outside the repo root.
+- Exits `0` when clean, `1` when missing/unsafe file paths are found, or `2` on operational/argument errors (retiring/superseding stays in the Operator Dashboard).
+
 ### `neuralbrain reminders check` CLI
 
 HTTP-only CLI command (`src/cli.ts`) for cron or webhook-based reminder delivery (never opens SQLite directly):
 - `neuralbrain reminders check [--json] [--webhook <url>] [--project <id>] [--include-children] [--no-ancestors] [--no-global] [--cooldown <dur>] [--dry-run] [--limit <n>]`
 - Without `--webhook`: calls `POST /actions/reminders/check`.
 - With `--webhook`: calls `POST /actions/reminders/check` with `dry_run: true`, POSTs `{ event: "neuralbrain.reminders.due", checked_at, count, reminders }` to the webhook URL, and calls `POST /actions/reminders/ack` only if the webhook returns HTTP 2xx and `--dry-run` is not set.
+
+### `neuralbrain import` CLI
+
+Host-side detection and HTTP-only import (`src/cli.ts`, never opens SQLite directly):
+- `neuralbrain import detect [--url <agentmemory-url>] [--json]` — scans the host for known external memory stores (AgentMemory live URL `http://127.0.0.1:3113/memories?limit=1000` or `AGENTMEMORY_SNAPSHOT_PATH` / common local snapshot/MCP `memory.json` paths).
+- `neuralbrain import preview --source <agentmemory|mcp-memory-json|generic> [--file <path> | --url <url>] [--api-url <url>] [--map k=v,...] [--scope <project|global|unknown>] [--project <id>] [--no-entities] [--json]` — normalizes on the host and POSTs to `POST /maintenance/import` with `dry_run: true`.
+- `neuralbrain import run --source <agentmemory|mcp-memory-json|generic> [--file <path> | --url <url>] [--api-url <url>] [--map k=v,...] [--scope <project|global|unknown>] [--project <id>] [--no-entities] [--yes] [--batch-size <n>] [--json]` — defaults to dry-run; pass `--yes` (`-y`) to apply writes in chunked batches (`1..500`, default `200`).
+- `npm run migrate:agentmemory` (`src/scripts/migrateAgentMemory.ts`) — HTTP-only compatibility wrapper delegating to `POST /maintenance/import` (honors `AGENTMEMORY_SNAPSHOT_PATH`, live-URL-then-snapshot fallback, defaults to dry-run, pass `--yes` to write).
 
 ### `GET /maintenance/api-keys`
 
@@ -622,6 +782,32 @@ response, a failure common to memory-tool health checks. One verdict, computed o
 Returns the active AI configuration (`describeAiConfig()`), `auto_consolidate`
 settings (`enabled`, `provider`, `interval_ms`, `batch_size`), and
 `circuit_breakers` state.
+
+### `GET /diagnostics/resources`
+
+Authenticated (`401` without a valid API key). Reports container/host memory
+limits, available memory, live process RSS, active embedder steady-state RSS
+floor (`budget_bytes`), and actionable D26 memory warnings:
+
+```json
+{
+  "limit_bytes": 1610612736,
+  "limit_source": "process_constrained",
+  "mem_available_bytes": 780140544,
+  "rss_bytes": 901775360,
+  "embed_tier": "local",
+  "embed_model": "nomic",
+  "budget_bytes": 901775360,
+  "warnings": []
+}
+```
+
+- **Memory limit resolution**: checks Node `process.constrainedMemory()` first, then Linux cgroup v2 (`/sys/fs/cgroup/memory.max`), cgroup v1 (`/sys/fs/cgroup/memory/memory.limit_in_bytes`), and standalone host total RAM (`host_total`). Available memory uses `process.availableMemory()` with `/proc/meminfo` (`MemAvailable`) fallback (never `os.freemem()`).
+- **Steady-state floors** (measured total RSS from `docs/EMBEDDER.md:91-103`): `local` + `nomic` ≈ 860 MiB; `local` + `minilm` ≈ 700 MiB; `none`/`remote`/`vendor`/`local-gpu` report `budget_bytes: null`.
+- **Warning checks**:
+  - `MEMORY_BUDGET_TIGHT`: emitted when `budget_bytes > 80%` of `limit_bytes` (default Compose `1536M` + `nomic` ≈ 56% stays silent).
+  - `MEMORY_RSS_HIGH`: emitted when live `rss_bytes > 85%` of `limit_bytes` (`critical` above 95%). Note: `rss_bytes` measures live process RSS and excludes page cache or mmap pages counted by cgroup limits, so `MEMORY_RSS_HIGH` is a conservative live-RSS signal rather than total cgroup working set.
+  - Each warning includes `{ code, severity, message, remediation }` with concrete steps (raising `deploy.resources.limits.memory` in `docker-compose.yml`, switching `BRAIN_EMBED` to `remote`/`vendor`/`none`, or adjusting `.wslconfig` on WSL2).
 
 ---
 

@@ -283,6 +283,9 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
     <main class="app-main">
     <!-- Tab 1: Overview & Memory Layers -->
     <section id="paneOverview" class="tab-pane active" role="tabpanel" aria-labelledby="tabBtnOverview">
+      <!-- First-run Onboarding Checklist (zero-schema, in-session dismiss) -->
+      <div id="onboardingChecklistContainer" class="onboarding-checklist-container hidden" aria-label="First-run onboarding checklist"></div>
+
       <!-- 2-Column Overview Hero: Live Feed (1/2) + Brain Health & Store Stats (1/2) -->
       <div class="overview-hero-grid">
         <!-- Left Column: Real-Time Live Feed (SSE) -->
@@ -497,6 +500,11 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
                 <span>include_history</span>
               </label>
 
+              <label class="checkbox-label">
+                <input id="searchCheckDebug" type="checkbox">
+                <span>Show score details</span>
+              </label>
+
               <div class="form-row-inline">
                 <label for="searchInputUserId" class="text-muted form-label-inline">USER:</label>
                 <input id="searchInputUserId" type="text" class="form-input input-w-130" placeholder="user_id">
@@ -632,6 +640,9 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
           <button id="btnNotesPillMemories" type="button" class="btn" data-note-category="memories" aria-pressed="false">Memories</button>
           <button id="btnNotesPillLessons" type="button" class="btn" data-note-category="lessons" aria-pressed="false">Lessons</button>
           <button id="btnNotesPillUnknown" type="button" class="btn" data-note-category="unknown" aria-pressed="false">Unknown Scope</button>
+          <button id="btnNotesPillExpired" type="button" class="btn" data-note-category="expired" aria-pressed="false">Expired</button>
+          <button id="btnNotesPillConflicts" type="button" class="btn" data-note-category="conflicts" aria-pressed="false">Sibling Conflicts</button>
+          <button id="btnNotesPillOverlaps" type="button" class="btn" data-note-category="overlaps" aria-pressed="false">Potential Overlaps</button>
         </div>
 
         <!-- Notes Filter Bar -->
@@ -707,6 +718,7 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
           </button>
         </div>
 
+        <div id="hygieneBannerContainer"></div>
         <div id="repairBannerContainer"></div>
         <div id="notesListContainer"></div>
       </div>
@@ -1080,6 +1092,131 @@ export function getDashboardHtml(version: string = getAppVersion()): string {
         </div>
         <div id="conformanceVerdictContainer"></div>
         <div id="conformanceResultsContainer" class="table-responsive"></div>
+      </div>
+
+      <!-- Backup, Export & Offline Restore -->
+      <div id="backupExportCard" class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+                <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+                <path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"></path>
+              </svg>
+              Backup, Export &amp; Offline Restore
+            </h2>
+            <div class="card-subtitle">Atomic online SQLite snapshots (VACUUM INTO), complete read-only exports, and Rule 2 offline CLI restore</div>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+            <button id="btnRefreshBackups" type="button" class="btn">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+                <path d="M21 3v6h-6"></path>
+              </svg>
+              <span class="btn-label">Refresh</span>
+            </button>
+            <button id="btnCreateBackup" type="button" class="btn btn-primary">
+              <span class="icon-swap-slot icon-swap-in">
+                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="7 10 12 15 17 10"></polyline>
+                  <line x1="12" y1="15" x2="12" y2="3"></line>
+                </svg>
+              </span>
+              <span class="btn-label">Create Backup</span>
+            </button>
+          </div>
+        </div>
+
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 16px;">
+          <input id="exportProjectInput" type="text" class="form-input" placeholder="All projects (optional project_id)" aria-label="Filter export by project_id" style="width: auto; min-width: 220px;">
+          <label class="checkbox-label"><input id="exportCheckAncestors" type="checkbox"> Include ancestors</label>
+          <label class="checkbox-label"><input id="exportCheckSuperseded" type="checkbox"> Include superseded</label>
+          <button id="btnExportJson" type="button" class="btn">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+              <polyline points="14 2 14 8 20 8"></polyline>
+            </svg>
+            <span class="btn-label">Export JSON</span>
+          </button>
+          <button id="btnExportMarkdown" type="button" class="btn">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+              <polyline points="14 2 14 8 20 8"></polyline>
+              <line x1="8" y1="13" x2="16" y2="13"></line>
+              <line x1="8" y1="17" x2="13" y2="17"></line>
+            </svg>
+            <span class="btn-label">Export Markdown</span>
+          </button>
+        </div>
+
+        <div id="backupsListContainer" class="table-responsive"></div>
+
+        <div id="offlineRestoreGuide" style="margin-top: 16px; padding: 14px; border: 1px solid var(--border-color); border-radius: 8px; background-color: var(--bg-base);">
+          <div style="font-weight: 600; color: var(--text-primary); margin-bottom: 6px;">Offline CLI Restore (Rule 2 Single-Writer Safe)</div>
+          <div class="card-subtitle" style="margin-bottom: 10px;">Live HTTP restore is disabled by design to prevent WAL corruption and Qdrant index drift. Stop the service and run the CLI restore command instead. Existing brain.db, -wal, and -shm files are preserved under a timestamped .pre-restore suffix, and restored api_keys invalidate active browser sessions.</div>
+          <pre class="code-block" style="margin: 0; overflow-x: auto;">neuralbrain stop
+neuralbrain restore ~/.neuralbrain/data/backups/&lt;backup-file&gt;.db
+neuralbrain start
+curl -X POST http://127.0.0.1:3737/maintenance/reembed -H "Authorization: Bearer $BRAIN_API_KEY"</pre>
+        </div>
+      </div>
+
+      <!-- Import Memory Stores -->
+      <div id="importMemoryCard" class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+              Import Memory Stores
+            </h2>
+            <div class="card-subtitle">Preview and import AgentMemory, MCP memory.json, or generic JSON/JSONL through the single-writer createNote pipeline</div>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+            <button id="btnImportPreview" type="button" class="btn">
+              <span class="btn-label">Preview Import</span>
+            </button>
+            <button id="btnImportApply" type="button" class="btn btn-primary" disabled>
+              <span class="btn-label">Apply Import</span>
+            </button>
+          </div>
+        </div>
+
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px;">
+          <select id="importSourceSelect" class="form-select" aria-label="Import source format" style="width: auto; min-width: 190px;">
+            <option value="agentmemory">AgentMemory</option>
+            <option value="mcp-memory-json">MCP memory.json</option>
+            <option value="generic">Generic JSON / JSONL</option>
+          </select>
+          <select id="importDefaultScopeSelect" class="form-select" aria-label="Default fallback scope" style="width: auto; min-width: 165px;">
+            <option value="unknown">Fallback: unknown</option>
+            <option value="global">Fallback: global</option>
+            <option value="project">Fallback: project</option>
+          </select>
+          <input id="importDefaultProjectInput" type="text" class="form-input" placeholder="Fallback project_id (for project scope)" aria-label="Fallback project_id" style="width: auto; min-width: 220px;">
+          <label class="checkbox-label"><input id="importEntitiesCheckbox" type="checkbox" checked> Import MCP entities</label>
+        </div>
+
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px;">
+          <input id="importFileInput" type="file" accept=".json,.jsonl,.txt" class="form-input" aria-label="Upload JSON or JSONL import file" style="width: auto; min-width: 240px;">
+          <input id="importSourceUrlInput" type="text" class="form-input" placeholder="Or live source URL (e.g. http://127.0.0.1:3113/memories?limit=1000)" aria-label="Live source URL" style="flex: 1; min-width: 260px;">
+        </div>
+
+        <div id="importStatusMessage" class="card-subtitle" style="margin-bottom: 10px;"></div>
+        <div id="importPreviewContainer" class="table-responsive"></div>
+
+        <div id="cliImportDetectGuide" style="margin-top: 16px; padding: 14px; border: 1px solid var(--border-color); border-radius: 8px; background-color: var(--bg-base);">
+          <div style="font-weight: 600; color: var(--text-primary); margin-bottom: 6px;">Host-Side Auto-Detection (CLI)</div>
+          <div class="card-subtitle" style="margin-bottom: 10px;">The service does not scan host directories (safe for Docker mode). Run the CLI on your host machine to detect AgentMemory or MCP memory.json stores and POST normalized batches over HTTP.</div>
+          <pre class="code-block" style="margin: 0; overflow-x: auto;">neuralbrain import detect
+neuralbrain import preview --source agentmemory
+neuralbrain import run --source agentmemory --yes</pre>
+        </div>
       </div>
 
       <!-- Failure Patterns Table -->

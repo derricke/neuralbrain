@@ -482,4 +482,53 @@ describe('consolidation gate', () => {
     });
     expect(okRes.ok).toBe(true);
   });
+
+  it('propagates unanimous user_id and agent_id from source observations onto stored summaries and leaves mixed users null', () => {
+    const db = getDb();
+    const now = Math.floor(Date.now() / 1000);
+
+    db.prepare(`
+      INSERT INTO observations (
+        id, scope, project_id, user_id, agent_id, session_id, agent, kind, tool_name, input, output, failed, created_at
+      ) VALUES
+        ('obs_gu_1', 'project', 'p-user', 'alice', 'claude-a', 'sess-gu-1', 'claude', 'tool_call', 'Bash', 'npm test', 'PASS', 0, ?),
+        ('obs_gu_2', 'project', 'p-user', 'alice', 'claude-a', 'sess-gu-1', 'claude', 'tool_call', 'Bash', 'npm run build', 'OK', 0, ?),
+        ('obs_gm_1', 'project', 'p-user', 'alice', 'claude-a', 'sess-gm-1', 'claude', 'tool_call', 'Bash', 'npm test', 'PASS', 0, ?),
+        ('obs_gm_2', 'project', 'p-user', 'bob', 'cursor-b', 'sess-gm-1', 'cursor', 'tool_call', 'Bash', 'npm run lint', 'OK', 0, ?)
+    `).run(now - 20, now - 10, now - 20, now - 10);
+
+    db.prepare(`
+      INSERT INTO consolidation_leases (
+        lease_id, kind, scope, project_id, session_id, observation_ids, created_at, expires_at, completed_at
+      ) VALUES
+        ('l-gu-1', 'session', 'project', 'p-user', 'sess-gu-1', '["obs_gu_1","obs_gu_2"]', ?, ?, NULL),
+        ('l-gm-1', 'session', 'project', 'p-user', 'sess-gm-1', '["obs_gm_1","obs_gm_2"]', ?, ?, NULL)
+    `).run(now - 5, now + 300, now - 5, now + 300);
+
+    const aliceRes = verifyAndStoreSummary({
+      lease_id: 'l-gu-1',
+      claims: [{ text: 'Ran tests and build successfully', source_ids: ['obs_gu_1', 'obs_gu_2'] }],
+    });
+    expect(aliceRes.ok).toBe(true);
+    if (aliceRes.ok) {
+      const row = db
+        .prepare('SELECT user_id, agent_id FROM summaries WHERE id = ?')
+        .get(aliceRes.summary_id) as { user_id: string | null; agent_id: string | null };
+      expect(row.user_id).toBe('alice');
+      expect(row.agent_id).toBe('claude-a');
+    }
+
+    const mixedRes = verifyAndStoreSummary({
+      lease_id: 'l-gm-1',
+      claims: [{ text: 'Ran tests and lint', source_ids: ['obs_gm_1', 'obs_gm_2'] }],
+    });
+    expect(mixedRes.ok).toBe(true);
+    if (mixedRes.ok) {
+      const row = db
+        .prepare('SELECT user_id, agent_id FROM summaries WHERE id = ?')
+        .get(mixedRes.summary_id) as { user_id: string | null; agent_id: string | null };
+      expect(row.user_id).toBeNull();
+      expect(row.agent_id).toBeNull();
+    }
+  });
 });

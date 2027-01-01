@@ -38,7 +38,7 @@ Consequently, changing an environment variable changed the dimension, caused a p
 
 1. **One embedder per store, recorded in one `store_meta` row** — never a column per record.
 2. **A mismatch must be loud.** Vector search is refused with an explicit diagnostic log indicating what differed; BM25 lexical ranking and SQL search remain functional; and the operator is directed to the re-embedding endpoint (`POST /maintenance/reembed`). Silent degradation is forbidden.
-3. **Embedding is decoupled from the capture write path.** Capture commits the record to SQLite and enqueues an entry in `embed_queue`. A background worker drains the queue. This honors Rule 3 (never reject writes for volume/outages), leverages Rule 2 (SQLite has raw text), and allows re-embedding to run as a standard background queue.
+3. **Embedding is decoupled from the capture write path.** Capture commits the record to SQLite and enqueues an entry in `embed_queue`. A background worker drains the queue. This honors Rule 3 (never reject writes for volume/outages), leverages Rule 2 (SQLite has raw text), and allows re-embedding to run as a standard background queue. If the embedder is unreachable (e.g. `docker stop neuralbrain-embedder-gpu` to free the GPU), records stay `pending` without using up attempts and are embedded when it returns; search uses BM25 meanwhile. `BRAIN_EMBED=none` is different: it settles queued records as `done` without vectors, so returning from it needs a re-embed.
 4. **Embeddings are derived data.** Vectors are cached projections. Losing Qdrant or SQLite embedding BLOBs costs compute time, never information.
 5. **Re-embedding is a first-class operation**, exposing atomic collection aliasing for zero-downtime model cutovers.
 
@@ -269,7 +269,7 @@ Second-stage reranking (`src/learning/rerank.ts`) is coupled directly to `BRAIN_
 |---|---|---|---|---|
 | `none` | Disabled | None | — | 0 MB model RAM, pure SQL/BM25 (`reranked: false`). |
 | `local` | In-process CPU ONNX (`@huggingface/transformers`, quantized `q8`) | `Xenova/ms-marco-MiniLM-L-6-v2` | `3000 ms` | Lazy-loaded on first search into `~/.neuralbrain/data/models`. |
-| `local-gpu` | Same `embedder-gpu` (`michaelf34/infinity`) sidecar via `/rerank` | `BAAI/bge-reranker-v2-m3` | `1500 ms` | Served alongside the embedding model on `BRAIN_GPU_ENDPOINT`. |
+| `local-gpu` | Same `embedder-gpu` (`llama-server`) sidecar via `/v1/rerank` | `BAAI/bge-reranker-v2-m3` | `1500 ms` | Served alongside the embedding model on `BRAIN_GPU_ENDPOINT`. |
 | `remote` | `/rerank` on `BRAIN_EMBED_ENDPOINT` / `BRAIN_ENDPOINT` | `BAAI/bge-reranker-v2-m3` | `1500 ms` | `neuralbrain install` prompts users to load this secondary model on their remote endpoint. |
 | `vendor` | Structured-output ranking call via existing vendor adapters (`src/ai/vendors.ts`) | `gpt-4o-mini` (`openai`) · `gemini-2.5-flash-lite` (`google`) | `3000 ms` | Scores up to 50 concise passages, returning only `{ index, score }` pairs (0 MB local RAM; never rewrites records). |
 

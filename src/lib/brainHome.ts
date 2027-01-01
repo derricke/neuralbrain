@@ -75,11 +75,15 @@ export function getBrainEnvCandidates(homeDir?: string): string[] {
  *   3. ~/.neuralbrain/.env.local
  *   4. ~/.neuralbrain/.env
  */
-export function loadBrainEnv(options?: { cwd?: string; homeDir?: string }): string[] {
+export function loadBrainEnv(options?: {
+  cwd?: string;
+  homeDir?: string;
+  includeCwd?: boolean;
+}): string[] {
+  const includeCwd = options?.includeCwd !== false;
   const cwd = options?.cwd ? path.resolve(options.cwd) : process.cwd();
   const candidates = [
-    path.join(cwd, '.env.local'),
-    path.join(cwd, '.env'),
+    ...(includeCwd ? [path.join(cwd, '.env.local'), path.join(cwd, '.env')] : []),
     ...getBrainEnvCandidates(options?.homeDir),
   ];
 

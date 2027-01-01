@@ -27,7 +27,7 @@ import {
 import { drainEmbedQueue, getReembedStatus, probeQdrant } from '../learning/embedWorker';
 import { getConsolidationStatus } from '../consolidation/candidates';
 import { describeAutoConsolidateConfig } from '../consolidation/autoConsolidator';
-import { listNotes } from '../memory/noteStore';
+import { createNote, getNote, listNotes, retireNote } from '../memory/noteStore';
 import { listTrajectories } from '../memory/trajectoryStore';
 import { listObservations } from '../memory/observationStore';
 import {
@@ -47,10 +47,11 @@ import {
 import { getDueActions } from '../memory/actionStore';
 import {
   clearDeadLetters,
+  countUnresolvedDeadLetters,
   getDeadLetterStats,
   listDeadLetters,
 } from '../memory/deadLetterStore';
-import { migrateAgentMemoryNotes } from '../scripts/migrateAgentMemory';
+import { handleImportRequest } from './maintenance';
 import {
   AuthRequest,
   hasActiveApiKeys,
@@ -391,6 +392,7 @@ dashboardRouter.get('/api/stats', async (_req: Request, res: Response, next: Nex
       },
       failure_patterns: fpTotal,
       dead_letters: dlTotal,
+      dead_letters_unresolved: countUnresolvedDeadLetters(),
     };
 
     // 3. Projects Breakdown
@@ -680,6 +682,92 @@ function checkDashboardCsrf(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+// POST /dashboard/api/notes/:id/retire: Retire (or undo retire with valid_until: null or restore: true) a curated note
+dashboardRouter.post('/api/notes/:id/retire', checkDashboardCsrf, (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    if (!id) {
+      res.status(400).json({ error: { code: 'INVALID_ID', message: 'Note id is required' } });
+      return;
+    }
+    const rawBody = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const hasValidUntil = 'valid_until' in rawBody || 'validUntil' in rawBody;
+    const rawValidUntil = 'valid_until' in rawBody ? rawBody.valid_until : rawBody.validUntil;
+    const restore = rawBody.restore === true;
+    const updated = hasValidUntil
+      ? retireNote(id, rawValidUntil, { restore })
+      : retireNote(id, undefined, { restore });
+    res.json({ note: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /dashboard/api/notes/:id/supersede: Fork-guarded supersede wrapper (409 if target is_latest = 0)
+// Strictly inherits parent.scope and parent.project_id so supersede cannot create cross-project forks.
+dashboardRouter.post('/api/notes/:id/supersede', checkDashboardCsrf, (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    if (!id) {
+      res.status(400).json({ error: { code: 'INVALID_ID', message: 'Note id is required' } });
+      return;
+    }
+    const parent = getNote(id);
+    if (!parent) {
+      res.status(404).json({ error: { code: 'NOT_FOUND', message: `Note '${id}' not found` } });
+      return;
+    }
+    if (parent.is_latest === 0) {
+      res.status(409).json({
+        error: {
+          code: 'ALREADY_SUPERSEDED',
+          message: `Note '${id}' has already been superseded (is_latest = 0) and cannot be superseded again`,
+        },
+      });
+      return;
+    }
+
+    const rawBody = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+
+    const created = createNote({
+      scope: parent.scope,
+      project_id: parent.project_id,
+      user_id: 'user_id' in rawBody || 'userId' in rawBody ? (rawBody.user_id ?? rawBody.userId) : parent.user_id,
+      agent_id: 'agent_id' in rawBody || 'agentId' in rawBody ? (rawBody.agent_id ?? rawBody.agentId) : parent.agent_id,
+      session_id:
+        'session_id' in rawBody || 'sessionId' in rawBody
+          ? (rawBody.session_id ?? rawBody.sessionId)
+          : parent.session_id,
+      type: rawBody.type ?? parent.type,
+      title: typeof rawBody.title === 'string' ? rawBody.title : parent.title,
+      content: typeof rawBody.content === 'string' ? rawBody.content : parent.content,
+      author: 'author' in rawBody ? rawBody.author : parent.author,
+      authorKind:
+        'authorKind' in rawBody || 'author_kind' in rawBody
+          ? (rawBody.authorKind ?? rawBody.author_kind)
+          : parent.author_kind,
+      concepts: Array.isArray(rawBody.concepts) ? rawBody.concepts : parent.concepts,
+      files: Array.isArray(rawBody.files) ? rawBody.files : parent.files,
+      supersedes: id,
+      event_at:
+        'event_at' in rawBody || 'eventAt' in rawBody
+          ? (rawBody.event_at ?? rawBody.eventAt)
+          : parent.event_at,
+      valid_from:
+        'valid_from' in rawBody || 'validFrom' in rawBody
+          ? (rawBody.valid_from ?? rawBody.validFrom)
+          : parent.valid_from,
+      valid_until:
+        'valid_until' in rawBody || 'validUntil' in rawBody
+          ? (rawBody.valid_until ?? rawBody.validUntil)
+          : null,
+    });
+    res.status(201).json({ note: created, superseded_id: id });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // POST /dashboard/api/graph/entities: Upsert an entity node
 dashboardRouter.post('/api/graph/entities', checkDashboardCsrf, (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -714,15 +802,8 @@ dashboardRouter.delete('/api/graph/edges', checkDashboardCsrf, (req: Request, re
   }
 });
 
-// POST /dashboard/api/migrate: Imports notes from an existing agentmemory store
-dashboardRouter.post('/api/migrate', checkDashboardCsrf, async (_req: Request, res: Response, next: NextFunction) => {
-  try {
-    const result = await migrateAgentMemoryNotes();
-    res.json(result);
-  } catch (err) {
-    next(err);
-  }
-});
+// POST /dashboard/api/migrate: Thin CSRF-protected alias of POST /maintenance/import
+dashboardRouter.post('/api/migrate', checkDashboardCsrf, handleImportRequest);
 
 // POST /dashboard/api/drain-embed: Drains pending live embeddings
 dashboardRouter.post('/api/drain-embed', checkDashboardCsrf, async (_req: Request, res: Response, next: NextFunction) => {

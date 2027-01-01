@@ -205,6 +205,50 @@ export function findGitProjectRoot(startDir: string): string | null {
   }
 }
 
+/**
+ * Resolves the explicit repository root directory for host-side filesystem checks:
+ * 1. Nearest ancestor containing `.brainrc` or `.brain.json` (stopping at home dir if inside home).
+ * 2. Nearest ancestor containing `.git` (directory or worktree `.git` file, returning the checkout dir).
+ * 3. `null` when neither marker exists.
+ */
+export function findRepoRoot(startDir: string): string | null {
+  const resolvedStart = path.resolve(startDir);
+  const homeDir = path.resolve(os.homedir());
+  const homePrefix = homeDir.endsWith(path.sep) ? homeDir : homeDir + path.sep;
+  const stopAtHome = resolvedStart === homeDir || resolvedStart.startsWith(homePrefix);
+
+  let currentDir = resolvedStart;
+  for (;;) {
+    for (const filename of ['.brainrc', '.brain.json']) {
+      if (fs.existsSync(path.join(currentDir, filename))) {
+        return currentDir;
+      }
+    }
+    if (stopAtHome && currentDir === homeDir) {
+      break;
+    }
+    const parentDir = path.dirname(currentDir);
+    if (parentDir === currentDir) break;
+    currentDir = parentDir;
+  }
+
+  currentDir = resolvedStart;
+  for (;;) {
+    const dotGit = path.join(currentDir, '.git');
+    try {
+      const stat = fs.statSync(dotGit);
+      if (stat.isDirectory() || stat.isFile()) {
+        return currentDir;
+      }
+    } catch {
+      // not here
+    }
+    const parentDir = path.dirname(currentDir);
+    if (parentDir === currentDir) return null;
+    currentDir = parentDir;
+  }
+}
+
 export interface ResolveSessionProjectIdOptions {
   sessionId?: string | null;
   cwd?: string;

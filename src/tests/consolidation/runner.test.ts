@@ -1,7 +1,7 @@
 import { getDb, resetDb } from '../../lib/db';
 import { resetCircuitBreakers } from '../../ai/circuitBreaker';
 import { resetReasoningProbeCache } from '../../ai/chat';
-import { renderObservationLog, runConsolidation } from '../../consolidation/runner';
+import { buildUserPrompt, renderObservationLog, runConsolidation } from '../../consolidation/runner';
 import { listDeadLetters } from '../../memory/deadLetterStore';
 import { captureObservations } from '../../memory/observationStore';
 
@@ -118,6 +118,17 @@ describe('vendor-driven consolidation run', () => {
     expect(log).toContain('…[truncated, 40 chars omitted]');
   });
 
+  it('lists each target file once, separate from paths mentioned in commands', () => {
+    const obs = (id: string, file_path: string | null) =>
+      ({ id, kind: 'tool_call', tool_name: 'Bash', file_path, input: 'cat other/seen.ts', output: '', failed: 0 }) as any;
+    const candidate = (observations: any[]) =>
+      ({ lease_id: 'l', session_id: 's', project_id: 'p', observations, observation_ids: [] }) as any;
+
+    const listed = buildUserPrompt(candidate([obs('a', 'src/a.ts'), obs('b', ' src/a.ts '), obs('c', null)]), 100);
+    expect(listed.startsWith('TARGET FILES:\nsrc/a.ts\n\nSESSION: s')).toBe(true);
+    expect(buildUserPrompt(candidate([obs('c', null)]), 100)).toContain('TARGET FILES:\n(none)\n');
+  });
+
   it('stores a verified vendor summary attributed to vendor tier and model', async () => {
     seedFailingSession();
     fetchMock.mockImplementation(async (_url: string, init: any) => {
@@ -151,7 +162,7 @@ describe('vendor-driven consolidation run', () => {
       .get(report.stored[0].summary_id) as any;
     expect(row.producer_tier).toBe('vendor');
     expect(row.producer_model).toBe('openai/gpt-4o-mini');
-    expect(row.prompt_version).toBe('extract-v1');
+    expect(row.prompt_version).toBe('extract-v2');
     expect(row.verified).toBe(1);
 
     // Rule 6: "regenerate everything this vendor wrote" is one SQL predicate.

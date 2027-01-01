@@ -3,7 +3,8 @@ import { getDb } from '../lib/db';
 import { emitBrainEvent } from '../lib/eventBus';
 import { logger } from '../lib/logger';
 import { redactOptional, redactSecrets } from '../lib/redactSecrets';
-import { buildHierarchicalScopeSql, resolveScope } from '../lib/scope';
+import { buildExportScopeSql, buildHierarchicalScopeSql, resolveScope } from '../lib/scope';
+import { clampLimit } from '../lib/validation';
 import { dequeueRecord, enqueueForEmbedding } from './embedQueueStore';
 import { recordDeadLetter } from './deadLetterStore';
 import { upsertFailurePattern } from './failurePatternStore';
@@ -947,3 +948,91 @@ export function runCleanup(): CleanupResult {
 }
 
 export const runRetentionCleanup = runCleanup;
+
+const EXPORT_TRAJECTORIES_PAGE_SIZE = 500;
+const TRAJECTORY_EXPORT_COLUMNS =
+  'id, scope, project_id, user_id, agent_id, note_ref, task_ref, session_id, task_type, agent, description, result, success, rollup_source, tool_calls, retries, duration_ms, created_at, archived_at';
+
+export interface ExportedTrajectoryRecord {
+  id: string;
+  scope: TrajectoryScope;
+  project_id: string | null;
+  user_id: string | null;
+  agent_id: string | null;
+  note_ref: string | null;
+  task_ref: string | null;
+  session_id: string | null;
+  task_type: string | null;
+  agent: string | null;
+  description: string;
+  result: string | null;
+  success: number | null;
+  rollup_source: RollupSource | null;
+  tool_calls: number;
+  retries: number;
+  duration_ms: number;
+  created_at: number;
+  archived_at: number | null;
+}
+
+export interface ExportTrajectoriesOptions {
+  projectId?: string;
+  includeAncestors?: boolean;
+  includeChildren?: boolean;
+  includeGlobal?: boolean;
+  pageSize?: number;
+}
+
+/**
+ * Cursor-paged read-only export of trajectories. Explicitly omits the
+ * `embedding` BLOB column.
+ */
+export function exportAllTrajectories(options?: ExportTrajectoriesOptions): ExportedTrajectoryRecord[] {
+  const db = getDb();
+  const pageSize = clampLimit(options?.pageSize, EXPORT_TRAJECTORIES_PAGE_SIZE, 2000);
+
+  const baseConditions: string[] = [];
+  const baseParams: unknown[] = [];
+
+  const scopeSql = buildExportScopeSql({
+    projectId: options?.projectId,
+    includeAncestors: options?.includeAncestors ?? false,
+    includeChildren: options?.includeChildren ?? false,
+    includeGlobal: options?.includeGlobal ?? false,
+  });
+  if (scopeSql.clause) {
+    baseConditions.push(scopeSql.clause);
+    baseParams.push(...scopeSql.params);
+  }
+
+  const results: ExportedTrajectoryRecord[] = [];
+  let lastRowId = 0;
+
+  while (true) {
+    const conditions = [...baseConditions, 'rowid > ?'];
+    const params = [...baseParams, lastRowId, pageSize];
+    const rows = db
+      .prepare(
+        `
+        SELECT rowid AS _export_rowid, ${TRAJECTORY_EXPORT_COLUMNS}
+        FROM trajectories
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY rowid ASC
+        LIMIT ?
+        `
+      )
+      .all(...params) as Array<ExportedTrajectoryRecord & { _export_rowid: number }>;
+
+    if (rows.length === 0) break;
+    lastRowId = Number(rows[rows.length - 1]._export_rowid);
+
+    for (const row of rows) {
+      const { _export_rowid: _ignored, ...record } = row;
+      results.push(record);
+    }
+
+    if (rows.length < pageSize) break;
+  }
+
+  return results;
+}

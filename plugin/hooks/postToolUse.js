@@ -490,8 +490,17 @@ function formatObservationOutput(rawOutput, isFailed, explicitError) {
   return `${text.slice(0, SUCCESS_OUTPUT_PREVIEW_CHARS)}... [truncated ${text.length - SUCCESS_OUTPUT_PREVIEW_CHARS} chars]`;
 }
 
+function isCaptureDisabled(options = {}) {
+  const env = options.env || process.env;
+  const raw = env && env.BRAIN_CAPTURE !== undefined ? String(env.BRAIN_CAPTURE).trim().toLowerCase() : '';
+  return raw === '0' || raw === 'false' || raw === 'no' || raw === 'off';
+}
+
 async function runPostToolUse(inputObj = {}, options = {}) {
   try {
+    if (isCaptureDisabled(options)) {
+      return {};
+    }
     const toolName =
       inputObj?.toolCall?.name ||
       inputObj?.tool_name ||
@@ -606,6 +615,7 @@ if (require.main === module) {
 
 module.exports = {
   runPostToolUse,
+  isCaptureDisabled,
   shouldSkipTool,
   formatObservationInput,
   formatObservationOutput,

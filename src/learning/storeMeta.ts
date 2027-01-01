@@ -3,6 +3,8 @@ import { logger } from '../lib/logger';
 import { resolveEmbedderRecipe } from './embedding';
 import type { ResolvedEmbedderRecipe, StoreMetaRecord } from './types';
 
+export const CURRENT_SCHEMA_VERSION = 1;
+
 export interface StoreMetaVerificationResult {
   match: boolean;
   meta: StoreMetaRecord;
@@ -28,8 +30,9 @@ export function verifyOrCreateStoreMeta(
       INSERT INTO store_meta (
         id, schema_version, embed_tier, embed_model, embed_model_id,
         embed_dim, doc_prefix, query_prefix, pooling, normalize, qdrant_alias, set_at
-      ) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, ?, 'brain', unixepoch())
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'brain', unixepoch())
     `).run(
+      CURRENT_SCHEMA_VERSION,
       recipe.embed_tier,
       recipe.embed_model,
       recipe.embed_model_id,
@@ -125,9 +128,9 @@ export function commitStoreMeta(
     INSERT INTO store_meta (
       id, schema_version, embed_tier, embed_model, embed_model_id,
       embed_dim, doc_prefix, query_prefix, pooling, normalize, qdrant_alias, set_at
-    ) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())
     ON CONFLICT(id) DO UPDATE SET
-      schema_version = 1,
+      schema_version = excluded.schema_version,
       embed_tier = excluded.embed_tier,
       embed_model = excluded.embed_model,
       embed_model_id = excluded.embed_model_id,
@@ -139,6 +142,7 @@ export function commitStoreMeta(
       qdrant_alias = excluded.qdrant_alias,
       set_at = unixepoch()
   `).run(
+    CURRENT_SCHEMA_VERSION,
     recipe.embed_tier,
     recipe.embed_model,
     recipe.embed_model_id,

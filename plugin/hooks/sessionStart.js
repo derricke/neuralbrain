@@ -529,8 +529,17 @@ function assembleBudgetedSections(sections, maxChars, itemTruncated) {
   return body ? `${body}${tipSuffix}` : safeSliceUtf16Prefix(INJECT_TRUNCATION_TIP, maxChars);
 }
 
+function isCaptureDisabled(options = {}) {
+  const env = options.env || process.env;
+  const raw = env && env.BRAIN_CAPTURE !== undefined ? String(env.BRAIN_CAPTURE).trim().toLowerCase() : '';
+  return raw === '0' || raw === 'false' || raw === 'no' || raw === 'off';
+}
+
 async function runSessionStart(inputObj = {}, options = {}) {
   try {
+    if (isCaptureDisabled(options)) {
+      return {};
+    }
     const cwd =
       options.cwd ||
       inputObj.cwd ||
@@ -846,6 +855,7 @@ module.exports = {
   DEFAULT_MAX_INJECT_CHARS,
   MAX_WARNING_LINE_CHARS,
   compactText,
+  isCaptureDisabled,
   neutralizePromptDelimiters,
   resolveMaxInjectChars,
   runSessionStart,

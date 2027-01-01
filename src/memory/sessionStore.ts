@@ -5,6 +5,7 @@ import { toIsoTimestamp } from '../lib/recurrence';
 import { redactSecrets } from '../lib/redactSecrets';
 import { clampLimit, optionalString } from '../lib/validation';
 import {
+  buildExportScopeSql,
   buildHierarchicalScopeSql,
   classifyMatchTier,
   getProjectAncestors,
@@ -925,10 +926,14 @@ function pickPreferredLatestSession(
  */
 export function getLatestSessionSummary(
   projectId?: string,
-  options?: { includeAncestors?: boolean }
+  options?: { includeAncestors?: boolean; userId?: string }
 ): SessionRecord | null {
   const db = getDb();
   const cleanProject = typeof projectId === 'string' ? projectId.trim() || null : null;
+  const cleanUserId =
+    typeof options?.userId === 'string' && options.userId.trim() ? options.userId.trim() : null;
+  const userClause = cleanUserId ? ' AND user_id = ?' : '';
+  const userParams = cleanUserId ? [cleanUserId] : [];
 
   if (cleanProject) {
     const norm = normalizeProjectId(cleanProject);
@@ -936,7 +941,7 @@ export function getLatestSessionSummary(
     const newestStmt = db.prepare(
       `
       SELECT * FROM sessions
-      WHERE project_id = ? AND scope = 'project'
+      WHERE project_id = ? AND scope = 'project'${userClause}
         AND ended_at IS NOT NULL
         AND summary IS NOT NULL AND summary != ''
       ORDER BY ended_at DESC, rowid DESC
@@ -946,7 +951,7 @@ export function getLatestSessionSummary(
     const handoffStmt = db.prepare(
       `
       SELECT * FROM sessions
-      WHERE project_id = ? AND scope = 'project'
+      WHERE project_id = ? AND scope = 'project'${userClause}
         AND ended_at IS NOT NULL
         AND summary IS NOT NULL AND summary != ''
         AND ${EXPLICIT_HANDOFF_PREDICATE}
@@ -955,7 +960,7 @@ export function getLatestSessionSummary(
       `
     );
 
-    const exactRow = pickPreferredLatestSession(newestStmt, handoffStmt, targetProject);
+    const exactRow = pickPreferredLatestSession(newestStmt, handoffStmt, targetProject, ...userParams);
     if (exactRow) {
       return {
         ...exactRow,
@@ -966,7 +971,7 @@ export function getLatestSessionSummary(
     if (options?.includeAncestors !== false) {
       const ancestors = getProjectAncestors(targetProject).slice(0, -1).reverse();
       for (const ancestor of ancestors) {
-        const ancestorRow = pickPreferredLatestSession(newestStmt, handoffStmt, ancestor);
+        const ancestorRow = pickPreferredLatestSession(newestStmt, handoffStmt, ancestor, ...userParams);
         if (ancestorRow) {
           return {
             ...ancestorRow,
@@ -982,7 +987,7 @@ export function getLatestSessionSummary(
   const newestGlobalStmt = db.prepare(
     `
     SELECT * FROM sessions
-    WHERE scope = 'global'
+    WHERE scope = 'global'${userClause}
       AND ended_at IS NOT NULL
       AND summary IS NOT NULL AND summary != ''
     ORDER BY ended_at DESC, rowid DESC
@@ -992,7 +997,7 @@ export function getLatestSessionSummary(
   const handoffGlobalStmt = db.prepare(
     `
     SELECT * FROM sessions
-    WHERE scope = 'global'
+    WHERE scope = 'global'${userClause}
       AND ended_at IS NOT NULL
       AND summary IS NOT NULL AND summary != ''
       AND ${EXPLICIT_HANDOFF_PREDICATE}
@@ -1000,6 +1005,71 @@ export function getLatestSessionSummary(
     LIMIT 1
     `
   );
-  const row = pickPreferredLatestSession(newestGlobalStmt, handoffGlobalStmt);
+  const row = pickPreferredLatestSession(newestGlobalStmt, handoffGlobalStmt, ...userParams);
   return row ? { ...row, match_tier: 'global' } : null;
+}
+
+const EXPORT_SESSIONS_PAGE_SIZE = 500;
+const SESSION_EXPORT_COLUMNS =
+  'id, scope, project_id, user_id, agent_id, agent_name, cwd, status, started_at, ended_at, summary, files_touched_json, handoff_summary_id';
+
+export interface ExportSessionsOptions {
+  projectId?: string;
+  includeAncestors?: boolean;
+  includeChildren?: boolean;
+  includeGlobal?: boolean;
+  pageSize?: number;
+}
+
+/**
+ * Cursor-paged read-only export of all matching sessions.
+ */
+export function exportAllSessions(options?: ExportSessionsOptions): SessionRecord[] {
+  const db = getDb();
+  const pageSize = clampLimit(options?.pageSize, EXPORT_SESSIONS_PAGE_SIZE, 2000);
+
+  const baseConditions: string[] = [];
+  const baseParams: unknown[] = [];
+
+  const scopeSql = buildExportScopeSql({
+    projectId: options?.projectId,
+    includeAncestors: options?.includeAncestors ?? false,
+    includeChildren: options?.includeChildren ?? false,
+    includeGlobal: options?.includeGlobal ?? false,
+  });
+  if (scopeSql.clause) {
+    baseConditions.push(scopeSql.clause);
+    baseParams.push(...scopeSql.params);
+  }
+
+  const results: SessionRecord[] = [];
+  let lastRowId = 0;
+
+  while (true) {
+    const conditions = [...baseConditions, 'rowid > ?'];
+    const params = [...baseParams, lastRowId, pageSize];
+    const rows = db
+      .prepare(
+        `
+        SELECT rowid AS _export_rowid, ${SESSION_EXPORT_COLUMNS}
+        FROM sessions
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY rowid ASC
+        LIMIT ?
+        `
+      )
+      .all(...params) as Array<SessionRecord & { _export_rowid: number }>;
+
+    if (rows.length === 0) break;
+    lastRowId = Number(rows[rows.length - 1]._export_rowid);
+
+    for (const row of rows) {
+      const { _export_rowid: _ignored, ...record } = row;
+      results.push(record);
+    }
+
+    if (rows.length < pageSize) break;
+  }
+
+  return results;
 }

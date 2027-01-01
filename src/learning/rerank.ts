@@ -46,6 +46,7 @@ export const TRANSIENT_FAILURE_COOLDOWN_MS = 30_000;
 export const VENDOR_RERANK_MAX_CANDIDATES = 50;
 
 const MAX_PASSAGE_CHARS = 512;
+const MAX_QUERY_CHARS = 512;
 const VENDOR_MAX_TOKENS = 2048;
 const UNSUPPORTED_HTTP_STATUSES = new Set([400, 404, 405, 422, 501]);
 
@@ -219,6 +220,13 @@ function boundPassage(text: string): string {
   const trimmed = text.trim();
   return trimmed.length > MAX_PASSAGE_CHARS
     ? safeUtf16Slice(trimmed, 0, MAX_PASSAGE_CHARS)
+    : trimmed;
+}
+
+function boundQuery(text: string): string {
+  const trimmed = text.trim();
+  return trimmed.length > MAX_QUERY_CHARS
+    ? safeUtf16Slice(trimmed, 0, MAX_QUERY_CHARS)
     : trimmed;
 }
 
@@ -548,11 +556,12 @@ export async function rerankPassages(
     return null;
   }
 
+  const boundedQuery = boundQuery(cleanQuery);
   const boundedPassages = passages.map(boundPassage);
 
   if (customRerankerFn) {
     try {
-      const custom = await customRerankerFn(cleanQuery, boundedPassages);
+      const custom = await customRerankerFn(boundedQuery, boundedPassages);
       if (!custom || custom.length === 0) return null;
       const valid = custom.filter(
         (item) =>
@@ -587,7 +596,7 @@ export async function rerankPassages(
     switch (config.tier) {
       case 'local':
         return await runLocalOnnxRerank(
-          cleanQuery,
+          boundedQuery,
           boundedPassages,
           config.model!,
           options?.timeoutMs ?? RERANK_LOCAL_TIMEOUT_MS
@@ -598,7 +607,7 @@ export async function rerankPassages(
           config.endpoint!,
           null,
           config.model!,
-          cleanQuery,
+          boundedQuery,
           boundedPassages,
           options?.timeoutMs ?? RERANK_REMOTE_TIMEOUT_MS
         );
@@ -609,7 +618,7 @@ export async function rerankPassages(
           endpoint,
           apiKey,
           config.model!,
-          cleanQuery,
+          boundedQuery,
           boundedPassages,
           options?.timeoutMs ?? RERANK_REMOTE_TIMEOUT_MS
         );
@@ -618,7 +627,7 @@ export async function rerankPassages(
         return await runVendorRerank(
           config.vendor!,
           config.model!,
-          cleanQuery,
+          boundedQuery,
           boundedPassages,
           options?.timeoutMs ?? RERANK_VENDOR_TIMEOUT_MS
         );

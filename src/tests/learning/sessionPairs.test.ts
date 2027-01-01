@@ -335,6 +335,104 @@ describe('A5 Dialogue-Pair & Session-Coherence Schema', () => {
       expect(getObservation('inc-custom')?.turn_index).toBe(10);
     });
 
+    it('pairs prompt and response across intervening tool_call observations (batch and incremental) without double-pairing', () => {
+      // Single batch: prompt(0) -> tool_call(1) -> tool_call(2) -> response(3) -> response(4)
+      const batch = captureObservations([
+        {
+          id: 'tc-0',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-tc-batch',
+          kind: 'prompt',
+          input: 'Check why rerank timed out',
+        },
+        {
+          id: 'tc-1',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-tc-batch',
+          kind: 'tool_call',
+          tool_name: 'read_file',
+          input: 'docker/embedder-gpu.models.ini',
+          output: 'parallel=4',
+        },
+        {
+          id: 'tc-2',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-tc-batch',
+          kind: 'tool_call',
+          tool_name: 'run_command',
+          input: 'docker logs embedder',
+          output: 'slot timeout',
+        },
+        {
+          id: 'tc-3',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-tc-batch',
+          kind: 'response',
+          output: 'llama-server defaulted to parallel=4; raised to 16.',
+        },
+        {
+          id: 'tc-4',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-tc-batch',
+          kind: 'response',
+          output: 'Follow-up note without a new prompt.',
+        },
+      ]);
+      expect(batch.accepted).toBe(5);
+
+      expect(getObservation('tc-0')?.pair_id).toBe('pair_sess-tc-batch_0');
+      expect(getObservation('tc-1')?.pair_id).toBeNull();
+      expect(getObservation('tc-2')?.pair_id).toBeNull();
+      expect(getObservation('tc-3')?.pair_id).toBe('pair_sess-tc-batch_0');
+      expect(getObservation('tc-4')?.pair_id).toBeNull();
+
+      // Incremental across separate capture calls: prompt(0) -> tool_call(1) -> response(2)
+      captureObservations([
+        {
+          id: 'tci-0',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-tc-inc',
+          kind: 'prompt',
+          input: 'Inspect hook capture behavior',
+        },
+      ]);
+      captureObservations([
+        {
+          id: 'tci-1',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-tc-inc',
+          kind: 'tool_call',
+          tool_name: 'read_file',
+          input: 'plugin/hooks/sessionStart.js',
+          output: 'ok',
+        },
+      ]);
+      captureObservations([
+        {
+          id: 'tci-2',
+          scope: 'project',
+          project_id: 'alpha',
+          session_id: 'sess-tc-inc',
+          kind: 'response',
+          output: 'Added BRAIN_CAPTURE=0 opt-out.',
+        },
+      ]);
+
+      expect(getObservation('tci-0')?.turn_index).toBe(0);
+      expect(getObservation('tci-1')?.turn_index).toBe(1);
+      expect(getObservation('tci-2')?.turn_index).toBe(2);
+      expect(getObservation('tci-0')?.pair_id).toBe('pair_sess-tc-inc_0');
+      expect(getObservation('tci-1')?.pair_id).toBeNull();
+      expect(getObservation('tci-2')?.pair_id).toBe('pair_sess-tc-inc_0');
+    });
+
     it('rejects negative or non-integer turn_index values', () => {
       const res = captureObservations([
         {

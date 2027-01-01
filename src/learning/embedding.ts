@@ -20,6 +20,38 @@ export function isEmbeddingConfigurationError(error: unknown): error is Embeddin
   return error instanceof EmbeddingConfigurationError;
 }
 
+/**
+ * Codes meaning the request never reached the embedder (stopped container, DNS
+ * miss, host down). Resets and response timeouts are left out on purpose: one
+ * bad payload can cause those, and it must still use up its attempts.
+ */
+const EMBEDDER_UNREACHABLE_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+const EMBEDDER_LOADING_STATUS = 503; // llama-server while a model is still loading
+const MAX_ERROR_CAUSE_DEPTH = 5;
+
+/**
+ * True when embedding cannot run at all right now, as opposed to one record
+ * failing. Callers leave work pending instead of failing it (Rule 3).
+ */
+export function isEmbedderUnavailableError(error: unknown): boolean {
+  if (isEmbeddingConfigurationError(error)) return true;
+  if ((error as { status?: unknown } | null)?.status === EMBEDDER_LOADING_STATUS) return true;
+  // fetch and the OpenAI SDK wrap the socket error in nested `cause`s
+  let current = error as { code?: unknown; cause?: unknown } | null | undefined;
+  for (let depth = 0; current && depth < MAX_ERROR_CAUSE_DEPTH; depth++) {
+    if (typeof current.code === 'string' && EMBEDDER_UNREACHABLE_CODES.has(current.code)) return true;
+    current = current.cause as typeof current;
+  }
+  return false;
+}
+
 export function matryoshkaTruncate(vec: number[], targetDim: number): number[] {
   if (!vec || vec.length === 0 || targetDim <= 0) return [];
   const d = vec.length;
@@ -396,18 +428,72 @@ async function runLocalGpuEmbedding(text: string, recipe: ResolvedEmbedderRecipe
   return vec ?? [];
 }
 
+function isExceedContextSizeError(error: unknown): boolean {
+  const err = error as { status?: unknown; message?: unknown; error?: { type?: unknown } } | null;
+  if (err?.status !== 400 && err?.error?.type !== 'exceed_context_size_error') {
+    const msg = typeof err?.message === 'string' ? err.message : '';
+    return msg.includes('exceed_context_size_error') || msg.includes('larger than the max context size');
+  }
+  const msg = typeof err?.message === 'string' ? err.message : '';
+  return (
+    err?.error?.type === 'exceed_context_size_error' ||
+    msg.includes('exceed_context_size_error') ||
+    msg.includes('larger than the max context size')
+  );
+}
+
 async function runLocalGpuBatch(texts: string[], recipe: ResolvedEmbedderRecipe): Promise<number[][]> {
   const endpoint = resolveLocalGpuEndpoint();
   const client = getOpenAIClient('no-key', endpoint);
   const bounded = texts.map((t) => boundGpuEmbedText(t, recipe));
-  return runOpenAICompatibleBatch(
-    client,
-    recipe.embed_model_id,
-    recipe.embed_model_id,
-    bounded,
-    recipe,
-    true
-  );
+  try {
+    return await runOpenAICompatibleBatch(
+      client,
+      recipe.embed_model_id,
+      recipe.embed_model_id,
+      bounded,
+      recipe,
+      true
+    );
+  } catch (err) {
+    if (!isExceedContextSizeError(err)) throw err;
+    // Some local-gpu GGUFs (e.g. nomic-embed-text-v1.5) cap n_ctx below MAX_LOCAL_EMBED_CHARS.
+    // Retry each item individually, halving on exceed_context_size_error down to a safe floor.
+    const results: number[][] = [];
+    for (const raw of bounded) {
+      let current = raw;
+      let embedded: number[] | null = null;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          const [vec] = await runOpenAICompatibleBatch(
+            client,
+            recipe.embed_model_id,
+            recipe.embed_model_id,
+            [current],
+            recipe,
+            true
+          );
+          embedded = vec ?? [];
+          break;
+        } catch (itemErr) {
+          if (!isExceedContextSizeError(itemErr) || current.length <= 512) {
+            throw itemErr;
+          }
+          const nextLen = Math.max(512, Math.floor(current.length / 2));
+          logger.warn(
+            { model: recipe.embed_model_id, prevChars: current.length, nextChars: nextLen },
+            'local-gpu embedding exceeded model context size; retrying truncated'
+          );
+          current = current.slice(0, nextLen);
+        }
+      }
+      if (embedded === null) {
+        throw err;
+      }
+      results.push(embedded);
+    }
+    return results;
+  }
 }
 
 async function runRemoteEmbedding(text: string, recipe: ResolvedEmbedderRecipe): Promise<number[]> {
@@ -477,7 +563,11 @@ async function runVendorEmbedding(text: string, recipe: ResolvedEmbedderRecipe):
       }),
     });
     if (!response.ok) {
-      throw new Error(`Google embedding error at ${safeUrl}: ${response.status} ${response.statusText}`);
+      const err = new Error(
+        `Google embedding error at ${safeUrl}: ${response.status} ${response.statusText}`
+      ) as Error & { status?: number };
+      err.status = response.status;
+      throw err;
     }
     const json = (await response.json()) as any;
     const values = json.embedding?.values;

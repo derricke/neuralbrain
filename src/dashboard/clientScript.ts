@@ -1,3 +1,5 @@
+import { computeOnboardingState } from './onboarding';
+
 export const dashboardJs = `
 // Neuralbrain - Operator Command Center Frontend Logic
 // Built with 100% safe DOM methods (createElement, textContent, replaceChildren)
@@ -11,6 +13,7 @@ export const dashboardJs = `
   let activeTab = 'overview';
   let activeSubTab = 'trajectories';
   let activeNotesCategory = 'all';
+  let latestNotesHygiene = null;
   let activeShortSubTab = 'sessions';
   let graphData = null;
   let selectedGraphNodeId = null;
@@ -46,6 +49,11 @@ export const dashboardJs = `
   let isSessionAuthenticated = false;
   let sessionKeyName = '';
   let authRequiredFlag = true;
+
+  // In-session onboarding dismissal (intentionally resets on full page reload:
+  // zero localStorage and zero new DB table by design).
+  let onboardingDismissed = false;
+  ${computeOnboardingState.toString()}
 
   // Real-time SSE Live Feed state
   const MAX_LIVE_FEED_ROWS = 100;
@@ -1367,6 +1375,7 @@ export const dashboardJs = `
       renderFailurePatternsTable();
       renderDeadLettersSection();
       loadEmbedQueueInspector();
+      loadBackupsList();
     }
   }
 
@@ -1383,6 +1392,7 @@ export const dashboardJs = `
       renderFailurePatternsTable();
       renderDeadLettersSection();
       loadEmbedQueueInspector();
+      loadBackupsList();
     }
   }
 
@@ -1453,8 +1463,149 @@ export const dashboardJs = `
     }
   }
 
+  function renderOnboardingChecklist() {
+    const container = document.getElementById('onboardingChecklistContainer');
+    if (!container) return;
+
+    const authStatus = {
+      bootstrap_required: isBootstrapRequired,
+      auth_required: authRequiredFlag
+    };
+    const state = computeOnboardingState(authStatus, statsData, onboardingDismissed);
+
+    if (!state.visible) {
+      container.classList.add('hidden');
+      container.replaceChildren();
+      return;
+    }
+
+    const createCopyCmdRow = (cmdText, label) => {
+      const btnCopy = el('button', {
+        type: 'button',
+        className: 'btn onboarding-copy-btn',
+        title: 'Copy ' + label
+      }, el('span', { className: 'btn-label' }, 'Copy'));
+      btnCopy.addEventListener('click', async () => {
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(cmdText);
+            setButtonLabel(btnCopy, 'Copied');
+            showToast('Copied command: ' + cmdText, 'emerald', 2500);
+            setTimeout(() => setButtonLabel(btnCopy, 'Copy'), 1800);
+          } else {
+            showToast('Clipboard unavailable. Copy manually: ' + cmdText, 'amber', 4000);
+          }
+        } catch {
+          showToast('Copy failed. Copy manually: ' + cmdText, 'amber', 4000);
+        }
+      });
+      return el('div', { className: 'onboarding-cmd-row' },
+        el('code', { className: 'onboarding-cmd-code', textContent: cmdText }),
+        btnCopy
+      );
+    };
+
+    const step1Done = state.steps.apiKey.done;
+    const step1Actions = [];
+    if (state.steps.apiKey.showClaimCta) {
+      const btnClaim = el('button', {
+        id: 'btnOnboardingClaimKey',
+        type: 'button',
+        className: 'btn btn-primary onboarding-action-btn',
+        title: 'Claim initial operator API key'
+      }, el('span', { className: 'btn-label' }, 'Claim First API Key'));
+      btnClaim.addEventListener('click', () => runGenerateApiKey());
+      step1Actions.push(btnClaim);
+    }
+
+    const step2Done = state.steps.firstMemory.done;
+
+    const btnSearchCta = el('button', {
+      id: 'btnOnboardingTrySearch',
+      type: 'button',
+      className: 'btn onboarding-action-btn',
+      title: 'Open Search & Inject workbench'
+    }, el('span', { className: 'btn-label' }, 'Open Search & Inject'));
+    btnSearchCta.addEventListener('click', () => switchTab('search'));
+
+    const btnDismiss = el('button', {
+      id: 'btnOnboardingDismiss',
+      type: 'button',
+      className: 'btn onboarding-dismiss-btn',
+      title: 'Hide checklist for this browser session'
+    }, el('span', { className: 'btn-label' }, 'Dismiss'));
+    btnDismiss.addEventListener('click', () => {
+      onboardingDismissed = true;
+      renderOnboardingChecklist();
+    });
+
+    const card = el('section', {
+      className: 'card onboarding-card',
+      'aria-labelledby': 'onboardingHeading'
+    },
+      el('div', { className: 'card-header onboarding-header' },
+        el('div', {},
+          el('h2', { id: 'onboardingHeading', className: 'card-title onboarding-title' }, 'First-run setup'),
+          el('div', { className: 'card-subtitle' },
+            'Complete these steps to verify your store and capture your first memory. Dismissal applies to this browser session only.'
+          )
+        ),
+        el('div', { className: 'onboarding-header-actions' },
+          createBadge('FRESH STORE', 'amber', true),
+          btnDismiss
+        )
+      ),
+      el('ol', { className: 'onboarding-steps' },
+        el('li', { className: 'onboarding-step' + (step1Done ? ' is-done' : '') },
+          el('div', { className: 'onboarding-step-head' },
+            el('span', { className: 'onboarding-step-index', 'aria-hidden': 'true' }, step1Done ? '✓' : '1'),
+            el('span', { className: 'onboarding-step-title' }, 'Claim or verify API key'),
+            createBadge(step1Done ? 'DONE' : 'PENDING', step1Done ? 'emerald' : 'amber', true)
+          ),
+          el('p', { className: 'onboarding-step-desc' },
+            step1Done
+              ? 'An active API key is configured. Keys are never displayed here.'
+              : state.steps.apiKey.showClaimCta
+                ? 'No active API key exists yet. Claim the initial operator key to protect this instance.'
+                : 'No active API key is registered yet. Sign in or create a key from your CLI before connecting agents.'
+          ),
+          step1Actions.length > 0 ? el('div', { className: 'onboarding-step-actions' }, ...step1Actions) : null
+        ),
+        el('li', { className: 'onboarding-step' + (step2Done ? ' is-done' : '') },
+          el('div', { className: 'onboarding-step-head' },
+            el('span', { className: 'onboarding-step-index', 'aria-hidden': 'true' }, step2Done ? '✓' : '2'),
+            el('span', { className: 'onboarding-step-title' }, 'Connect an agent or store your first memory'),
+            createBadge(step2Done ? 'DONE' : 'WAITING', step2Done ? 'emerald' : 'subtle', true)
+          ),
+          el('p', { className: 'onboarding-step-desc' },
+            'Connect Antigravity, Claude Code, or Cursor with the CLI below. Saving a note via MCP brain_save (or a capture hook) completes this step, even if BRAIN_CAPTURE=0 is set.'
+          ),
+          el('div', { className: 'onboarding-cmd-list' },
+            createCopyCmdRow('neuralbrain install-agent', 'install-agent command'),
+            createCopyCmdRow('neuralbrain install-agent --check', 'agent check command')
+          )
+        ),
+        el('li', { className: 'onboarding-step' },
+          el('div', { className: 'onboarding-step-head' },
+            el('span', { className: 'onboarding-step-index', 'aria-hidden': 'true' }, '3'),
+            el('span', { className: 'onboarding-step-title' }, 'Run a test search'),
+            createBadge('OPTIONAL', 'subtle', true)
+          ),
+          el('p', { className: 'onboarding-step-desc' },
+            'Inspect hybrid dense + BM25 retrieval and /inject payloads in the Search & Inject tab.'
+          ),
+          el('div', { className: 'onboarding-step-actions' }, btnSearchCta)
+        )
+      )
+    );
+
+    container.classList.remove('hidden');
+    container.replaceChildren(card);
+  }
+
   // Render Header & Tab 1 Overview (supports SWR 'updating' label)
   function renderHeaderAndOverview(isStaleRevalidating = false) {
+    renderOnboardingChecklist();
     if (!statsData) return;
 
     const health = statsData.health || {};
@@ -1592,6 +1743,10 @@ export const dashboardJs = `
       const unconsolidatedObs = consolidation.unconsolidated_observations || 0;
       const eqFailed = eqStats.failed || 0;
       const dlCount = counts.dead_letters || 0;
+      // Rejected summaries whose session was later summarized no longer need attention
+      const dlUnresolved = typeof counts.dead_letters_unresolved === 'number'
+        ? counts.dead_letters_unresolved
+        : dlCount;
       const entitiesCount = typeof statsData.entities_count === 'number' ? statsData.entities_count : 0;
       const dueActionsCount = typeof statsData.due_actions_count === 'number' ? statsData.due_actions_count : 0;
       const spoolPending = statsData.spool && typeof statsData.spool.pending_entries === 'number' ? statsData.spool.pending_entries : 0;
@@ -1724,11 +1879,11 @@ export const dashboardJs = `
           onClick: openEmbedQueueView
         });
       }
-      if (dlCount > 0) {
-        const penalty = dlCount > 10 ? 12 : 8;
+      if (dlUnresolved > 0) {
+        const penalty = dlUnresolved > 10 ? 12 : 8;
         score -= penalty;
         factors.push({
-          label: dlCount + ' malformed dead ' + (dlCount === 1 ? 'letter' : 'letters'),
+          label: dlUnresolved + ' unresolved dead ' + (dlUnresolved === 1 ? 'letter' : 'letters'),
           delta: '-' + penalty,
           tone: 'rose',
           onClick: openDeadLettersView
@@ -1936,7 +2091,7 @@ export const dashboardJs = `
           onClick: openConsolidationModal
         },
         { label: 'Failure Patterns', value: String(fpCount), tone: fpCount > 0 ? 'amber' : '', onClick: () => switchTab('conformance') },
-        { label: 'Dead Letters', value: String(dlCount), tone: dlCount > 0 ? 'rose' : '', onClick: openDeadLettersView }
+        { label: 'Dead Letters', value: dlCount > dlUnresolved ? dlUnresolved + ' open · ' + dlCount + ' total' : String(dlCount), tone: dlUnresolved > 0 ? 'rose' : '', onClick: openDeadLettersView }
       ];
       for (const item of statItems) {
         const valClass = 'health-stat-value' + (item.tone ? ' health-stat-value-' + item.tone : '');
@@ -2781,6 +2936,7 @@ export const dashboardJs = `
     const checkAncestors = document.getElementById('searchCheckAncestors');
     const checkChildren = document.getElementById('searchCheckChildren');
     const checkHistory = document.getElementById('searchCheckHistory');
+    const checkDebug = document.getElementById('searchCheckDebug');
     const fileInput = document.getElementById('searchInputFilePath');
     const userInput = document.getElementById('searchInputUserId');
     const afterInput = document.getElementById('searchInputAfter');
@@ -2831,6 +2987,9 @@ export const dashboardJs = `
       filters: Object.keys(filters).length > 0 ? filters : undefined,
       limit: 20
     };
+    if (checkDebug && checkDebug.checked) {
+      payload.debug = true;
+    }
 
     const resultsContainer = document.getElementById('searchResultsContainer');
     const metaBar = document.getElementById('searchMetaBar');
@@ -2867,6 +3026,115 @@ export const dashboardJs = `
     }
   }
 
+  function formatScoreNumber(val) {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return String(val);
+    return val.toFixed(4);
+  }
+
+  function createScoreBreakdownRow(label, value) {
+    return el('div', { className: 'score-breakdown-row' },
+      el('span', { className: 'score-breakdown-key' }, label),
+      el('span', { className: 'score-breakdown-val' }, value)
+    );
+  }
+
+  function createScoreBreakdownSection(title, entries) {
+    const valid = entries.filter((pair) => pair[1] !== undefined && pair[1] !== null && pair[1] !== '');
+    if (valid.length === 0) return null;
+    const rows = valid.map((pair) => createScoreBreakdownRow(pair[0], String(pair[1])));
+    return el('div', { className: 'score-breakdown-section' },
+      el('div', { className: 'score-breakdown-section-title' }, title),
+      el('div', { className: 'score-breakdown-grid' }, rows)
+    );
+  }
+
+  function createScoreBreakdownDetails(breakdown) {
+    if (!breakdown || typeof breakdown !== 'object') return null;
+
+    const isBm25Only = breakdown.mode === 'bm25_only';
+    const summaryText = 'Score details · ' + breakdown.mode + ' · rerank: ' + (breakdown.rerank_status || 'skipped');
+
+    const signalEntries = [
+      breakdown.rank_dense !== undefined ? ['rank_dense', breakdown.rank_dense] : null,
+      breakdown.rank_bm25 !== undefined ? ['rank_bm25', breakdown.rank_bm25] : null,
+      breakdown.rank_entity !== undefined ? ['rank_entity', breakdown.rank_entity] : null,
+      breakdown.rank_replacement !== undefined ? ['rank_replacement', breakdown.rank_replacement] : null,
+      breakdown.rank_temporal !== undefined ? ['rank_temporal', breakdown.rank_temporal] : null,
+      breakdown.rank_neighbor !== undefined ? ['rank_neighbor', breakdown.rank_neighbor] : null,
+      breakdown.dense_score !== undefined ? ['dense_score', formatScoreNumber(breakdown.dense_score)] : null,
+      breakdown.bm25_score !== undefined ? ['bm25_score', formatScoreNumber(breakdown.bm25_score)] : null,
+      breakdown.entity_link_score !== undefined ? ['entity_link_score', formatScoreNumber(breakdown.entity_link_score)] : null,
+      breakdown.temporal_recall_score !== undefined ? ['temporal_recall_score', formatScoreNumber(breakdown.temporal_recall_score)] : null,
+      breakdown.session_neighbor_score !== undefined ? ['session_neighbor_score', formatScoreNumber(breakdown.session_neighbor_score)] : null,
+      breakdown.bm25_lexical_scale !== undefined ? ['bm25_lexical_scale', formatScoreNumber(breakdown.bm25_lexical_scale)] : null
+    ].filter(Boolean);
+
+    const contribEntries = isBm25Only
+      ? [
+          breakdown.bm25_norm !== undefined ? ['bm25_norm', formatScoreNumber(breakdown.bm25_norm)] : null,
+          breakdown.entity_boost !== undefined ? ['entity_boost', formatScoreNumber(breakdown.entity_boost)] : null,
+          breakdown.replacement_boost !== undefined ? ['replacement_boost', formatScoreNumber(breakdown.replacement_boost)] : null,
+          breakdown.temporal_boost !== undefined ? ['temporal_boost', formatScoreNumber(breakdown.temporal_boost)] : null,
+          breakdown.neighbor_boost !== undefined ? ['neighbor_boost', formatScoreNumber(breakdown.neighbor_boost)] : null,
+          ['base_score', formatScoreNumber(breakdown.base_score)]
+        ].filter(Boolean)
+      : [
+          breakdown.dense_rrf !== undefined ? ['dense_rrf', formatScoreNumber(breakdown.dense_rrf)] : null,
+          breakdown.bm25_rrf !== undefined ? ['bm25_rrf', formatScoreNumber(breakdown.bm25_rrf)] : null,
+          breakdown.entity_graph_rrf !== undefined ? ['entity_graph_rrf', formatScoreNumber(breakdown.entity_graph_rrf)] : null,
+          breakdown.replacement_rrf !== undefined ? ['replacement_rrf', formatScoreNumber(breakdown.replacement_rrf)] : null,
+          breakdown.temporal_rrf !== undefined ? ['temporal_rrf', formatScoreNumber(breakdown.temporal_rrf)] : null,
+          breakdown.neighbor_rrf !== undefined ? ['neighbor_rrf', formatScoreNumber(breakdown.neighbor_rrf)] : null,
+          ['base_score', formatScoreNumber(breakdown.base_score)]
+        ].filter(Boolean);
+
+    const multEntries = [
+      ['tier_multiplier', formatScoreNumber(breakdown.tier_multiplier)],
+      ['temporal_multiplier', formatScoreNumber(breakdown.temporal_multiplier)],
+      ['kind_multiplier', formatScoreNumber(breakdown.kind_multiplier)],
+      ['density_multiplier', formatScoreNumber(breakdown.density_multiplier)],
+      ['signal_multiplier', formatScoreNumber(breakdown.signal_multiplier)],
+      ['combined_multiplier', formatScoreNumber(breakdown.combined_multiplier)]
+    ];
+
+    const rerankEntries = [
+      ['rerank_status', breakdown.rerank_status || 'skipped'],
+      breakdown.pre_rerank_score !== undefined ? ['pre_rerank_score', formatScoreNumber(breakdown.pre_rerank_score)] : null,
+      breakdown.reranker_ce_score !== undefined ? ['reranker_ce_score', formatScoreNumber(breakdown.reranker_ce_score)] : null,
+      breakdown.tail_scale !== undefined ? ['tail_scale', formatScoreNumber(breakdown.tail_scale)] : null
+    ].filter(Boolean);
+
+    const body = el('div', { className: 'score-breakdown-body' });
+    const sigSection = createScoreBreakdownSection('SIGNALS & RANKS', signalEntries);
+    const contribSection = createScoreBreakdownSection(isBm25Only ? 'BM25-ONLY CONTRIBUTIONS' : 'RRF CONTRIBUTIONS', contribEntries);
+    const multSection = createScoreBreakdownSection('MULTIPLIERS', multEntries);
+    const rerankSection = createScoreBreakdownSection('RERANK', rerankEntries);
+
+    if (sigSection) body.appendChild(sigSection);
+    if (contribSection) body.appendChild(contribSection);
+    if (multSection) body.appendChild(multSection);
+    if (rerankSection) body.appendChild(rerankSection);
+
+    return el('details', { className: 'accordion-card score-breakdown-details' },
+      el('summary', { className: 'accordion-summary score-breakdown-summary' }, summaryText),
+      body
+    );
+  }
+
+  function createTimingsDetails(timings) {
+    if (!timings || typeof timings !== 'object') return null;
+    const keys = Object.keys(timings).filter((k) => typeof timings[k] === 'number' && Number.isFinite(timings[k]));
+    if (keys.length === 0) return null;
+    const entries = keys.map((k) => [k, timings[k] + 'ms']);
+    const totalLabel = typeof timings.total === 'number' ? 'Stage timings (' + timings.total + 'ms total)' : 'Stage timings';
+    return el('details', { className: 'accordion-card score-timings-details' },
+      el('summary', { className: 'accordion-summary score-breakdown-summary' }, totalLabel),
+      el('div', { className: 'score-breakdown-body' },
+        createScoreBreakdownSection('STAGE LATENCIES', entries)
+      )
+    );
+  }
+
   function renderSearchResults(data, durationMs) {
     const resultsContainer = document.getElementById('searchResultsContainer');
     const metaBar = document.getElementById('searchMetaBar');
@@ -2882,6 +3150,12 @@ export const dashboardJs = `
     metaBar.appendChild(modeBadge);
     metaBar.appendChild(countBadge);
 
+    if (typeof data.reranked === 'boolean') {
+      metaBar.appendChild(
+        createBadge(data.reranked ? 'RERANKED: YES' : 'RERANKED: NO', data.reranked ? 'emerald' : 'subtle', true)
+      );
+    }
+
     if (data.degraded) {
       const degradedBanner = createBadge(data.degraded, 'rose', true, 'alert');
       degradedBanner.style.marginLeft = 'auto';
@@ -2889,6 +3163,11 @@ export const dashboardJs = `
     }
 
     resultsContainer.replaceChildren();
+
+    const timingsDetails = createTimingsDetails(data.timings_ms);
+    if (timingsDetails) {
+      resultsContainer.appendChild(timingsDetails);
+    }
 
     if (!data.results || data.results.length === 0) {
       resultsContainer.appendChild(
@@ -2994,6 +3273,11 @@ export const dashboardJs = `
       card.appendChild(createProvenanceLine(
         'source: ' + recordType + ' · ' + item.id + ' · ' + formatTimestamp(tsVal)
       ));
+
+      const scoreDetails = createScoreBreakdownDetails(item.score_breakdown);
+      if (scoreDetails) {
+        card.appendChild(scoreDetails);
+      }
 
       resultsContainer.appendChild(card);
     });
@@ -3231,6 +3515,83 @@ export const dashboardJs = `
     }
   }
 
+  function isNoteExpiredNow(note) {
+    if (!note || !note.valid_until) return false;
+    const ms = Date.parse(note.valid_until);
+    return Number.isFinite(ms) && ms <= Date.now();
+  }
+
+  function buildHygieneIndex(hygiene) {
+    const expiredIds = new Set();
+    const conflictByNoteId = new Map();
+    const overlapsByNoteId = new Map();
+
+    if (hygiene && Array.isArray(hygiene.expired)) {
+      hygiene.expired.forEach((item) => {
+        if (item && item.id) expiredIds.add(item.id);
+      });
+    }
+
+    if (hygiene && Array.isArray(hygiene.sibling_head_conflicts)) {
+      hygiene.sibling_head_conflicts.forEach((group) => {
+        if (!group || !Array.isArray(group.heads)) return;
+        const allIds = group.heads.map((h) => h.id);
+        group.heads.forEach((head) => {
+          conflictByNoteId.set(head.id, {
+            parent_id: group.parent_id,
+            peer_ids: allIds.filter((id) => id !== head.id)
+          });
+        });
+      });
+    }
+
+    if (hygiene && Array.isArray(hygiene.potential_overlaps)) {
+      hygiene.potential_overlaps.forEach((ov) => {
+        if (!ov || !ov.note_a || !ov.note_b) return;
+        const files = Array.isArray(ov.shared_files) ? ov.shared_files : [];
+        const listA = overlapsByNoteId.get(ov.note_a.id) || [];
+        listA.push({ other_id: ov.note_b.id, other_title: ov.note_b.title, shared_files: files });
+        overlapsByNoteId.set(ov.note_a.id, listA);
+
+        const listB = overlapsByNoteId.get(ov.note_b.id) || [];
+        listB.push({ other_id: ov.note_a.id, other_title: ov.note_a.title, shared_files: files });
+        overlapsByNoteId.set(ov.note_b.id, listB);
+      });
+    }
+
+    return { expiredIds, conflictByNoteId, overlapsByNoteId };
+  }
+
+  function updateHygienePillCounts(hygiene) {
+    const counts = (hygiene && hygiene.counts) ? hygiene.counts : { expired: 0, sibling_head_conflicts: 0, potential_overlaps: 0 };
+    const btnExpired = document.getElementById('btnNotesPillExpired');
+    const btnConflicts = document.getElementById('btnNotesPillConflicts');
+    const btnOverlaps = document.getElementById('btnNotesPillOverlaps');
+    if (btnExpired) {
+      btnExpired.textContent = counts.expired > 0 ? ('Expired (' + counts.expired + ')') : 'Expired';
+    }
+    if (btnConflicts) {
+      btnConflicts.textContent = counts.sibling_head_conflicts > 0 ? ('Sibling Conflicts (' + counts.sibling_head_conflicts + ')') : 'Sibling Conflicts';
+    }
+    if (btnOverlaps) {
+      btnOverlaps.textContent = counts.potential_overlaps > 0 ? ('Potential Overlaps (' + counts.potential_overlaps + ')') : 'Potential Overlaps';
+    }
+  }
+
+  function filterNotesForHygieneCategory(notes, hygieneIndex) {
+    if (!Array.isArray(notes)) return [];
+    if (activeNotesCategory === 'expired') {
+      return notes.filter((n) => hygieneIndex.expiredIds.has(n.id) || isNoteExpiredNow(n));
+    }
+    if (activeNotesCategory === 'conflicts') {
+      return notes.filter((n) => hygieneIndex.conflictByNoteId.has(n.id));
+    }
+    if (activeNotesCategory === 'overlaps') {
+      return notes.filter((n) => hygieneIndex.overlapsByNoteId.has(n.id));
+    }
+    return notes;
+  }
+
   async function applyNotesFilter() {
     const scopeSelect = document.getElementById('notesFilterScope');
     const projectInput = document.getElementById('notesFilterProject');
@@ -3242,6 +3603,8 @@ export const dashboardJs = `
 
     let projectVal = projectInput ? projectInput.value.trim() : '';
     if (projectVal.toLowerCase() === 'all projects') projectVal = '';
+
+    const isHygieneCategory = ['expired', 'conflicts', 'overlaps'].includes(activeNotesCategory);
 
     const params = new URLSearchParams();
     if (scopeSelect && scopeSelect.value) {
@@ -3263,7 +3626,15 @@ export const dashboardJs = `
     }
 
     if (fileInput && fileInput.value.trim()) params.set('file_path', fileInput.value.trim());
-    params.set('limit', '50');
+    params.set('limit', isHygieneCategory ? '200' : '50');
+
+    const hygieneParams = new URLSearchParams();
+    if (projectVal) hygieneParams.set('project_id', projectVal);
+    hygieneParams.set('include_ancestors', chkAncestors ? (chkAncestors.checked ? 'true' : 'false') : 'true');
+    hygieneParams.set('include_children', chkChildren && chkChildren.checked ? 'true' : 'false');
+    if (userInput && userInput.value.trim()) hygieneParams.set('user_id', userInput.value.trim());
+    hygieneParams.set('limit', '200');
+
     renderProjectCarousel();
 
     const listContainer = document.getElementById('notesListContainer');
@@ -3271,7 +3642,7 @@ export const dashboardJs = `
     const isDefaultNotesQuery = !scopeSelect?.value && activeNotesCategory === 'all' && !projectVal && !typeSelect?.value && !fileInput?.value.trim() && !userInput?.value.trim() && (chkAncestors?.checked !== false) && !chkChildren?.checked;
     const cachedNotes = swrCache.notes.get(cacheKey) || (isDefaultNotesQuery ? swrCache.notes.get('default') : null);
     if (cachedNotes) {
-      renderNotesList(cachedNotes, scopeSelect ? scopeSelect.value : '', true);
+      renderNotesList(cachedNotes, scopeSelect ? scopeSelect.value : '', true, latestNotesHygiene);
     } else if (listContainer) {
       listContainer.replaceChildren(
         createSkeletonLoader('list', 3, 'Loading notes...')
@@ -3279,12 +3650,21 @@ export const dashboardJs = `
     }
 
     try {
-      const resp = await apiFetch('/notes?' + params.toString());
+      const [resp, hygieneResp] = await Promise.all([
+        apiFetch('/notes?' + params.toString()),
+        apiFetch('/notes/hygiene?' + hygieneParams.toString()).catch(() => null)
+      ]);
       if (!resp.ok) throw new Error('Notes query failed: ' + resp.status);
       const notes = await resp.json();
+      if (hygieneResp && hygieneResp.ok) {
+        latestNotesHygiene = await hygieneResp.json().catch(() => null);
+      } else {
+        latestNotesHygiene = null;
+      }
+      updateHygienePillCounts(latestNotesHygiene);
       swrCache.notes.set(cacheKey, notes);
       if (isDefaultNotesQuery) swrCache.notes.set('default', notes);
-      renderNotesList(notes, scopeSelect ? scopeSelect.value : '', false);
+      renderNotesList(notes, scopeSelect ? scopeSelect.value : '', false, latestNotesHygiene);
     } catch (err) {
       if (listContainer && !cachedNotes) {
         listContainer.replaceChildren(
@@ -3300,10 +3680,54 @@ export const dashboardJs = `
     applyNotesFilter();
   }
 
-  function renderNotesList(notes, activeScopeFilter, isStaleRevalidating = false) {
+  function renderNotesList(notes, activeScopeFilter, isStaleRevalidating = false, hygieneReport = latestNotesHygiene) {
     const listContainer = document.getElementById('notesListContainer');
     const repairBanner = document.getElementById('repairBannerContainer');
+    const hygieneBanner = document.getElementById('hygieneBannerContainer');
     if (!listContainer || !repairBanner) return;
+
+    const hygieneIndex = buildHygieneIndex(hygieneReport);
+    const displayedNotes = filterNotesForHygieneCategory(notes, hygieneIndex);
+
+    if (hygieneBanner) {
+      hygieneBanner.replaceChildren();
+      const hCounts = hygieneReport && hygieneReport.counts ? hygieneReport.counts : null;
+      if (hCounts && hCounts.total > 0) {
+        const summaryBadges = el('div', { className: 'hygiene-banner-summary' },
+          el('strong', { style: { color: 'var(--text-primary)' } }, 'NOTE HYGIENE:')
+        );
+        if (hCounts.expired > 0) {
+          summaryBadges.appendChild(createBadge(hCounts.expired + ' EXPIRED', 'rose', true));
+        }
+        if (hCounts.sibling_head_conflicts > 0) {
+          summaryBadges.appendChild(createBadge(hCounts.sibling_head_conflicts + ' SIBLING CONFLICTS', 'rose', true));
+        }
+        if (hCounts.potential_overlaps > 0) {
+          summaryBadges.appendChild(createBadge(hCounts.potential_overlaps + ' POTENTIAL OVERLAPS', 'amber', true));
+        }
+
+        const quickActions = el('div', { className: 'hygiene-banner-actions' });
+        const addQuickFilterBtn = (label, cat) => {
+          quickActions.appendChild(el('button', {
+            type: 'button',
+            className: activeNotesCategory === cat ? 'btn btn-primary' : 'btn',
+            onClick: () => {
+              activeNotesCategory = cat;
+              updateNotesCategoryPills();
+              applyNotesFilter();
+            }
+          }, label));
+        };
+        if (hCounts.expired > 0) addQuickFilterBtn('View Expired', 'expired');
+        if (hCounts.sibling_head_conflicts > 0) addQuickFilterBtn('View Conflicts', 'conflicts');
+        if (hCounts.potential_overlaps > 0) addQuickFilterBtn('View Overlaps', 'overlaps');
+        if (['expired', 'conflicts', 'overlaps'].includes(activeNotesCategory)) {
+          addQuickFilterBtn('Show All', 'all');
+        }
+
+        hygieneBanner.appendChild(el('div', { className: 'hygiene-banner' }, summaryBadges, quickActions));
+      }
+    }
 
     if (Array.isArray(notes)) {
       let anyAdded = false;
@@ -3348,7 +3772,7 @@ export const dashboardJs = `
 
     listContainer.replaceChildren();
 
-    if (!notes || notes.length === 0) {
+    if (!displayedNotes || displayedNotes.length === 0) {
       listContainer.appendChild(
         el('div', { className: 'text-muted', style: { padding: '24px', textAlign: 'center' } },
           'No notes match the current filters.'
@@ -3364,8 +3788,11 @@ export const dashboardJs = `
       null
     );
 
-    notes.forEach((note) => {
+    displayedNotes.forEach((note) => {
       const card = el('div', { className: 'result-card', id: 'noteCard_' + note.id });
+      const isExpired = hygieneIndex.expiredIds.has(note.id) || isNoteExpiredNow(note);
+      const siblingConflict = hygieneIndex.conflictByNoteId.get(note.id) || null;
+      const potentialOverlaps = hygieneIndex.overlapsByNoteId.get(note.id) || [];
 
       // Note Header
       const typeVariant = note.type === 'bug' ? 'rose' : (['lesson', 'workflow', 'pattern'].includes(note.type) ? 'amber' : 'subtle');
@@ -3411,11 +3838,26 @@ export const dashboardJs = `
       const headerMetaGroup = el('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
         typeBadge,
         scopeBadge,
-        createMatchTierBadge(note.match_tier),
-        btnEditScope,
-        el('span', { className: 'code-pill' }, 'v' + note.version),
-        el('span', { className: 'text-muted', style: { fontSize: '12px' } }, formatTimestamp(note.created_at))
+        createMatchTierBadge(note.match_tier)
       );
+      if (isExpired) {
+        const expBadge = createBadge('EXPIRED', 'rose', true);
+        expBadge.title = 'Retired / past valid_until (' + note.valid_until + '). Excluded from /inject.';
+        headerMetaGroup.appendChild(expBadge);
+      }
+      if (siblingConflict) {
+        const confBadge = createBadge('SIBLING CONFLICT', 'rose', true);
+        confBadge.title = 'Active sibling head sharing supersedes parent ' + siblingConflict.parent_id + ' with: ' + siblingConflict.peer_ids.join(', ');
+        headerMetaGroup.appendChild(confBadge);
+      }
+      if (potentialOverlaps.length > 0) {
+        const ovBadge = createBadge('POTENTIAL OVERLAP (' + potentialOverlaps.length + ')', 'amber', true);
+        ovBadge.title = potentialOverlaps.map((o) => o.other_title + ' [' + o.shared_files.join(', ') + ']').join('; ');
+        headerMetaGroup.appendChild(ovBadge);
+      }
+      headerMetaGroup.appendChild(btnEditScope);
+      headerMetaGroup.appendChild(el('span', { className: 'code-pill' }, 'v' + note.version));
+      headerMetaGroup.appendChild(el('span', { className: 'text-muted', style: { fontSize: '12px' } }, formatTimestamp(note.created_at)));
 
       const header = el('div', { className: 'result-header' },
         headerMetaGroup,
@@ -3425,6 +3867,22 @@ export const dashboardJs = `
       // Title & Content
       const titleEl = el('div', { className: 'result-title', textContent: note.title });
       const contentEl = el('div', { className: 'result-body', textContent: note.content });
+
+      // Hygiene context lines (strictly textContent, zero innerHTML)
+      const hygieneLines = [];
+      if (siblingConflict) {
+        hygieneLines.push(createProvenanceLine(
+          'sibling-head conflict: parent ' + siblingConflict.parent_id + ' has concurrent active heads (' + siblingConflict.peer_ids.join(', ') + ')'
+        ));
+      }
+      if (potentialOverlaps.length > 0) {
+        const summaryText = potentialOverlaps
+          .slice(0, 3)
+          .map((o) => '"' + o.other_title + '" (' + o.shared_files.join(', ') + ')')
+          .join('; ');
+        const extra = potentialOverlaps.length > 3 ? (' +' + (potentialOverlaps.length - 3) + ' more') : '';
+        hygieneLines.push(createProvenanceLine('potential overlap: ' + summaryText + extra));
+      }
 
       // Relations & Temporal Metadata
       const tagList = el('div', { className: 'tag-list', style: { marginBottom: '0' } });
@@ -3441,7 +3899,7 @@ export const dashboardJs = `
         tagList.appendChild(createBadge('from: ' + formatTimestamp(note.valid_from), 'subtle', true));
       }
       if (note.valid_until) {
-        tagList.appendChild(createBadge('until: ' + formatTimestamp(note.valid_until), 'amber', true));
+        tagList.appendChild(createBadge('until: ' + formatTimestamp(note.valid_until), isExpired ? 'rose' : 'amber', true));
       }
       if (note.user_id) {
         tagList.appendChild(createBadge('user: ' + note.user_id, 'subtle', true));
@@ -3556,14 +4014,225 @@ export const dashboardJs = `
       repairWidget.appendChild(projWrapper);
       repairWidget.appendChild(btnSaveScope);
 
+      // Hygiene Actions: Supersede (fork-guarded) & Retire / Undo Retire
+      const btnSupersede = el('button', {
+        type: 'button',
+        className: 'btn',
+        title: 'Create a superseding version of this note (Rule 5)',
+        onClick: () => openSupersedeNoteModal(note)
+      }, 'Supersede');
+
+      const btnRetire = el('button', {
+        type: 'button',
+        className: isExpired ? 'btn btn-emerald' : 'btn btn-amber',
+        title: isExpired
+          ? 'Clear valid_until so this note is active and eligible for /inject again'
+          : 'Retire note by setting valid_until to now (excludes from /inject without deleting)',
+        onClick: async () => {
+          const prevValidUntil = note.valid_until || null;
+          btnRetire.disabled = true;
+          btnRetire.textContent = isExpired ? 'Restoring...' : 'Retiring...';
+          try {
+            const payload = isExpired ? { valid_until: null } : {};
+            const resp = await apiFetch('/dashboard/api/notes/' + encodeURIComponent(note.id) + '/retire', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            if (!resp.ok) {
+              const err = await resp.json().catch(() => ({}));
+              throw new Error(err.error?.message || 'Retire action failed: ' + resp.status);
+            }
+            swrCache.notes.clear();
+            if (isExpired) {
+              showToast('Restored note ' + note.id, 'emerald', 2500);
+            } else {
+              showUndoToast('Retired note ' + note.id, async () => {
+                const undoResp = await apiFetch('/dashboard/api/notes/' + encodeURIComponent(note.id) + '/retire', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ valid_until: prevValidUntil, restore: true })
+                });
+                const undoData = undoResp.ok ? await undoResp.json().catch(() => null) : null;
+                const restoredValidUntil = undoData && undoData.note ? (undoData.note.valid_until || null) : undefined;
+                if (undoResp.ok && restoredValidUntil === prevValidUntil) {
+                  swrCache.notes.clear();
+                  showToast('Reverted retirement for ' + note.id, 'emerald', 2500);
+                  fetchStats();
+                  applyNotesFilter();
+                } else {
+                  showToast('Failed to revert retirement for ' + note.id, 'rose');
+                }
+              });
+            }
+            fetchStats();
+            applyNotesFilter();
+          } catch (err) {
+            showToast('Error: ' + err.message, 'rose');
+            btnRetire.disabled = false;
+            btnRetire.textContent = isExpired ? 'Undo Retire' : 'Retire';
+          }
+        }
+      }, isExpired ? 'Undo Retire' : 'Retire');
+
+      const actionRow = el('div', { className: 'note-card-actions' },
+        btnSupersede,
+        btnRetire
+      );
+
       card.appendChild(header);
       card.appendChild(titleEl);
       card.appendChild(contentEl);
+      hygieneLines.forEach((line) => card.appendChild(line));
       if (tagList.children.length > 0) card.appendChild(tagList);
+      card.appendChild(actionRow);
       card.appendChild(repairWidget);
 
       listContainer.appendChild(card);
     });
+  }
+
+  // Supersede Note Modal Form (Rule 5 fork-guarded via /dashboard/api/notes/:id/supersede)
+  function openSupersedeNoteModal(parentNote) {
+    const typeSelect = el('select', { id: 'supersedeNoteType', className: 'form-select', style: { width: '100%' } },
+      el('option', { value: 'fact', selected: parentNote.type === 'fact' }, 'fact'),
+      el('option', { value: 'architecture', selected: parentNote.type === 'architecture' }, 'architecture'),
+      el('option', { value: 'pattern', selected: parentNote.type === 'pattern' }, 'pattern'),
+      el('option', { value: 'workflow', selected: parentNote.type === 'workflow' }, 'workflow'),
+      el('option', { value: 'bug', selected: parentNote.type === 'bug' }, 'bug'),
+      el('option', { value: 'lesson', selected: parentNote.type === 'lesson' }, 'lesson'),
+      el('option', { value: 'preference', selected: parentNote.type === 'preference' }, 'preference')
+    );
+
+    const titleInput = el('input', {
+      id: 'supersedeNoteTitle',
+      type: 'text',
+      className: 'form-input',
+      style: { width: '100%' },
+      value: parentNote.title || ''
+    });
+
+    const contentTextarea = el('textarea', {
+      id: 'supersedeNoteContent',
+      className: 'form-textarea',
+      value: parentNote.content || ''
+    });
+    contentTextarea.value = parentNote.content || '';
+
+    const conceptsInput = el('input', {
+      id: 'supersedeNoteConcepts',
+      type: 'text',
+      className: 'form-input',
+      style: { width: '100%' },
+      value: Array.isArray(parentNote.concepts) ? parentNote.concepts.join(', ') : ''
+    });
+
+    const filesInput = el('input', {
+      id: 'supersedeNoteFiles',
+      type: 'text',
+      className: 'form-input',
+      style: { width: '100%' },
+      value: Array.isArray(parentNote.files) ? parentNote.files.join(', ') : ''
+    });
+
+    const validUntilInput = el('input', {
+      id: 'supersedeNoteValidUntil',
+      type: 'text',
+      className: 'form-input',
+      style: { width: '100%' },
+      placeholder: 'Leave empty for active note (no expiry)'
+    });
+
+    const bodyNodes = [
+      createProvenanceLine('Superseding ' + parentNote.id + ' (v' + parentNote.version + ' -> v' + (Number(parentNote.version || 1) + 1) + ')'),
+      el('div', {},
+        el('label', { for: 'supersedeNoteType', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'NOTE TYPE *'),
+        typeSelect
+      ),
+      el('div', {},
+        el('label', { for: 'supersedeNoteTitle', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'TITLE *'),
+        titleInput
+      ),
+      el('div', {},
+        el('label', { for: 'supersedeNoteContent', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'CONTENT *'),
+        contentTextarea
+      ),
+      el('div', {},
+        el('label', { for: 'supersedeNoteConcepts', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'CONCEPTS'),
+        conceptsInput
+      ),
+      el('div', {},
+        el('label', { for: 'supersedeNoteFiles', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'FILES TOUCHED'),
+        filesInput
+      ),
+      el('div', {},
+        el('label', { for: 'supersedeNoteValidUntil', className: 'text-muted', style: { fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '4px' } }, 'VALID UNTIL (OPTIONAL)'),
+        validUntilInput
+      )
+    ];
+
+    showModal('Supersede Curated Note (Rule 5)', bodyNodes, [
+      {
+        label: 'Publish New Version',
+        variant: 'primary',
+        onClick: async (e, close) => {
+          const title = titleInput.value.trim();
+          const content = contentTextarea.value.trim();
+          if (!title || !content) {
+            showToast('Title and content are required', 'amber');
+            return;
+          }
+          const concepts = conceptsInput.value.split(',').map((s) => s.trim()).filter(Boolean);
+          const files = filesInput.value.split(',').map((s) => s.trim()).filter(Boolean);
+          const validUntilVal = validUntilInput.value.trim() || null;
+          const submitBtn = e && e.currentTarget ? e.currentTarget : null;
+
+          try {
+            if (submitBtn) {
+              submitBtn.disabled = true;
+              submitBtn.textContent = 'Publishing...';
+            }
+            const resp = await apiFetch('/dashboard/api/notes/' + encodeURIComponent(parentNote.id) + '/supersede', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                type: typeSelect.value,
+                title,
+                content,
+                concepts,
+                files,
+                valid_until: validUntilVal
+              })
+            });
+
+            if (resp.status === 409) {
+              const err = await resp.json().catch(() => ({}));
+              showToast(err.error?.message || 'Note was already superseded — refreshing list.', 'amber');
+              close();
+              swrCache.notes.clear();
+              applyNotesFilter();
+              return;
+            }
+            if (!resp.ok) {
+              const err = await resp.json().catch(() => ({}));
+              throw new Error(err.error?.message || 'Supersede failed: ' + resp.status);
+            }
+
+            swrCache.notes.clear();
+            showToast('Published superseding note version.', 'emerald');
+            close();
+            fetchStats();
+            applyNotesFilter();
+          } catch (err) {
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.textContent = 'Publish New Version';
+            }
+            showToast('Error superseding note: ' + err.message, 'rose');
+          }
+        }
+      }
+    ]);
   }
 
   // Create Note Modal Form (Enforces Rule 4 explicitly)
@@ -4776,6 +5445,354 @@ export const dashboardJs = `
     const btnClearFp = document.getElementById('btnClearFailurePatterns');
     if (btnClearFp) {
       btnClearFp.addEventListener('click', () => handlePruneFailurePatterns(true));
+    }
+    const btnCreateBackup = document.getElementById('btnCreateBackup');
+    if (btnCreateBackup) {
+      btnCreateBackup.addEventListener('click', handleCreateBackup);
+    }
+    const btnRefreshBackups = document.getElementById('btnRefreshBackups');
+    if (btnRefreshBackups) {
+      btnRefreshBackups.addEventListener('click', () => loadBackupsList());
+    }
+    const btnExportJson = document.getElementById('btnExportJson');
+    if (btnExportJson) {
+      btnExportJson.addEventListener('click', () => handleDownloadExport('json'));
+    }
+    const btnExportMarkdown = document.getElementById('btnExportMarkdown');
+    if (btnExportMarkdown) {
+      btnExportMarkdown.addEventListener('click', () => handleDownloadExport('markdown'));
+    }
+    const btnImportPreview = document.getElementById('btnImportPreview');
+    if (btnImportPreview) {
+      btnImportPreview.addEventListener('click', () => handleRunImport(true));
+    }
+    const btnImportApply = document.getElementById('btnImportApply');
+    if (btnImportApply) {
+      btnImportApply.addEventListener('click', () => handleRunImport(false));
+    }
+    const invalidateImportApply = () => {
+      const applyBtn = document.getElementById('btnImportApply');
+      if (applyBtn) applyBtn.disabled = true;
+    };
+    for (const controlId of [
+      'importFileInput',
+      'importSourceSelect',
+      'importDefaultScopeSelect',
+      'importDefaultProjectInput',
+      'importSourceUrlInput',
+      'importEntitiesCheckbox',
+    ]) {
+      const ctrl = document.getElementById(controlId);
+      if (ctrl) {
+        ctrl.addEventListener('change', invalidateImportApply);
+        if (controlId === 'importDefaultProjectInput' || controlId === 'importSourceUrlInput') {
+          ctrl.addEventListener('input', invalidateImportApply);
+        }
+      }
+    }
+  }
+
+  function renderImportPreview(data) {
+    const container = document.getElementById('importPreviewContainer');
+    const statusEl = document.getElementById('importStatusMessage');
+    if (!container || !statusEl) return;
+
+    const modeLabel = data.dry_run ? 'Preview (dry-run, zero writes)' : 'Import applied';
+    const summaryParts = [
+      modeLabel,
+      'read: ' + (data.total_read || 0),
+      data.dry_run
+        ? 'would import: ' + (data.would_import || 0)
+        : 'imported: ' + (data.imported || 0),
+      'skipped dup: ' + (data.skipped_duplicate || 0),
+      'skipped legacy: ' + (data.skipped_legacy || 0),
+      'failed: ' + (data.failed || 0),
+    ];
+    if (data.entities_imported || data.edges_imported) {
+      summaryParts.push('entities: ' + (data.entities_imported || 0) + ', edges: ' + (data.edges_imported || 0));
+    }
+    statusEl.textContent = summaryParts.join(' | ');
+
+    const rows = Array.isArray(data.preview) ? data.preview : [];
+    if (rows.length === 0) {
+      container.replaceChildren(
+        el('div', { className: 'text-muted', style: { padding: '12px', textAlign: 'center' } }, 'No records returned in preview.')
+      );
+      return;
+    }
+
+    const header = el('thead', {}, [
+      el('tr', {}, [
+        el('th', {}, 'Source ID'),
+        el('th', {}, 'Status'),
+        el('th', {}, 'Type'),
+        el('th', {}, 'Scope'),
+        el('th', {}, 'Title / Reason'),
+      ]),
+    ]);
+    const body = el(
+      'tbody',
+      {},
+      rows.map((item) => {
+        const scopeLabel =
+          item.scope === 'project' && item.project_id
+            ? 'project:' + item.project_id
+            : item.scope || '-';
+        const titleOrReason =
+          item.title && item.reason
+            ? String(item.title) + ' — ' + String(item.reason)
+            : String(item.title || item.reason || '');
+        return el('tr', {}, [
+          el('td', { style: { fontFamily: 'var(--font-mono)', fontSize: '12px' } }, String(item.source_id || '')),
+          el('td', {}, String(item.status || '')),
+          el('td', {}, String(item.type || '-')),
+          el('td', {}, scopeLabel),
+          el('td', {}, titleOrReason),
+        ]);
+      })
+    );
+    container.replaceChildren(el('table', { className: 'data-table' }, [header, body]));
+  }
+
+  async function handleRunImport(dryRun) {
+    const sourceSelect = document.getElementById('importSourceSelect');
+    const scopeSelect = document.getElementById('importDefaultScopeSelect');
+    const projectInput = document.getElementById('importDefaultProjectInput');
+    const entitiesCheckbox = document.getElementById('importEntitiesCheckbox');
+    const fileInput = document.getElementById('importFileInput');
+    const urlInput = document.getElementById('importSourceUrlInput');
+    const statusEl = document.getElementById('importStatusMessage');
+    const btnApply = document.getElementById('btnImportApply');
+
+    if (!statusEl) return;
+
+    const source = sourceSelect ? sourceSelect.value : 'agentmemory';
+    const defaultScope = scopeSelect ? scopeSelect.value : 'unknown';
+    const defaultProject = projectInput ? projectInput.value.trim() : '';
+    const importEntities = entitiesCheckbox ? Boolean(entitiesCheckbox.checked) : true;
+    const sourceUrl = urlInput ? urlInput.value.trim() : '';
+
+    if (defaultScope === 'project' && !defaultProject) {
+      statusEl.textContent = 'Enter a fallback project_id when fallback scope is set to project.';
+      return;
+    }
+
+    const payload = {
+      source,
+      dry_run: dryRun,
+      default_scope: defaultScope,
+      import_entities: importEntities,
+    };
+    if (defaultScope === 'project' && defaultProject) {
+      payload.default_project = defaultProject;
+    }
+
+    const file = fileInput && fileInput.files && fileInput.files.length > 0 ? fileInput.files[0] : null;
+    if (file) {
+      payload.raw = await file.text();
+    } else if (sourceUrl) {
+      payload.source_url = sourceUrl;
+    }
+
+    statusEl.textContent = dryRun ? 'Running import preview...' : 'Applying import...';
+    try {
+      const resp = await apiFetch('/dashboard/api/migrate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        const msg = data && data.error && data.error.message ? data.error.message : 'HTTP ' + resp.status;
+        statusEl.textContent = 'Import failed: ' + msg;
+        if (btnApply) btnApply.disabled = true;
+        return;
+      }
+      renderImportPreview(data);
+      if (btnApply) {
+        btnApply.disabled = dryRun ? (data.would_import || 0) === 0 : true;
+      }
+    } catch (err) {
+      statusEl.textContent = 'Import error: ' + (err && err.message ? err.message : String(err));
+      if (btnApply) btnApply.disabled = true;
+    }
+  }
+
+  function formatBytesCompact(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return '0 B';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / (1024 * 1024)).toFixed(2) + ' MB';
+  }
+
+  function renderBackupsTable(backups, errorMessage) {
+    const container = document.getElementById('backupsListContainer');
+    if (!container) return;
+
+    if (errorMessage) {
+      container.replaceChildren(
+        el('div', { className: 'text-muted', style: { padding: '16px', textAlign: 'center' } }, errorMessage)
+      );
+      return;
+    }
+
+    if (!Array.isArray(backups) || backups.length === 0) {
+      container.replaceChildren(
+        el('div', { className: 'text-muted', style: { padding: '16px', textAlign: 'center' } },
+          'No backup snapshots yet. Select Create Backup to write a verified SQLite snapshot.'
+        )
+      );
+      return;
+    }
+
+    const tbody = el('tbody', {},
+      ...backups.map((item) => {
+        const downloadUrl = '/maintenance/backups/' + encodeURIComponent(item.name);
+        const downloadLink = el('a', {
+          className: 'btn',
+          href: downloadUrl,
+          download: item.name
+        }, 'Download');
+        return el('tr', {},
+          el('td', { className: 'table-cell-nowrap' },
+            el('code', {}, item.name)
+          ),
+          el('td', { className: 'table-cell-nowrap' }, formatBytesCompact(item.size_bytes)),
+          el('td', { className: 'table-cell-nowrap' }, formatDate(item.created_at)),
+          el('td', { className: 'table-cell-nowrap' }, downloadLink)
+        );
+      })
+    );
+
+    const table = el('table', { className: 'data-table' },
+      el('thead', {},
+        el('tr', {},
+          el('th', {}, 'Snapshot File'),
+          el('th', {}, 'Size'),
+          el('th', {}, 'Created (UTC)'),
+          el('th', {}, 'Action')
+        )
+      ),
+      tbody
+    );
+    container.replaceChildren(table);
+  }
+
+  async function loadBackupsList() {
+    const container = document.getElementById('backupsListContainer');
+    if (!container) return;
+    try {
+      const resp = await apiFetch('/maintenance/backups');
+      if (resp.status === 403) {
+        renderBackupsTable([], 'Verified API key or authenticated dashboard session required to list and create backups.');
+        return;
+      }
+      if (!resp.ok) {
+        let detail = 'HTTP ' + resp.status;
+        try {
+          const errData = await resp.json();
+          if (errData && errData.error && errData.error.message) detail = errData.error.message;
+        } catch {
+          // keep HTTP status detail
+        }
+        renderBackupsTable([], 'Could not load backups: ' + detail);
+        return;
+      }
+      const data = await resp.json();
+      renderBackupsTable(Array.isArray(data.backups) ? data.backups : [], null);
+    } catch (err) {
+      renderBackupsTable([], 'Could not load backups: ' + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  async function handleCreateBackup() {
+    const btn = document.getElementById('btnCreateBackup');
+    if (btn) {
+      btn.disabled = true;
+      setButtonLabel(btn, 'Creating Backup...');
+    }
+    try {
+      const resp = await apiFetch('/maintenance/backup', {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        maxRetries: 0
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        const msg = (data && data.error && data.error.message) ? data.error.message : ('Backup failed: HTTP ' + resp.status);
+        throw new Error(msg);
+      }
+      showToast('Backup created: ' + data.name + ' (' + formatBytesCompact(data.size_bytes) + ')', 'emerald');
+      await loadBackupsList();
+    } catch (err) {
+      showToast('Backup error: ' + (err && err.message ? err.message : String(err)), 'rose');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        setButtonLabel(btn, 'Create Backup');
+      }
+    }
+  }
+
+  async function handleDownloadExport(format) {
+    const btn = document.getElementById(format === 'markdown' ? 'btnExportMarkdown' : 'btnExportJson');
+    const projectInput = document.getElementById('exportProjectInput');
+    const checkAncestors = document.getElementById('exportCheckAncestors');
+    const checkSuperseded = document.getElementById('exportCheckSuperseded');
+
+    const params = new URLSearchParams({ format: format });
+    const projectVal = projectInput ? projectInput.value.trim() : '';
+    if (projectVal) {
+      params.set('project', projectVal);
+    }
+    if (checkAncestors && checkAncestors.checked) {
+      params.set('include_ancestors', 'true');
+    }
+    if (checkSuperseded && checkSuperseded.checked) {
+      params.set('include_superseded', 'true');
+    }
+
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await apiFetch('/maintenance/export?' + params.toString(), { maxRetries: 0 });
+      if (!resp.ok) {
+        let msg = 'Export failed: HTTP ' + resp.status;
+        try {
+          const errData = await resp.json();
+          if (errData && errData.error && errData.error.message) msg = errData.error.message;
+        } catch {
+          // keep HTTP status detail
+        }
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const disposition = resp.headers.get('content-disposition') || '';
+      const marker = 'filename=';
+      const markerIdx = disposition.indexOf(marker);
+      let filename = 'neuralbrain-export.' + (format === 'markdown' ? 'md' : 'json');
+      if (markerIdx !== -1) {
+        const rest = disposition.slice(markerIdx + marker.length).trim();
+        const extracted = rest.split(';')[0].split('"').join('').trim();
+        if (extracted) filename = extracted;
+      }
+
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      showToast('Export downloaded: ' + filename, 'emerald');
+    } catch (err) {
+      showToast('Export error: ' + (err && err.message ? err.message : String(err)), 'rose');
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 

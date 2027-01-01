@@ -22,6 +22,18 @@ export function normalizePathForRateLimit(path: string): string {
   if (path.startsWith('/files/') && path.endsWith('/notes')) {
     return '/files/:path/notes';
   }
+  // Keep /notes/hygiene distinct from /notes/:id
+  if (path === '/notes/hygiene') {
+    return '/notes/hygiene';
+  }
+  // Normalize /dashboard/api/notes/<id>/retire -> /dashboard/api/notes/:id/retire
+  if (/^\/dashboard\/api\/notes\/[^/]+\/retire$/.test(path)) {
+    return '/dashboard/api/notes/:id/retire';
+  }
+  // Normalize /dashboard/api/notes/<id>/supersede -> /dashboard/api/notes/:id/supersede
+  if (/^\/dashboard\/api\/notes\/[^/]+\/supersede$/.test(path)) {
+    return '/dashboard/api/notes/:id/supersede';
+  }
   // Normalize /notes/<id>/scope -> /notes/:id/scope
   if (/^\/notes\/[^/]+\/scope$/.test(path)) {
     return '/notes/:id/scope';
@@ -61,6 +73,10 @@ export function normalizePathForRateLimit(path: string): string {
   // Normalize /maintenance/api-keys/<id> -> /maintenance/api-keys/:id
   if (/^\/maintenance\/api-keys\/[^/]+$/.test(path)) {
     return '/maintenance/api-keys/:id';
+  }
+  // Normalize /maintenance/backups/<name> -> /maintenance/backups/:name
+  if (/^\/maintenance\/backups\/[^/]+$/.test(path)) {
+    return '/maintenance/backups/:name';
   }
   return path;
 }

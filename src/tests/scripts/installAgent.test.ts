@@ -737,7 +737,7 @@ describe('Multi-Agent Installer (installAgent)', () => {
     });
 
     expect(report.success).toBe(true);
-    expect(report.configuredTargets).toEqual(['antigravity', 'claude', 'cursor']);
+    expect(report.configuredTargets).toEqual(['antigravity', 'claude', 'cursor', 'codex']);
 
     // Antigravity global plugin & rules
     expect(
@@ -859,7 +859,7 @@ describe('Multi-Agent Installer (installAgent)', () => {
     });
 
     expect(report.success).toBe(true);
-    expect(report.configuredTargets).toEqual(['antigravity', 'claude', 'cursor', 'project']);
+    expect(report.configuredTargets).toEqual(['antigravity', 'claude', 'cursor', 'codex', 'project']);
 
     // Global files exist
     expect(fs.existsSync(path.join(dualHome, '.claude.json'))).toBe(true);

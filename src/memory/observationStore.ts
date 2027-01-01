@@ -332,10 +332,12 @@ export function captureObservations(rawItems: unknown[]): CaptureResult {
       WHERE scope = ? AND project_id IS ? AND session_id = ?
     `);
 
-    const lastSessionObsStmt = db.prepare(`
+    const lastSessionDialogObsStmt = db.prepare(`
       SELECT id, kind, turn_index, pair_id
       FROM observations
-      WHERE scope = ? AND project_id IS ? AND session_id = ? AND turn_index IS NOT NULL
+      WHERE scope = ? AND project_id IS ? AND session_id = ?
+        AND turn_index IS NOT NULL
+        AND kind IN ('prompt', 'response')
       ORDER BY turn_index DESC, rowid DESC
       LIMIT 1
     `);
@@ -355,7 +357,7 @@ export function captureObservations(rawItems: unknown[]): CaptureResult {
 
     interface SessionTurnState {
       nextTurnIndex: number;
-      lastObs: {
+      lastDialogObs: {
         id: string;
         kind: ObservationKind;
         turnIndex: number;
@@ -375,7 +377,7 @@ export function captureObservations(rawItems: unknown[]): CaptureResult {
         const maxRow = maxTurnStmt.get(scope, projectId, sessionId) as
           | { max_turn: number | null }
           | undefined;
-        const lastRow = lastSessionObsStmt.get(scope, projectId, sessionId) as
+        const lastRow = lastSessionDialogObsStmt.get(scope, projectId, sessionId) as
           | { id: string; kind: ObservationKind; turn_index: number; pair_id: string | null }
           | undefined;
         state = {
@@ -383,7 +385,7 @@ export function captureObservations(rawItems: unknown[]): CaptureResult {
             maxRow && typeof maxRow.max_turn === 'number' && Number.isFinite(maxRow.max_turn)
               ? maxRow.max_turn + 1
               : 0,
-          lastObs: lastRow
+          lastDialogObs: lastRow
             ? {
                 id: lastRow.id,
                 kind: lastRow.kind,
@@ -468,13 +470,14 @@ export function captureObservations(rawItems: unknown[]): CaptureResult {
           if (
             item.kind === 'response' &&
             assignedPairId === null &&
-            state.lastObs &&
-            state.lastObs.kind === 'prompt' &&
-            state.lastObs.pairId === null &&
-            assignedTurnIndex === state.lastObs.turnIndex + 1
+            state.lastDialogObs &&
+            state.lastDialogObs.kind === 'prompt' &&
+            state.lastDialogObs.pairId === null &&
+            assignedTurnIndex !== null &&
+            assignedTurnIndex > state.lastDialogObs.turnIndex
           ) {
-            assignedPairId = `pair_${item.sessionId}_${state.lastObs.turnIndex}`;
-            partnerPromptIdToLink = state.lastObs.id;
+            assignedPairId = `pair_${item.sessionId}_${state.lastDialogObs.turnIndex}`;
+            partnerPromptIdToLink = state.lastDialogObs.id;
           }
         }
 
@@ -484,12 +487,14 @@ export function captureObservations(rawItems: unknown[]): CaptureResult {
           item.pairId = assignedPairId;
           if (state && assignedTurnIndex !== null) {
             state.nextTurnIndex = Math.max(state.nextTurnIndex, assignedTurnIndex + 1);
-            state.lastObs = {
-              id: item.id,
-              kind: item.kind,
-              turnIndex: assignedTurnIndex,
-              pairId: assignedPairId,
-            };
+            if (item.kind === 'prompt' || item.kind === 'response') {
+              state.lastDialogObs = {
+                id: item.id,
+                kind: item.kind,
+                turnIndex: assignedTurnIndex,
+                pairId: assignedPairId,
+              };
+            }
           }
           ids.push(item.id);
           acceptedItems.push(item);

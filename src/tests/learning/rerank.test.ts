@@ -855,4 +855,18 @@ describe('Cross-Encoder Reranker (A4)', () => {
       }
     });
   });
+
+  it('caps oversized queries to 512 chars before invoking the reranker', async () => {
+    process.env.BRAIN_EMBED = 'local-gpu';
+    let seenQuery = '';
+    setCustomReranker(async (q, passages) => {
+      seenQuery = q;
+      return passages.map((_, index) => ({ index, score: 0.9 }));
+    });
+    const longQuery = 'architecture decision '.repeat(60); // >1300 chars
+    const scores = await rerankPassages(longQuery, ['short passage']);
+    expect(scores).toHaveLength(1);
+    expect(seenQuery.length).toBeLessThanOrEqual(512);
+    expect(seenQuery.length).toBeGreaterThan(0);
+  });
 });

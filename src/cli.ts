@@ -17,10 +17,11 @@ import {
   loadBrainEnv,
 } from './lib/brainHome';
 import { createLocalTlsFetch, ensureLocalTlsCerts, getDefaultCertsDir } from './lib/tls';
-import { resolveCanonicalProjectId, writeBrainRc } from './lib/projectSlug';
-import { parseDurationMs } from './lib/recurrence';
+import { findRepoRoot, resolveCanonicalProjectId, writeBrainRc } from './lib/projectSlug';
+import { parseDurationMs, parseTimestampMs } from './lib/recurrence';
 import { normalizeProjectId } from './lib/scope';
 import { formatVersionSummary, getInstallInfo, readPackageVersion } from './lib/version';
+import { hasDockerCompose } from './lib/hostResources';
 import {
   formatCliConsolidateReport,
   parseConsolidateArgs,
@@ -32,6 +33,18 @@ import {
   VENDOR_RERANK_MODELS,
   type RerankVendor,
 } from './learning/rerank';
+import { normalizeBySource, parseFieldMapArg } from './import/adapters';
+import {
+  detectHostMemorySources,
+  fetchJsonOrText,
+  loadAgentMemorySource,
+} from './import/detect';
+import {
+  FieldMap,
+  IMPORT_SOURCES,
+  ImportResult,
+  ImportSourceType,
+} from './import/types';
 import {
   installAgentIntegration,
   parseCliArgs as parseInstallAgentArgs,
@@ -39,6 +52,11 @@ import {
   resolveApiKey,
   resolveApiUrl,
 } from './scripts/installAgent';
+import {
+  formatAgentsSummaryLine,
+  inspectAgentIntegrations,
+  runAgentCheckOrSyncCli,
+} from './scripts/agentInspector';
 
 export type RuntimeMode = 'docker' | 'qdrant-docker' | 'local-only';
 export type ConfiguredMode = RuntimeMode | 'agents-only';
@@ -99,7 +117,7 @@ export interface InitializeAgentClientHomeResult {
   createdEnv: boolean;
 }
 
-const COMPOSE_PROJECT_NAME = 'neuralbrain';
+export const COMPOSE_PROJECT_NAME = 'neuralbrain';
 
 function getPackageRoot(): string {
   return path.resolve(__dirname, '..');
@@ -109,7 +127,7 @@ function getModeFilePath(homeDir?: string): string {
   return path.join(getBrainHomeDir(homeDir), 'mode');
 }
 
-function getPidFilePath(homeDir?: string): string {
+export function getPidFilePath(homeDir?: string): string {
   return path.join(getBrainHomeDir(homeDir), 'brain.pid');
 }
 
@@ -413,11 +431,6 @@ export function parseInstallArgs(argv: string[]): InstallCliOptions {
   return opts;
 }
 
-function hasDockerCompose(): boolean {
-  const res = spawnSync('docker', ['compose', 'version'], { stdio: 'ignore' });
-  return res.status === 0;
-}
-
 function runCompose(
   args: string[],
   envPath: string,
@@ -426,7 +439,7 @@ function runCompose(
 ): number {
   const composeFile = path.join(packageRoot, 'docker-compose.yml');
   const fileFlags = [composeFile, ...extraComposeFiles].flatMap((file) => ['-f', file]);
-  const version = process.env.NEURALBRAIN_VERSION || readPackageVersion(packageRoot) || '0.3.1';
+  const version = process.env.NEURALBRAIN_VERSION || readPackageVersion(packageRoot) || '0.3.2';
   const res = spawnSync(
     'docker',
     ['compose', '-p', COMPOSE_PROJECT_NAME, ...fileFlags, '--env-file', envPath, ...args],
@@ -439,7 +452,7 @@ function runCompose(
   return res.status ?? 1;
 }
 
-function isPidAlive(pid: number): boolean {
+export function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -508,7 +521,7 @@ function stopHostDaemon(): boolean {
   }
 }
 
-function isHttpsEnabled(): boolean {
+export function isHttpsEnabled(): boolean {
   return (
     process.env.BRAIN_HTTPS === '1' ||
     process.env.BRAIN_HTTPS === 'true' ||
@@ -516,13 +529,14 @@ function isHttpsEnabled(): boolean {
   );
 }
 
-async function checkHealth(
+export async function checkHealth(
   port: number,
-  useHttps: boolean
+  useHttps: boolean,
+  fetchFn: typeof fetch = fetch
 ): Promise<{ ok: boolean; status: number } | null> {
   if (!useHttps) {
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/health`);
+      const res = await fetchFn(`http://127.0.0.1:${port}/health`);
       return { ok: res.ok, status: res.status };
     } catch {
       return null;
@@ -1257,16 +1271,37 @@ async function cmdRestart(): Promise<void> {
   await cmdStart();
 }
 
-async function cmdStatus(): Promise<void> {
-  loadBrainEnv();
-  const brainHome = getBrainHomeDir();
-  const mode = readRuntimeMode() || 'unconfigured';
+export interface StatusOptions {
+  homeDir?: string;
+  brainRepoDir?: string;
+  apiUrl?: string;
+  apiKey?: string;
+  fetchFn?: typeof fetch;
+  mode?: ConfiguredMode | 'unconfigured';
+}
+
+export async function cmdStatus(options: StatusOptions = {}): Promise<void> {
+  loadBrainEnv(options.homeDir ? { homeDir: options.homeDir } : undefined);
+  const homeDir = options.homeDir ?? os.homedir();
+  const brainRepoDir = options.brainRepoDir ?? getPackageRoot();
+  const brainHome = getBrainHomeDir(options.homeDir);
+  const mode = options.mode ?? readRuntimeMode(options.homeDir) ?? 'unconfigured';
+
+  const agentReport = inspectAgentIntegrations({
+    homeDir,
+    brainRepoDir,
+    apiUrl: options.apiUrl,
+    apiKey: options.apiKey,
+  });
+  const agentsLine = formatAgentsSummaryLine(agentReport);
 
   if (mode === 'agents-only') {
-    const apiUrl = resolveApiUrl({}, getPackageRoot(), process.cwd(), os.homedir()).replace(/\/+$/, '');
+    const apiUrl = (
+      options.apiUrl ?? resolveApiUrl({}, brainRepoDir, process.cwd(), homeDir)
+    ).replace(/\/+$/, '');
     let healthStatus = 'unreachable';
     try {
-      const tlsFetch = createLocalTlsFetch();
+      const tlsFetch = options.fetchFn ?? createLocalTlsFetch();
       const res = await tlsFetch(`${apiUrl}/health`, { signal: AbortSignal.timeout(3000) });
       healthStatus = res.ok ? `healthy (${res.status})` : `unhealthy (${res.status})`;
     } catch {
@@ -1276,11 +1311,12 @@ async function cmdStatus(): Promise<void> {
     console.log('Mode:   agents-only (remote client)');
     console.log('Daemon: n/a (remote client)');
     console.log(`API:    ${apiUrl} (${healthStatus})`);
+    console.log(agentsLine);
     return;
   }
 
   const port = parseInt(process.env.PORT || '3737', 10);
-  const pidFile = getPidFilePath();
+  const pidFile = getPidFilePath(options.homeDir);
   let pidStatus = 'not running';
   if (fs.existsSync(pidFile)) {
     const pid = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
@@ -1289,7 +1325,7 @@ async function cmdStatus(): Promise<void> {
 
   const useHttps = isHttpsEnabled();
   const protocol = useHttps ? 'https' : 'http';
-  const health = await checkHealth(port, useHttps);
+  const health = await checkHealth(port, useHttps, options.fetchFn);
   const healthStatus = health
     ? health.ok
       ? `healthy (${health.status})`
@@ -1300,6 +1336,7 @@ async function cmdStatus(): Promise<void> {
   console.log(`Mode:   ${mode}`);
   console.log(`Daemon: ${pidStatus}`);
   console.log(`API:    ${protocol}://127.0.0.1:${port} (${healthStatus})`);
+  console.log(agentsLine);
 }
 
 function cmdLogs(): void {
@@ -1771,6 +1808,634 @@ async function cmdReminders(argv: string[]): Promise<void> {
   console.log(result.output);
 }
 
+const HYGIENE_PAGE_SIZE = 200;
+const HYGIENE_MAX_PAGES = 500;
+const HYGIENE_MAX_SYMLINK_HOPS = 16;
+const WINDOWS_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
+
+export interface HygieneCheckOptions {
+  projectId?: string;
+  project?: string;
+  json?: boolean;
+  cwd?: string;
+  apiUrl?: string;
+  apiKey?: string;
+  fetchFn?: typeof fetch;
+}
+
+export type HygieneFileIssueReason = 'missing' | 'path_escape' | 'symlink_escape';
+
+export interface HygieneFileIssue {
+  note_id: string;
+  title: string;
+  type: string;
+  file_path: string;
+  reason: HygieneFileIssueReason;
+}
+
+export interface HygieneCheckResult {
+  checked_at: string;
+  project_id: string;
+  repo_root: string;
+  notes_scanned: number;
+  notes_skipped_expired: number;
+  files_checked: number;
+  missing_count: number;
+  rejected_count: number;
+  issues: HygieneFileIssue[];
+  exit_code: number;
+  output: string;
+}
+
+export function parseHygieneArgs(argv: string[]): HygieneCheckOptions {
+  const opts: HygieneCheckOptions = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const eqIdx = arg.indexOf('=');
+    const flag = eqIdx > 0 ? arg.slice(0, eqIdx) : arg;
+    const inlineVal = eqIdx > 0 ? arg.slice(eqIdx + 1) : undefined;
+
+    const takeValue = (name: string): string => {
+      if (inlineVal !== undefined) {
+        if (inlineVal.trim() === '') throw new Error(`Missing value for ${name}`);
+        return inlineVal;
+      }
+      const next = argv[++i];
+      if (!next || next.startsWith('--')) {
+        throw new Error(`Missing value for ${name}`);
+      }
+      return next;
+    };
+
+    if (flag === '--json') {
+      opts.json = true;
+    } else if (flag === '--project') {
+      const val = takeValue('--project').trim();
+      const norm = normalizeProjectId(val);
+      if (!norm.ok) {
+        throw new Error(`Invalid --project '${val}': ${norm.error}`);
+      }
+      opts.projectId = norm.projectId;
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+  return opts;
+}
+
+function isWithinRoot(targetPath: string, realRoot: string, rootPrefix: string): boolean {
+  return targetPath === realRoot || targetPath.startsWith(rootPrefix);
+}
+
+/**
+ * Validates and checks a note's `file_path` against an explicit resolved `realRepoRoot`.
+ * Rejects absolute paths, `..` traversal segments, and symlinks (leaf, intermediate, or broken)
+ * resolving outside `realRepoRoot`.
+ */
+export function checkRepoFilePath(
+  realRepoRoot: string,
+  rawFilePath: string
+): { status: 'ok' | HygieneFileIssueReason; normalizedPath: string } {
+  const trimmed = String(rawFilePath ?? '').trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    return { status: 'path_escape', normalizedPath: trimmed };
+  }
+
+  if (
+    path.isAbsolute(trimmed) ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    WINDOWS_DRIVE_RE.test(trimmed) ||
+    trimmed === '~' ||
+    trimmed.startsWith('~/') ||
+    trimmed.startsWith('~\\')
+  ) {
+    return { status: 'path_escape', normalizedPath: trimmed };
+  }
+
+  const unified = trimmed.replace(/\\/g, '/');
+  const rawSegments = unified.split('/');
+  const cleanSegments: string[] = [];
+  for (const seg of rawSegments) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      return { status: 'path_escape', normalizedPath: unified };
+    }
+    cleanSegments.push(seg);
+  }
+
+  if (cleanSegments.length === 0) {
+    return { status: 'path_escape', normalizedPath: unified };
+  }
+
+  const normalizedRel = cleanSegments.join('/');
+  const rootPrefix = realRepoRoot.endsWith(path.sep) ? realRepoRoot : realRepoRoot + path.sep;
+  const candidate = path.resolve(realRepoRoot, ...cleanSegments);
+
+  if (!isWithinRoot(candidate, realRepoRoot, rootPrefix)) {
+    return { status: 'path_escape', normalizedPath: normalizedRel };
+  }
+
+  // Walk each segment to catch intermediate and leaf symlink escapes before reporting missing
+  let current = realRepoRoot;
+  for (const seg of cleanSegments) {
+    current = path.join(current, seg);
+    let lstat: fs.Stats;
+    try {
+      lstat = fs.lstatSync(current);
+    } catch (err: any) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        return { status: 'missing', normalizedPath: normalizedRel };
+      }
+      return { status: 'missing', normalizedPath: normalizedRel };
+    }
+
+    if (lstat.isSymbolicLink()) {
+      try {
+        const realCurrent = fs.realpathSync(current);
+        if (!isWithinRoot(realCurrent, realRepoRoot, rootPrefix)) {
+          return { status: 'symlink_escape', normalizedPath: normalizedRel };
+        }
+        // Advance relative to the resolved internal symlink target
+        current = realCurrent;
+      } catch {
+        // Broken symlink (possibly chained: a -> b -> ../outside/missing):
+        // walk link hops up to HYGIENE_MAX_SYMLINK_HOPS and verify every hop stays inside repo root.
+        let hopPath = current;
+        for (let hop = 0; hop < HYGIENE_MAX_SYMLINK_HOPS; hop++) {
+          let linkTarget: string;
+          try {
+            linkTarget = fs.readlinkSync(hopPath);
+          } catch {
+            break;
+          }
+          const resolvedLink = path.resolve(path.dirname(hopPath), linkTarget);
+          if (!isWithinRoot(resolvedLink, realRepoRoot, rootPrefix)) {
+            return { status: 'symlink_escape', normalizedPath: normalizedRel };
+          }
+          // Check nearest existing ancestor of the link target
+          let probe = path.dirname(resolvedLink);
+          while (probe && probe !== path.dirname(probe)) {
+            try {
+              const realProbe = fs.realpathSync(probe);
+              if (!isWithinRoot(realProbe, realRepoRoot, rootPrefix)) {
+                return { status: 'symlink_escape', normalizedPath: normalizedRel };
+              }
+              break;
+            } catch {
+              probe = path.dirname(probe);
+            }
+          }
+          try {
+            const nextLstat = fs.lstatSync(resolvedLink);
+            if (!nextLstat.isSymbolicLink()) {
+              break;
+            }
+            hopPath = resolvedLink;
+          } catch {
+            // Reached the final missing target inside realRepoRoot
+            break;
+          }
+        }
+        return { status: 'missing', normalizedPath: normalizedRel };
+      }
+    }
+  }
+
+  try {
+    const realTarget = fs.realpathSync(candidate);
+    if (!isWithinRoot(realTarget, realRepoRoot, rootPrefix)) {
+      return { status: 'symlink_escape', normalizedPath: normalizedRel };
+    }
+    return { status: 'ok', normalizedPath: normalizedRel };
+  } catch {
+    return { status: 'missing', normalizedPath: normalizedRel };
+  }
+}
+
+function formatHygieneHuman(result: Omit<HygieneCheckResult, 'output'>): string {
+  const header = `Note hygiene file check for project "${result.project_id}" (root: ${result.repo_root})`;
+  if (result.issues.length === 0) {
+    return `${header}\nOK — scanned ${result.notes_scanned} active note(s) (${result.notes_skipped_expired} expired skipped), verified ${result.files_checked} file path(s), 0 issues.`;
+  }
+  const lines = [
+    header,
+    `Found ${result.issues.length} issue(s) across ${result.notes_scanned} active note(s) (${result.missing_count} missing, ${result.rejected_count} unsafe paths rejected; ${result.notes_skipped_expired} expired skipped):`,
+  ];
+  for (const issue of result.issues) {
+    const tag =
+      issue.reason === 'missing'
+        ? '[MISSING]'
+        : issue.reason === 'symlink_escape'
+          ? '[SYMLINK ESCAPE]'
+          : '[PATH ESCAPE]';
+    lines.push(`- ${tag} ${issue.file_path} — ${issue.note_id} [${issue.type}] "${issue.title}"`);
+  }
+  lines.push('Read-only check: retire or supersede stale notes in the Operator Dashboard.');
+  return lines.join('\n');
+}
+
+export async function runHygieneCheck(
+  options: HygieneCheckOptions = {}
+): Promise<HygieneCheckResult> {
+  const cwd = path.resolve(options.cwd || process.cwd());
+  const repoRoot = findRepoRoot(cwd);
+  if (!repoRoot) {
+    throw new Error(
+      `Cannot resolve explicit repository root from '${cwd}': run inside a git repository or a folder containing .brainrc / .brain.json`
+    );
+  }
+  const realRepoRoot = fs.realpathSync(repoRoot);
+
+  let projectId: string | null = null;
+  const rawProject = options.projectId !== undefined ? options.projectId : options.project;
+  if (rawProject !== undefined && rawProject !== null && rawProject.trim() !== '') {
+    const norm = normalizeProjectId(rawProject.trim());
+    if (!norm.ok) {
+      throw new Error(`Invalid project_id '${rawProject}': ${norm.error}`);
+    }
+    projectId = norm.projectId;
+  } else {
+    projectId = resolveCanonicalProjectId({ cwd, fallbackToDirname: true });
+  }
+
+  if (!projectId) {
+    throw new Error(
+      'Unable to resolve project_id. Pass --project <id> or run `neuralbrain init` in the repository root.'
+    );
+  }
+
+  const packageRoot = getPackageRoot();
+  const apiUrl = (
+    options.apiUrl || resolveApiUrl({}, packageRoot, cwd, os.homedir())
+  ).replace(/\/+$/, '');
+  const apiKey =
+    options.apiKey !== undefined
+      ? options.apiKey
+      : resolveApiKey({}, packageRoot, cwd, os.homedir());
+  const fetchFn = options.fetchFn || createLocalTlsFetch();
+
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  // Paginate past the 200-row API limit with strict exact-project matching (no global/ancestors/children)
+  const seenIds = new Set<string>();
+  const allNotes: Array<{
+    id: string;
+    scope: string;
+    project_id: string | null;
+    type: string;
+    title: string;
+    valid_until?: string | null;
+    files?: string[];
+  }> = [];
+
+  for (let pageIdx = 0; pageIdx < HYGIENE_MAX_PAGES; pageIdx++) {
+    const offset = pageIdx * HYGIENE_PAGE_SIZE;
+    const params = new URLSearchParams({
+      scope: 'project',
+      project_id: projectId,
+      include_ancestors: 'false',
+      include_children: 'false',
+      include_global: 'false',
+      limit: String(HYGIENE_PAGE_SIZE),
+      offset: String(offset),
+    });
+
+    const res = await fetchFn(`${apiUrl}/notes?${params.toString()}`, {
+      method: 'GET',
+      headers,
+    });
+    const data = (await res.json().catch(() => ({}))) as any;
+    if (!res.ok) {
+      throw new Error(
+        `Hygiene check failed fetching notes (${res.status}): ${data?.error?.message || JSON.stringify(data)}`
+      );
+    }
+    if (!Array.isArray(data)) {
+      throw new Error('Unexpected response from GET /notes: expected JSON array');
+    }
+
+    for (const note of data) {
+      if (!note || typeof note.id !== 'string' || seenIds.has(note.id)) continue;
+      seenIds.add(note.id);
+      allNotes.push(note);
+    }
+
+    if (data.length < HYGIENE_PAGE_SIZE) {
+      break;
+    }
+  }
+
+  const nowMs = Date.now();
+  const checkedAt = new Date(nowMs).toISOString();
+  let notesScanned = 0;
+  let notesSkippedExpired = 0;
+  let filesChecked = 0;
+  let missingCount = 0;
+  let rejectedCount = 0;
+  const issues: HygieneFileIssue[] = [];
+
+  for (const note of allNotes) {
+    // Enforce exact project match defensively
+    if (note.scope !== 'project' || note.project_id !== projectId) {
+      continue;
+    }
+
+    // Skip already-expired notes
+    if (note.valid_until) {
+      const validUntilMs = parseTimestampMs(note.valid_until);
+      if (validUntilMs !== null && validUntilMs <= nowMs) {
+        notesSkippedExpired++;
+        continue;
+      }
+    }
+
+    notesScanned++;
+    const files = Array.isArray(note.files) ? note.files : [];
+    for (const filePath of files) {
+      filesChecked++;
+      const check = checkRepoFilePath(realRepoRoot, filePath);
+      if (check.status !== 'ok') {
+        if (check.status === 'missing') {
+          missingCount++;
+        } else {
+          rejectedCount++;
+        }
+        issues.push({
+          note_id: note.id,
+          title: note.title || '',
+          type: note.type || 'fact',
+          file_path: filePath,
+          reason: check.status,
+        });
+      }
+    }
+  }
+
+  const summaryData: Omit<HygieneCheckResult, 'output'> = {
+    checked_at: checkedAt,
+    project_id: projectId,
+    repo_root: realRepoRoot,
+    notes_scanned: notesScanned,
+    notes_skipped_expired: notesSkippedExpired,
+    files_checked: filesChecked,
+    missing_count: missingCount,
+    rejected_count: rejectedCount,
+    issues,
+    exit_code: issues.length > 0 ? 1 : 0,
+  };
+
+  const output = options.json
+    ? JSON.stringify(summaryData, null, 2)
+    : formatHygieneHuman(summaryData);
+
+  return {
+    ...summaryData,
+    output,
+  };
+}
+
+export async function cmdImport(argv: string[]): Promise<void> {
+  loadBrainEnv();
+  const action = argv[0];
+  const rest = argv.slice(1);
+
+  if (!action || action === '-h' || action === '--help') {
+    console.log(
+      [
+        'Usage:',
+        '  neuralbrain import detect [--url <agentmemory-url>] [--json]',
+        '  neuralbrain import preview --source <agentmemory|mcp-memory-json|generic> [--file <path> | --url <url>] [--api-url <url>] [--map k=v,...] [--scope <project|global|unknown>] [--project <id>] [--no-entities] [--json]',
+        '  neuralbrain import run --source <agentmemory|mcp-memory-json|generic> [--file <path> | --url <url>] [--api-url <url>] [--map k=v,...] [--scope <project|global|unknown>] [--project <id>] [--no-entities] [--yes] [--batch-size <n>] [--json]',
+      ].join('\n')
+    );
+    return;
+  }
+
+  const getFlag = (name: string): string | undefined => {
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === name && i + 1 < rest.length) return rest[i + 1];
+      if (rest[i].startsWith(`${name}=`)) return rest[i].slice(name.length + 1);
+    }
+    return undefined;
+  };
+  const hasFlag = (...names: string[]): boolean => rest.some((a) => names.includes(a));
+  const jsonOutput = hasFlag('--json');
+
+  if (action === 'detect') {
+    const sources = await detectHostMemorySources({
+      agentMemoryUrl: getFlag('--url'),
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify({ sources }, null, 2));
+      return;
+    }
+    if (sources.length === 0) {
+      console.log('No known external memory stores detected on this host.');
+      console.log('Tip: pass --file <path> with --source generic --map k=v,... to import any JSON/JSONL export.');
+      return;
+    }
+    console.log(`Detected ${sources.length} external memory source(s):`);
+    for (const s of sources) {
+      const countText = s.estimated_count !== undefined ? ` (~${s.estimated_count} records)` : '';
+      console.log(`  - [${s.source}] ${s.label}: ${s.location}${countText}`);
+    }
+    return;
+  }
+
+  if (action !== 'preview' && action !== 'run') {
+    console.error(`Unknown import subcommand '${action}'. Expected: detect, preview, or run`);
+    process.exit(1);
+  }
+
+  const rawSource = (getFlag('--source') || 'agentmemory').trim().toLowerCase();
+  if (!(IMPORT_SOURCES as readonly string[]).includes(rawSource)) {
+    console.error(`Invalid --source '${rawSource}'. Expected: ${IMPORT_SOURCES.join(' | ')}`);
+    process.exit(1);
+  }
+  const source = rawSource as ImportSourceType;
+
+  const filePath = getFlag('--file');
+  const sourceUrl = getFlag('--url');
+  const rawMap = getFlag('--map');
+  const defaultScope = getFlag('--scope');
+  const defaultProject = getFlag('--project');
+  const importEntities = !hasFlag('--no-entities');
+  const applyWrites = action === 'run' && hasFlag('--yes', '-y');
+  const rawBatchSize = getFlag('--batch-size');
+  const batchSize = rawBatchSize ? Math.max(1, Math.min(500, Number.parseInt(rawBatchSize, 10) || 200)) : 200;
+
+  let map: FieldMap | undefined;
+  if (rawMap) {
+    map = parseFieldMapArg(rawMap);
+  }
+
+  // Load raw source text on the host
+  let rawText: string;
+  let originLabel: string;
+  if (filePath) {
+    const resolved = path.resolve(filePath);
+    if (!fs.existsSync(resolved)) {
+      console.error(`Import file not found: ${resolved}`);
+      process.exit(1);
+    }
+    rawText = fs.readFileSync(resolved, 'utf-8');
+    originLabel = resolved;
+  } else if (sourceUrl) {
+    rawText = await fetchJsonOrText(sourceUrl, 10000);
+    originLabel = sourceUrl;
+  } else if (source === 'agentmemory') {
+    const loaded = await loadAgentMemorySource();
+    rawText = loaded.raw;
+    originLabel = loaded.origin;
+  } else {
+    console.error(`Source '${source}' requires --file <path> or --url <url>`);
+    process.exit(1);
+  }
+
+  const normalized = normalizeBySource(source, rawText, map);
+  const apiUrlOverride = getFlag('--api-url');
+  const apiUrl = (
+    apiUrlOverride || resolveApiUrl({}, getPackageRoot(), process.cwd(), os.homedir())
+  ).replace(/\/+$/, '');
+  const apiKey = resolveApiKey({}, getPackageRoot(), process.cwd(), os.homedir());
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const tlsFetch = createLocalTlsFetch();
+
+  // Aggregate results across chunks so large files never exceed Express 10MB body limit
+  const aggregate: ImportResult = {
+    dry_run: !applyWrites,
+    source,
+    total_read: normalized.total_read,
+    imported: 0,
+    would_import: 0,
+    skipped_duplicate: 0,
+    skipped_legacy: 0,
+    failed: 0,
+    entities_imported: 0,
+    edges_imported: 0,
+    project_scoped: 0,
+    global_scoped: 0,
+    unknown_scoped: 0,
+    preview: [],
+    errors: [],
+  };
+
+  const totalChunks = Math.max(1, Math.ceil(normalized.notes.length / batchSize));
+  for (let i = 0; i < totalChunks; i++) {
+    const noteChunk = normalized.notes.slice(i * batchSize, (i + 1) * batchSize);
+    const isFirst = i === 0;
+    const isLast = i === totalChunks - 1;
+    const body = {
+      source,
+      dry_run: !applyWrites,
+      ...(defaultScope ? { default_scope: defaultScope } : {}),
+      ...(defaultProject ? { default_project: defaultProject } : {}),
+      import_entities: importEntities,
+      records: noteChunk,
+      ...(isFirst && normalized.malformed.length > 0 ? { malformed: normalized.malformed } : {}),
+      ...(isLast && normalized.entities.length > 0 ? { entities: normalized.entities } : {}),
+      ...(isLast && normalized.edges.length > 0 ? { edges: normalized.edges } : {}),
+    };
+
+    let resp!: Response;
+    let data: any = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      resp = await tlsFetch(`${apiUrl}/maintenance/import`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      });
+      data = await resp.json();
+      if (resp.status !== 429) break;
+      const headerRetry = Number(resp.headers.get('retry-after'));
+      const bodyRetry = Number(data?.retryAfter);
+      const retryAfterSec =
+        Number.isFinite(headerRetry) && headerRetry > 0
+          ? headerRetry
+          : Number.isFinite(bodyRetry) && bodyRetry > 0
+            ? bodyRetry
+            : NaN;
+      const waitMs =
+        Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(retryAfterSec * 1000, 65_000)
+          : Math.min(1000 * 2 ** attempt, 30_000);
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    if (!resp.ok) {
+      console.error(`Import request failed (${resp.status}): ${data?.error?.message || JSON.stringify(data)}`);
+      process.exit(1);
+    }
+
+    aggregate.imported += Number(data.imported || 0);
+    aggregate.would_import += Number(data.would_import || 0);
+    aggregate.skipped_duplicate += Number(data.skipped_duplicate || 0);
+    aggregate.skipped_legacy += Number(data.skipped_legacy || 0);
+    aggregate.failed += Number(data.failed || 0);
+    aggregate.entities_imported += Number(data.entities_imported || 0);
+    aggregate.edges_imported += Number(data.edges_imported || 0);
+    aggregate.project_scoped += Number(data.project_scoped || 0);
+    aggregate.global_scoped += Number(data.global_scoped || 0);
+    aggregate.unknown_scoped += Number(data.unknown_scoped || 0);
+    if (Array.isArray(data.preview) && aggregate.preview.length < 100) {
+      aggregate.preview.push(...data.preview.slice(0, 100 - aggregate.preview.length));
+    }
+    if (Array.isArray(data.errors)) {
+      aggregate.errors.push(...data.errors);
+    }
+  }
+
+  if (jsonOutput) {
+    console.log(JSON.stringify({ origin: originLabel, ...aggregate }, null, 2));
+    return;
+  }
+
+  const modeLabel = aggregate.dry_run ? 'PREVIEW (dry-run, no writes)' : 'APPLIED';
+  console.log(`Import ${modeLabel} — source=${source}, origin=${originLabel}`);
+  console.log(
+    `  total_read=${aggregate.total_read} imported=${aggregate.imported} would_import=${aggregate.would_import} skipped_duplicate=${aggregate.skipped_duplicate} skipped_legacy=${aggregate.skipped_legacy} failed=${aggregate.failed}`
+  );
+  console.log(
+    `  scopes: project=${aggregate.project_scoped} global=${aggregate.global_scoped} unknown=${aggregate.unknown_scoped}`
+  );
+  if (aggregate.entities_imported > 0 || aggregate.edges_imported > 0) {
+    console.log(
+      `  graph: entities_imported=${aggregate.entities_imported} edges_imported=${aggregate.edges_imported}`
+    );
+  }
+  if (aggregate.dry_run && action === 'run') {
+    console.log('Re-run with --yes to write these records to Neuralbrain.');
+  }
+}
+
+async function cmdHygiene(argv: string[]): Promise<void> {
+  const action = argv[0];
+  if (!action || action === '-h' || action === '--help' || action === 'help') {
+    printHelp();
+    return;
+  }
+  if (action !== 'check') {
+    console.error(`Unknown hygiene subcommand '${action}'. Expected: check`);
+    process.exit(2);
+  }
+  loadBrainEnv();
+  try {
+    const opts = parseHygieneArgs(argv.slice(1));
+    const result = await runHygieneCheck(opts);
+    console.log(result.output);
+    if (result.exit_code !== 0) {
+      process.exit(result.exit_code);
+    }
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(2);
+  }
+}
+
 function printHelp(): void {
   console.log(`
 Usage: neuralbrain <command> [options]
@@ -1816,7 +2481,26 @@ Commands:
     --cooldown <d>  Minimum interval before re-notifying (e.g. 30m, 2h, PT15M)
     --dry-run       Evaluate without stamping last_reminded_at
     --limit <n>     Max reminders to return
+  hygiene check   Check curated notes for missing host files (read-only)
+    --project <id>  Check notes for exact project_id (defaults to .brainrc / git root)
+    --json          Print machine-readable JSON output
+  import          Detect, preview, and import external memory stores over HTTP
+    detect          Scan host for AgentMemory / MCP memory.json sources (read-only)
+    preview         Normalize and preview records via POST /maintenance/import (dry-run)
+    run             Import records via POST /maintenance/import (dry-run unless --yes)
+    --source <s>    agentmemory | mcp-memory-json | generic
+    --file <path>   Local JSON/JSONL file to import
+    --url <url>     Live HTTP source URL (e.g. AgentMemory REST endpoint)
+    --api-url <url> Target Brain HTTP API URL (defaults to BRAIN_API_URL or http://127.0.0.1:3737)
+    --map <k=v,...> Field mapping for generic source (e.g. content=memory,project=meta.proj)
+    --scope <s>     Explicit fallback scope: project | global | unknown (Rule 4)
+    --project <id>  Explicit fallback project_id when --scope project
+    --no-entities   Skip importing MCP memory.json entities/entity_edges
+    --yes, -y       Apply writes (dry_run: false)
+    --json          Print machine-readable JSON output
   rename-project  Rename a project_id across SQLite and Qdrant (<from> <to>)
+  restore <path>  Offline SQLite restore (service must be stopped first)
+    --target <path> Override target brain.db path
   dashboard       Serve the Operator Dashboard locally, proxying to a local or remote Brain
     --target <url>  Upstream Brain URL (default: BRAIN_API_URL or http://127.0.0.1:3737)
     --host <addr>   Bind address (default: 127.0.0.1; use 0.0.0.0 for Windows/WSL/LAN)
@@ -1879,6 +2563,20 @@ async function main(): Promise<void> {
   if (sub === 'install-agent') {
     loadBrainEnv();
     const parsed = parseInstallAgentArgs(args.slice(1));
+    if (parsed.check || parsed.sync) {
+      const exitCode = runAgentCheckOrSyncCli({
+        mode: parsed.check ? 'check' : 'sync',
+        homeDir: parsed.homeDir,
+        brainRepoDir: getPackageRoot(),
+        apiUrl: parsed.apiUrl,
+        apiKey: parsed.apiKey,
+        dryRun: parsed.dryRun,
+      });
+      if (exitCode !== 0) {
+        process.exit(exitCode);
+      }
+      return;
+    }
     const report = installAgentIntegration({
       ...parsed,
       brainRepoDir: getPackageRoot(),
@@ -1896,6 +2594,14 @@ async function main(): Promise<void> {
   }
   if (sub === 'reminders') {
     await cmdReminders(args.slice(1));
+    return;
+  }
+  if (sub === 'hygiene') {
+    await cmdHygiene(args.slice(1));
+    return;
+  }
+  if (sub === 'import') {
+    await cmdImport(args.slice(1));
     return;
   }
   if (sub === 'rename-project') {
@@ -1935,6 +2641,12 @@ async function main(): Promise<void> {
       console.warn(`Warning: Qdrant payload update failed: ${data.qdrant_error}`);
     }
     return;
+  }
+  if (sub === 'restore') {
+    loadBrainEnv({ includeCwd: false });
+    const restorePath = path.join(getPackageRoot(), 'dist', 'scripts', 'restore.js');
+    const res = spawnSync(process.execPath, [restorePath, ...args.slice(1)], { stdio: 'inherit' });
+    process.exit(res.status ?? 0);
   }
   if (sub === 'dashboard') {
     loadBrainEnv();

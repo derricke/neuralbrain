@@ -1,6 +1,8 @@
 import { spawnSync } from 'child_process';
 import os from 'os';
+import { CONSOLIDATION_SYSTEM_PROMPT } from '../../consolidation/gate';
 import {
+  buildCliConsolidationPrompt,
   buildLocalConsolidationCliCommand,
   DEFAULT_CLAUDE_CONSOLIDATE_MODEL,
   formatCliConsolidateReport,
@@ -80,8 +82,19 @@ describe('cliConsolidate', () => {
           'low',
           '--safe-mode',
           '--no-session-persistence',
+          '--system-prompt',
+          CONSOLIDATION_SYSTEM_PROMPT,
         ],
       });
+    });
+
+    it('sends the instructions exactly once: as a flag for claude, inline for the other CLIs', () => {
+      const candidate = { lease_id: 'l', session_id: 's', project_id: 'p', observations: [], observation_ids: [] } as any;
+      expect(buildCliConsolidationPrompt('claude', candidate)).not.toContain(CONSOLIDATION_SYSTEM_PROMPT);
+      for (const cli of ['gemini', 'codex'] as const) {
+        expect(buildCliConsolidationPrompt(cli, candidate).startsWith(CONSOLIDATION_SYSTEM_PROMPT)).toBe(true);
+        expect(buildLocalConsolidationCliCommand(cli).args).not.toContain(CONSOLIDATION_SYSTEM_PROMPT);
+      }
     });
 
     it('allows overriding the model for claude', () => {
@@ -141,6 +154,7 @@ describe('cliConsolidate', () => {
         ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '-'],
         expect.objectContaining({
           cwd: os.tmpdir(),
+          env: expect.objectContaining({ BRAIN_CAPTURE: '0' }),
           input: 'prompt-body',
           shell: false,
         })
@@ -153,6 +167,7 @@ describe('cliConsolidate', () => {
         ['-e', 'none', '-p', ''],
         expect.objectContaining({
           cwd: os.tmpdir(),
+          env: expect.objectContaining({ BRAIN_CAPTURE: '0' }),
           input: 'prompt-body',
           shell: false,
         })
@@ -165,6 +180,7 @@ describe('cliConsolidate', () => {
         expect.arrayContaining(['--safe-mode', '--no-session-persistence']),
         expect.objectContaining({
           cwd: os.tmpdir(),
+          env: expect.objectContaining({ BRAIN_CAPTURE: '0' }),
           input: 'prompt-body',
           shell: false,
         })

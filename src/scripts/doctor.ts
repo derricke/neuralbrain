@@ -1,7 +1,24 @@
+import os from 'os';
 import fs from 'fs';
 import path from 'path';
 import { getDbPath, withIsolatedDb } from '../lib/db';
-import { loadBrainEnv } from '../lib/brainHome';
+import { getBrainEnvCandidates, loadBrainEnv } from '../lib/brainHome';
+import {
+  detectNvidiaGpu,
+  evaluateGpuVram,
+  evaluateHostQdrantBudget,
+  evaluateResourceDiagnostics,
+  formatBytesAsMiB,
+  inspectDockerContainerMemoryLimit,
+  readMemoryLimit,
+  resolveSafeEmbedderIdentity,
+  resolveSteadyStateBudgetBytes,
+  type DockerMemoryLimitResult,
+  type MemoryLimitResult,
+  type NvidiaGpuInfo,
+  type ResourceWarning,
+} from '../lib/hostResources';
+import { readRuntimeMode, type ConfiguredMode } from '../cli';
 import { openDatabase, type Database } from '../lib/sqlite';
 import { createLocalTlsFetch } from '../lib/tls';
 import {
@@ -24,11 +41,20 @@ import {
 } from '../consolidation/fixtures';
 import { describeAiConfig } from '../ai/config';
 import { resolveApiKey, resolveApiUrl } from './installAgent';
+import {
+  GLOBAL_AGENT_TARGETS,
+  inspectAgentIntegrations,
+  type AgentInspectionReport,
+} from './agentInspector';
 
 export interface DoctorCheck {
   name: string;
   pass: boolean;
   message: string;
+  /** Severity level; `'warn'` indicates a passing check carrying non-fatal warnings. */
+  level?: 'ok' | 'warn' | 'fail';
+  /** Structured resource/diagnostic warnings attached to this check, if any. */
+  warnings?: ResourceWarning[];
 }
 
 /**
@@ -60,6 +86,30 @@ export interface DoctorReport {
   checks: DoctorCheck[];
 }
 
+export interface DoctorResourceProbes {
+  /** Override configured runtime mode (`docker` | `qdrant-docker` | `local-only` | `agents-only` | null). */
+  runtimeMode?: ConfiguredMode | null;
+  /** Override host memory limit reading (`readMemoryLimit()`). */
+  hostMemory?: MemoryLimitResult;
+  /** Override Docker container memory limit inspection (`docker inspect`). */
+  dockerContainerLimit?: DockerMemoryLimitResult;
+  /** Override NVIDIA GPU VRAM detection (`detectNvidiaGpu()`). */
+  gpuInfo?: NvidiaGpuInfo;
+  /** Override env source label displayed in `--local` mode. */
+  envSource?: string;
+}
+
+export interface DoctorAgentsOption {
+  /** Override home directory inspected for global agent integrations (required under test). */
+  homeDir?: string;
+  /** Override repository/package root used for canonical hooks/skills/mcp comparison. */
+  brainRepoDir?: string;
+  /** Override expected API URL. */
+  apiUrl?: string;
+  /** Override expected API key. */
+  apiKey?: string;
+}
+
 export interface DoctorOptions {
   ai?: boolean;
   exitOnFinish?: boolean;
@@ -72,6 +122,15 @@ export interface DoctorOptions {
   dbPath?: string;
   /** Local mode, tests only: inspect this already-open connection instead of opening dbPath. */
   db?: Database;
+  /** Pure injectable probes for Host Resources checks (tests). */
+  resourceProbes?: DoctorResourceProbes;
+  /**
+   * Read-only global coding-agent integration checks.
+   * Pass `false` to skip, or `{ homeDir }` to inspect an isolated directory (tests).
+   * Under test (`isTestRun()`), omitting `homeDir` when passing an object throws;
+   * omitting `agents` skips reading real `os.homedir()`.
+   */
+  agents?: DoctorAgentsOption | false;
   /** Suppress the printed report (tests). */
   quiet?: boolean;
 }
@@ -146,6 +205,150 @@ function aiCheck(report: AiDiagnosticsReport): DoctorCheck {
   };
 }
 
+function describeActiveEnvSource(probes?: DoctorResourceProbes): string {
+  if (probes?.envSource) return probes.envSource;
+  if (isTestRun()) return 'process environment';
+  const cwd = process.cwd();
+  const candidates = [
+    path.join(cwd, '.env.local'),
+    path.join(cwd, '.env'),
+    ...getBrainEnvCandidates(),
+  ];
+  const existing: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const resolved = path.resolve(candidate);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    if (fs.existsSync(resolved)) {
+      existing.push(resolved);
+    }
+  }
+  return existing.length > 0 ? existing.join(', ') : 'process environment';
+}
+
+function resolveRuntimeModeForDoctor(probes?: DoctorResourceProbes): ConfiguredMode | null {
+  if (probes?.runtimeMode !== undefined) return probes.runtimeMode;
+  if (isTestRun()) return null;
+  return readRuntimeMode();
+}
+
+function formatGpuVramSummary(gpuInfo: NvidiaGpuInfo): string {
+  if (!gpuInfo.available || gpuInfo.gpus.length === 0) {
+    return `GPU VRAM: unavailable (${gpuInfo.error || 'nvidia-smi not detected'})`;
+  }
+  const primary = gpuInfo.gpus.reduce((best, cur) =>
+    cur.memory_total_bytes > best.memory_total_bytes ? cur : best
+  );
+  return (
+    `GPU VRAM: ${formatBytesAsMiB(primary.memory_total_bytes)} total / ` +
+    `${formatBytesAsMiB(primary.memory_free_bytes)} free (${primary.name})`
+  );
+}
+
+function buildLocalHostResourcesCheck(probes?: DoctorResourceProbes): DoctorCheck {
+  const recipe = resolveSafeEmbedderIdentity(resolveEmbedderRecipe);
+  const runtimeMode = resolveRuntimeModeForDoctor(probes);
+  const hostMemory = probes?.hostMemory ?? readMemoryLimit();
+  const envSource = describeActiveEnvSource(probes);
+  const contextLabel = `host view, service not running; env: ${envSource}`;
+  const warnings: ResourceWarning[] = [];
+
+  const budgetBytes = resolveSteadyStateBudgetBytes(recipe.embed_tier, recipe.embed_model);
+  const budgetPart = budgetBytes !== null ? `, floor ~${formatBytesAsMiB(budgetBytes)}` : '';
+  const hostLimitLabel =
+    hostMemory.limit_bytes !== null
+      ? `${formatBytesAsMiB(hostMemory.limit_bytes)} (${hostMemory.limit_source})`
+      : `unknown (${hostMemory.limit_source})`;
+
+  let memoryPart: string;
+
+  if (runtimeMode === 'docker') {
+    const dockerLimit =
+      probes?.dockerContainerLimit ??
+      (isTestRun()
+        ? { ok: false, limit_bytes: null, unlimited: false, error: 'docker inspect unavailable in test run' }
+        : inspectDockerContainerMemoryLimit('neuralbrain'));
+
+    if (dockerLimit.ok && dockerLimit.limit_bytes !== null) {
+      const containerMemory: MemoryLimitResult = {
+        limit_bytes: dockerLimit.limit_bytes,
+        limit_source: 'docker_inspect',
+        is_container_limit: true,
+        mem_available_bytes: hostMemory.mem_available_bytes,
+        host_total_bytes: hostMemory.host_total_bytes,
+      };
+      const diag = evaluateResourceDiagnostics({
+        embedTier: recipe.embed_tier,
+        embedModel: recipe.embed_model,
+        memory: containerMemory,
+        rssBytes: null,
+      });
+      warnings.push(...diag.warnings);
+      memoryPart = `container limit ${formatBytesAsMiB(dockerLimit.limit_bytes)} (docker_inspect)`;
+    } else if (dockerLimit.ok && dockerLimit.unlimited) {
+      const diag = evaluateResourceDiagnostics({
+        embedTier: recipe.embed_tier,
+        embedModel: recipe.embed_model,
+        memory: hostMemory,
+        rssBytes: null,
+      });
+      warnings.push(...diag.warnings);
+      memoryPart = `container uncapped (docker_inspect), host RAM ${hostLimitLabel}`;
+    } else {
+      // Never misreport host RAM as the container limit in docker mode.
+      warnings.push({
+        code: 'CONTAINER_LIMIT_UNKNOWN',
+        severity: 'warning',
+        message: `Docker container memory limit could not be checked (${dockerLimit.error || 'container not found'}); host RAM is not substituted as the container limit.`,
+        remediation:
+          'Start the service and run neuralbrain doctor, or inspect deploy.resources.limits.memory in docker-compose.yml.',
+      });
+      memoryPart = `container limit could not be checked (${dockerLimit.error || 'unavailable'})`;
+    }
+  } else {
+    const diag = evaluateResourceDiagnostics({
+      embedTier: recipe.embed_tier,
+      embedModel: recipe.embed_model,
+      memory: hostMemory,
+      rssBytes: null,
+    });
+    warnings.push(...diag.warnings);
+    memoryPart = `host RAM ${hostLimitLabel}`;
+  }
+
+  // Host-side Qdrant mode budget check for docker / qdrant-docker modes.
+  const qdrantWarning = evaluateHostQdrantBudget({
+    runtimeMode,
+    embedTier: recipe.embed_tier,
+    embedModel: recipe.embed_model,
+    hostMemory,
+    brainBudgetBytes: budgetBytes,
+  });
+  if (qdrantWarning) {
+    warnings.push(qdrantWarning);
+  }
+
+  // Optional NVIDIA GPU VRAM check when BRAIN_EMBED=local-gpu (strictly GPU VRAM, never system RAM).
+  let gpuPart = '';
+  if (recipe.embed_tier === 'local-gpu' && (probes?.gpuInfo !== undefined || !isTestRun())) {
+    const gpuInfo = probes?.gpuInfo ?? detectNvidiaGpu();
+    warnings.push(...evaluateGpuVram(gpuInfo, { serviceRunning: false }));
+    gpuPart = ` | ${formatGpuVramSummary(gpuInfo)}`;
+  }
+
+  const warnSuffix =
+    warnings.length > 0 ? ` — ${warnings.length} warning${warnings.length === 1 ? '' : 's'}` : '';
+
+  return {
+    name: 'Host Resources',
+    pass: true,
+    level: warnings.length > 0 ? 'warn' : 'ok',
+    message: `${memoryPart}, tier=${recipe.embed_tier}${budgetPart}${gpuPart} (${contextLabel})${warnSuffix}`,
+    warnings: warnings.length > 0 ? warnings : undefined,
+  };
+}
+
 async function fetchWithTimeout(
   fetchFn: typeof fetch,
   url: string,
@@ -177,7 +380,8 @@ async function runServiceChecks(
   apiUrl: string,
   apiKey: string | undefined,
   health: Record<string, any>,
-  runAi: boolean
+  runAi: boolean,
+  resourceProbes?: DoctorResourceProbes
 ): Promise<Findings> {
   const checks: DoctorCheck[] = [];
   const headers: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
@@ -281,7 +485,80 @@ async function runServiceChecks(
       : { name: 'Generative Producer Config', pass: false, message: aiConfig.error }
   );
 
-  // 4. AI conformance fixtures, run by the service (the only writer) against its store.
+  // 4. Host and container memory/GPU resources (service-side telemetry + host-side Qdrant/GPU checks).
+  const resources = await getJson('/diagnostics/resources');
+  if (!resources.ok && resources.status === 404) {
+    checks.push({
+      name: 'Host Resources',
+      pass: true,
+      level: 'warn',
+      message: `The service at ${apiUrl} predates GET /diagnostics/resources; restart it on this version for memory diagnostics`,
+    });
+  } else if (!resources.ok) {
+    checks.push({
+      name: 'Host Resources',
+      pass: true,
+      level: 'warn',
+      message: resources.error,
+    });
+  } else {
+    const body = resources.body;
+    const warnings: ResourceWarning[] = Array.isArray(body.warnings) ? [...body.warnings] : [];
+    const embedTier: string =
+      typeof body.embed_tier === 'string'
+        ? body.embed_tier
+        : typeof health.store_meta?.embed_tier === 'string'
+          ? health.store_meta.embed_tier
+          : 'none';
+    const embedModel: string | undefined =
+      typeof body.embed_model === 'string'
+        ? body.embed_model
+        : typeof health.store_meta?.embed_model === 'string'
+          ? health.store_meta.embed_model
+          : undefined;
+    const limitBytes = typeof body.limit_bytes === 'number' ? body.limit_bytes : null;
+    const limitSource = typeof body.limit_source === 'string' ? body.limit_source : 'unknown';
+    const rssBytes = typeof body.rss_bytes === 'number' ? body.rss_bytes : null;
+    const budgetBytes = typeof body.budget_bytes === 'number' ? body.budget_bytes : null;
+
+    const runtimeMode = resolveRuntimeModeForDoctor(resourceProbes);
+    const hostMemory = resourceProbes?.hostMemory ?? readMemoryLimit();
+    const qdrantWarning = evaluateHostQdrantBudget({
+      runtimeMode,
+      embedTier,
+      embedModel,
+      hostMemory,
+      brainBudgetBytes: budgetBytes,
+    });
+    if (qdrantWarning) {
+      warnings.push(qdrantWarning);
+    }
+
+    let gpuPart = '';
+    if (embedTier === 'local-gpu' && (resourceProbes?.gpuInfo !== undefined || !isTestRun())) {
+      const gpuInfo = resourceProbes?.gpuInfo ?? detectNvidiaGpu();
+      warnings.push(...evaluateGpuVram(gpuInfo, { serviceRunning: true }));
+      gpuPart = ` | ${formatGpuVramSummary(gpuInfo)}`;
+    }
+
+    const limitPart =
+      limitBytes !== null ? `${formatBytesAsMiB(limitBytes)} (${limitSource})` : `unknown (${limitSource})`;
+    const memPart =
+      rssBytes !== null ? `RSS ${formatBytesAsMiB(rssBytes)} / ${limitPart}` : `limit ${limitPart}`;
+    const budgetPart = budgetBytes !== null ? `, floor ~${formatBytesAsMiB(budgetBytes)}` : '';
+    const warnSuffix =
+      warnings.length > 0 ? ` — ${warnings.length} warning${warnings.length === 1 ? '' : 's'}` : '';
+
+    checks.push({
+      name: 'Host Resources',
+      pass: true,
+      level: warnings.length > 0 ? 'warn' : 'ok',
+      message: `${memPart}, tier=${embedTier}${budgetPart}${gpuPart}${warnSuffix}`,
+      warnings: warnings.length > 0 ? warnings : undefined,
+    });
+  }
+
+  // 5. AI conformance fixtures, run by the service (the only writer) against its store.
   let aiDiagnostics = SKIPPED_AI;
   if (runAi) {
     const ai = await getJson('/diagnostics/ai');
@@ -299,7 +576,13 @@ async function runServiceChecks(
   return { dbOk, schemaAligned, storeMetaMatch, counts, aiDiagnostics, checks };
 }
 
-function runLocalChecks(db: Database | null, dbLabel: string, openError: string | null, runAi: boolean): Findings {
+function runLocalChecks(
+  db: Database | null,
+  dbLabel: string,
+  openError: string | null,
+  runAi: boolean,
+  resourceProbes?: DoctorResourceProbes
+): Findings {
   const checks: DoctorCheck[] = [];
   let dbOk = false;
   let schemaAligned = false;
@@ -391,6 +674,9 @@ function runLocalChecks(db: Database | null, dbLabel: string, openError: string 
     });
   }
 
+  // Host resources static budget & optional GPU VRAM check (host view, service not running).
+  checks.push(buildLocalHostResourcesCheck(resourceProbes));
+
   // The fixtures seed and delete rows, so they never touch the real file:
   // they run against a throwaway temp database.
   let aiDiagnostics = SKIPPED_AI;
@@ -431,6 +717,56 @@ function isTestRun(): boolean {
   return process.env.NODE_ENV === 'test' || Boolean(process.env.JEST_WORKER_ID);
 }
 
+const AGENT_DISPLAY_NAMES = {
+  antigravity: 'Antigravity',
+  claude: 'Claude Code',
+  cursor: 'Cursor',
+  codex: 'Codex',
+} as const;
+
+function buildAgentDoctorChecks(report: AgentInspectionReport): DoctorCheck[] {
+  const checks: DoctorCheck[] = [];
+  for (const target of GLOBAL_AGENT_TARGETS) {
+    const entry = report.agents[target];
+    const name = `Agent: ${AGENT_DISPLAY_NAMES[target]}`;
+    if (entry.status === 'drifted') {
+      const reasons = entry.reasons.length > 0 ? ` (${entry.reasons.join(', ')})` : '';
+      const keyWarn = entry.apiKeyRemovalWarning
+        ? ' — WARNING: no BRAIN_API_KEY resolved; sync would remove existing key'
+        : '';
+      checks.push({
+        name,
+        pass: false,
+        message: `drifted${reasons}${keyWarn} — run: neuralbrain install-agent --sync`,
+      });
+    } else if (entry.status === 'not_installed') {
+      checks.push({ name, pass: true, message: 'not installed' });
+    } else if (entry.status === 'not_configured') {
+      checks.push({ name, pass: true, message: 'not configured' });
+    } else {
+      checks.push({ name, pass: true, message: 'ok' });
+    }
+  }
+
+  const rt = report.runtime;
+  if (rt.status === 'drifted') {
+    const reasons = rt.reasons.length > 0 ? ` (${rt.reasons.join(', ')})` : '';
+    checks.push({
+      name: 'Agent: Runtime',
+      pass: false,
+      message: `drifted${reasons} — run: neuralbrain install-agent --sync`,
+    });
+  } else {
+    checks.push({
+      name: 'Agent: Runtime',
+      pass: true,
+      message: rt.status === 'not_configured' ? 'not configured' : 'ok',
+    });
+  }
+
+  return checks;
+}
+
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
   const mode = options.mode ?? 'auto';
   // Mirrors db.ts refusing real database paths under test: a test must name the
@@ -439,6 +775,11 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   if (isTestRun() && mode !== 'local' && !options.apiUrl && !options.fetchFn) {
     throw new Error(
       "runDoctor() under test must pass mode: 'local' or an explicit apiUrl/fetchFn; refusing to probe a real service."
+    );
+  }
+  if (isTestRun() && options.agents !== undefined && options.agents !== false && !options.agents.homeDir) {
+    throw new Error(
+      'runDoctor() under test must pass agents: { homeDir } or agents: false; refusing to read real os.homedir().'
     );
   }
   const runAi = options.ai !== false;
@@ -455,7 +796,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     source = 'service';
     target = apiUrl;
     const apiKey = options.apiKey ?? resolveApiKey({}, packageRoot(), process.cwd());
-    findings = await runServiceChecks(fetchFn, apiUrl, apiKey, health, runAi);
+    findings = await runServiceChecks(fetchFn, apiUrl, apiKey, health, runAi, options.resourceProbes);
   } else if (mode === 'service') {
     source = 'service';
     target = apiUrl;
@@ -469,16 +810,32 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     };
   } else if (options.db) {
     target = 'provided connection';
-    findings = runLocalChecks(options.db, target, null, runAi);
+    findings = runLocalChecks(options.db, target, null, runAi, options.resourceProbes);
   } else {
     const dbPath = options.dbPath ?? getDbPath();
     target = path.resolve(dbPath);
     const { db, error } = openReadOnly(dbPath);
     try {
-      findings = runLocalChecks(db, target, error, runAi);
+      findings = runLocalChecks(db, target, error, runAi, options.resourceProbes);
     } finally {
       db?.close();
     }
+  }
+
+  // Read-only global coding-agent integration & drift checks.
+  // Under test, only inspect when an explicit homeDir is supplied.
+  const shouldCheckAgents =
+    options.agents !== false &&
+    (options.agents?.homeDir ? true : !isTestRun());
+  if (shouldCheckAgents) {
+    const agentOpts = options.agents && typeof options.agents === 'object' ? options.agents : {};
+    const agentReport = inspectAgentIntegrations({
+      homeDir: agentOpts.homeDir ?? os.homedir(),
+      brainRepoDir: agentOpts.brainRepoDir ?? packageRoot(),
+      apiUrl: agentOpts.apiUrl ?? options.apiUrl,
+      apiKey: agentOpts.apiKey ?? options.apiKey,
+    });
+    findings.checks.push(...buildAgentDoctorChecks(agentReport));
   }
 
   const { checks, aiDiagnostics, counts } = findings;
@@ -510,9 +867,24 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
         : `  Source:  service not reachable at ${apiUrl}; inspected ${target} read-only\n`
     );
 
+    const totalWarnings = checks.reduce(
+      (sum, c) => sum + (c.warnings?.length ?? (c.level === 'warn' ? 1 : 0)),
+      0
+    );
+
     for (const check of checks) {
-      const symbol = check.pass ? '✓ PASS' : '✗ FAIL';
+      const symbol = !check.pass
+        ? '✗ FAIL'
+        : check.level === 'warn'
+          ? '⚠ WARN'
+          : '✓ PASS';
       console.log(`  [${symbol}] ${check.name.padEnd(28)} : ${check.message}`);
+      if (check.warnings && check.warnings.length > 0) {
+        for (const warning of check.warnings) {
+          console.log(`           ↳ [${warning.code}] ${warning.message}`);
+          console.log(`             Remediation: ${warning.remediation}`);
+        }
+      }
     }
 
     console.log('\n  Operational Metrics:');
@@ -532,7 +904,9 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     console.log('\n══════════════════════════════════════════════════════════════');
     console.log(
       allPassing
-        ? '  Final Verdict: PASS (All checks passing)'
+        ? totalWarnings > 0
+          ? `  Final Verdict: PASS (All checks passing; ${totalWarnings} warning${totalWarnings === 1 ? '' : 's'})`
+          : '  Final Verdict: PASS (All checks passing)'
         : `  Final Verdict: FAIL (${passedChecks}/${totalChecks} checks passing)`
     );
     console.log('══════════════════════════════════════════════════════════════\n');

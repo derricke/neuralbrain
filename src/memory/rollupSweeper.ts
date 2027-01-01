@@ -69,6 +69,8 @@ interface SourceRow {
   id: string;
   scope: string;
   project_id: string | null;
+  user_id: string | null;
+  agent_id: string | null;
   agent: string | null;
   kind: string;
   tool_name: string | null;
@@ -155,17 +157,17 @@ export function sweepIdleSessions(options?: SweepOptions): SweepResult {
     const rows = db
       .prepare(
         `
-        SELECT id, scope, project_id, agent, kind, tool_name, input, output,
+        SELECT id, scope, project_id, user_id, agent_id, agent, kind, tool_name, input, output,
                duration_ms, failed, created_at
         FROM (
-          SELECT id, scope, project_id, agent, kind, tool_name,
+          SELECT id, scope, project_id, user_id, agent_id, agent, kind, tool_name,
                  SUBSTR(input, 1, 1000) AS input,
                  CASE WHEN failed = 1 THEN SUBSTR(output, 1, 1000) ELSE NULL END AS output,
                  duration_ms, failed, created_at
           FROM observations
           WHERE session_id = ?
           UNION ALL
-          SELECT original_observation_id AS id, scope, project_id, agent, kind, tool_name,
+          SELECT original_observation_id AS id, scope, project_id, user_id, agent_id, agent, kind, tool_name,
                  SUBSTR(input, 1, 1000) AS input,
                  CASE WHEN failed = 1 THEN SUBSTR(output, 1, 1000) ELSE NULL END AS output,
                  duration_ms, failed, created_at
@@ -204,6 +206,15 @@ export function sweepIdleSessions(options?: SweepOptions): SweepResult {
 
     const durationMs = rows.reduce((sum, r) => sum + (r.duration_ms || 0), 0);
     const toolCalls = rows.filter((r) => r.kind === 'tool_call').length;
+    const distinctUsers = new Set(
+      rows.map((r) => (typeof r.user_id === 'string' ? r.user_id.trim() : ''))
+    );
+    const onlyUser = distinctUsers.size === 1 ? Array.from(distinctUsers)[0] : '';
+    const sweptUserId = onlyUser !== '' ? onlyUser : null;
+    const nonNullAgentIds = rows
+      .map((r) => (typeof r.agent_id === 'string' ? r.agent_id.trim() : ''))
+      .filter(Boolean);
+    const sweptAgentId = nonNullAgentIds.length > 0 ? (modeOf(nonNullAgentIds) ?? null) : null;
 
     let trajectoryId: string | null = null;
     try {
@@ -222,6 +233,8 @@ export function sweepIdleSessions(options?: SweepOptions): SweepResult {
         return logTrajectory({
           scope: scoped.scope,
           projectId: scoped.projectId,
+          userId: sweptUserId,
+          agentId: sweptAgentId,
           sessionId: candidate.session_id,
           agent: modeOf(rows.map((r) => r.agent)) ?? null,
           // taskType is not derivable from observations, and guessing one would
