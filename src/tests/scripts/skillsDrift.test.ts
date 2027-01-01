@@ -150,7 +150,7 @@ describe('agentInspector, agents.json marker, copied skills, cmdStatus, and sync
       expect(emptyReport.agents.cursor.status).toBe('not_installed');
       expect(emptyReport.runtime.status).toBe('not_configured');
       expect(formatAgentsSummaryLine(emptyReport)).toBe(
-        'Agents: antigravity not installed, claude not installed, cursor not installed'
+        'Agents: antigravity not installed, claude not installed, cursor not installed, codex not installed'
       );
 
       // Create ~/.cursor dir without neuralbrain entry → not_configured
@@ -168,7 +168,7 @@ describe('agentInspector, agents.json marker, copied skills, cmdStatus, and sync
       expect(unconfiguredReport.agents.claude.status).toBe('not_installed');
       expect(unconfiguredReport.hasDrift).toBe(false);
       expect(formatAgentsSummaryLine(unconfiguredReport)).toBe(
-        'Agents: antigravity not installed, claude not installed, cursor not configured'
+        'Agents: antigravity not installed, claude not installed, cursor not configured, codex not installed'
       );
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -740,6 +740,72 @@ describe('agentInspector, agents.json marker, copied skills, cmdStatus, and sync
       expect(realRes.ok).toBe(true);
       expect(realRes.after.hasDrift).toBe(false);
       expect(fs.readFileSync(claudeMdPath, 'utf8')).not.toBe(staleContent);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('installs, inspects, and detects drift for Codex config.toml and AGENTS.md without clobbering unrelated TOML', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-codex-'));
+    try {
+      const homeDir = path.join(tmpRoot, 'home');
+      const codexDir = path.join(homeDir, '.codex');
+      fs.mkdirSync(codexDir, { recursive: true });
+      const configPath = path.join(codexDir, 'config.toml');
+      const existingToml = [
+        'model = "gpt-5-codex"',
+        '',
+        '[mcp_servers.other]',
+        'command = "npx"',
+        'args = ["-y", "other-mcp"]',
+        '',
+      ].join('\n');
+      fs.writeFileSync(configPath, existingToml, 'utf8');
+
+      const installRes = installAgentIntegration({
+        homeDir,
+        brainRepoDir: REPO_ROOT,
+        apiUrl: API_URL,
+        apiKey: 'codex-key-1',
+        targets: ['codex'],
+      });
+      expect(installRes.configuredTargets).toEqual(['codex']);
+
+      const writtenToml = fs.readFileSync(configPath, 'utf8');
+      expect(writtenToml).toContain('model = "gpt-5-codex"');
+      expect(writtenToml).toContain('[mcp_servers.other]');
+      expect(writtenToml).toContain('[mcp_servers.neuralbrain]');
+      expect(writtenToml).toContain('BRAIN_API_KEY = "codex-key-1"');
+      expect(fs.existsSync(path.join(codexDir, 'AGENTS.md'))).toBe(true);
+
+      const cleanReport = inspectAgentIntegrations({
+        homeDir,
+        brainRepoDir: REPO_ROOT,
+        apiUrl: API_URL,
+        apiKey: 'codex-key-1',
+      });
+      expect(cleanReport.agents.codex.status).toBe('ok');
+
+      // Rotating the API key reports api-key-changed drift
+      const rotated = inspectAgentIntegrations({
+        homeDir,
+        brainRepoDir: REPO_ROOT,
+        apiUrl: API_URL,
+        apiKey: 'codex-key-2',
+      });
+      expect(rotated.agents.codex.status).toBe('drifted');
+      expect(rotated.agents.codex.reasons).toContain('api-key-changed');
+
+      // Unresolved API key refuses sync instead of removing the existing key
+      const refused = syncAgentIntegrations({
+        homeDir,
+        brainRepoDir: REPO_ROOT,
+        apiUrl: API_URL,
+        apiKey: '',
+      });
+      expect(refused.refused).toBe(true);
+      expect(refused.ok).toBe(false);
+      expect(fs.readFileSync(configPath, 'utf8')).toContain('codex-key-1');
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

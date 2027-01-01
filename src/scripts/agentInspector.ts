@@ -11,6 +11,7 @@ import {
   generateBrainRuleBlock,
   getAgentsMarkerPath,
   installAgentIntegration,
+  parseCodexNeuralbrainMcp,
   readAgentsMarker,
   resolveApiKey,
   resolveApiUrl,
@@ -21,6 +22,7 @@ export const GLOBAL_AGENT_TARGETS: readonly GlobalAgentTarget[] = [
   'antigravity',
   'claude',
   'cursor',
+  'codex',
 ] as const;
 
 export type AgentStatus = 'not_installed' | 'not_configured' | 'ok' | 'drifted';
@@ -88,6 +90,7 @@ export interface SyncAgentResult {
   warnings: string[];
   dryRun: boolean;
   ok: boolean;
+  refused?: boolean;
 }
 
 const API_KEY_REMOVAL_WARNING =
@@ -238,10 +241,21 @@ function detectPresence(homeDir: string): Record<GlobalAgentTarget, { dirPresent
   const cursorDirPresent = fs.existsSync(cursorDir);
   const cursorConfigured = Boolean(cursorJson?.mcpServers?.neuralbrain);
 
+  const codexDir = path.join(homeDir, '.codex');
+  const codexConfigPath = path.join(codexDir, 'config.toml');
+  const codexAgentsMd = path.join(codexDir, 'AGENTS.md');
+  const codexDirPresent = fs.existsSync(codexDir);
+  const codexToml = fs.existsSync(codexConfigPath)
+    ? fs.readFileSync(codexConfigPath, 'utf8')
+    : '';
+  const codexConfigured =
+    Boolean(parseCodexNeuralbrainMcp(codexToml)) || fileMatchesRuleBlockRegex(codexAgentsMd);
+
   return {
     antigravity: { dirPresent: antigravityDirPresent, configured: antigravityConfigured },
     claude: { dirPresent: claudeDirPresent, configured: claudeConfigured },
     cursor: { dirPresent: cursorDirPresent, configured: cursorConfigured },
+    codex: { dirPresent: codexDirPresent, configured: codexConfigured },
   };
 }
 
@@ -535,8 +549,79 @@ function isWithinDir(filePath: string, dirPath: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+function classifyCodexConfigFile(
+  filePath: string,
+  expectedApiUrl: string,
+  expectedApiKey: string | undefined,
+  isCreated: boolean
+): { items: AgentDriftItem[]; apiKeyRemovalWarning: boolean } {
+  const items: AgentDriftItem[] = [];
+  if (isCreated) {
+    return {
+      items: [
+        {
+          path: filePath,
+          reason: 'missing-config',
+          detail: 'Codex config.toml missing [mcp_servers.neuralbrain]',
+        },
+      ],
+      apiKeyRemovalWarning: false,
+    };
+  }
+  const content = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
+  const parsed = parseCodexNeuralbrainMcp(content);
+  if (!parsed) {
+    return {
+      items: [
+        {
+          path: filePath,
+          reason: 'missing-config',
+          detail: 'Codex config.toml missing [mcp_servers.neuralbrain] section',
+        },
+      ],
+      apiKeyRemovalWarning: false,
+    };
+  }
+
+  const installedUrl = parsed.env.BRAIN_API_URL;
+  if (installedUrl !== expectedApiUrl) {
+    items.push({
+      path: filePath,
+      reason: 'missing-config',
+      detail: `BRAIN_API_URL changed from '${installedUrl ?? ''}' to '${expectedApiUrl}'`,
+    });
+  }
+
+  const installedKey = parsed.env.BRAIN_API_KEY;
+  let apiKeyRemovalWarning = false;
+  if (installedKey && !expectedApiKey) {
+    apiKeyRemovalWarning = true;
+    items.push({
+      path: filePath,
+      reason: 'api-key-changed',
+      detail: 'BRAIN_API_KEY would be removed from Codex config.toml',
+    });
+  } else if ((installedKey ?? '') !== (expectedApiKey ?? '')) {
+    items.push({
+      path: filePath,
+      reason: 'api-key-changed',
+      detail: 'BRAIN_API_KEY in Codex config.toml differs from resolved key',
+    });
+  }
+
+  if (parsed.command !== 'node' || !Array.isArray(parsed.args) || parsed.args.length === 0) {
+    items.push({
+      path: filePath,
+      reason: 'runtime-stale',
+      detail: 'Codex MCP server command/args differ from expected runtime',
+    });
+  }
+
+  return { items, apiKeyRemovalWarning };
+}
+
 /**
- * Inspects global coding-agent integrations (Antigravity, Claude Code, Cursor)
+ * Inspects global coding-agent integrations (Antigravity, Claude Code, Cursor, Codex)
  * and shared runtime files (~/.neuralbrain/hooks, mcp/server.js, ~/.agents/skills)
  * using zero-mutation dry-runs plus semantic JSON comparison.
  */
@@ -590,6 +675,16 @@ export function inspectAgentIntegrations(options: InspectAgentOptions = {}): Age
       enableHooks: true,
       enableHooksSource: 'default',
       installedVersion: marker?.agents.cursor?.installedVersion ?? null,
+      reasons: [],
+      items: [],
+      apiKeyRemovalWarning: false,
+    },
+    codex: {
+      target: 'codex',
+      status: presence.codex.dirPresent ? 'not_configured' : 'not_installed',
+      enableHooks: true,
+      enableHooksSource: 'default',
+      installedVersion: marker?.agents.codex?.installedVersion ?? null,
       reasons: [],
       items: [],
       apiKeyRemovalWarning: false,
@@ -681,6 +776,10 @@ export function inspectAgentIntegrations(options: InspectAgentOptions = {}): Age
 
   const cursorDir = path.join(homeDir, '.cursor');
   const cursorMcpPath = path.resolve(path.join(cursorDir, 'mcp.json'));
+
+  const codexDir = path.join(homeDir, '.codex');
+  const codexConfigPath = path.resolve(path.join(codexDir, 'config.toml'));
+  const codexAgentsMdPath = path.resolve(path.join(codexDir, 'AGENTS.md'));
 
   const recordAgentItem = (target: GlobalAgentTarget, item: AgentDriftItem) => {
     const entry = agents[target];
@@ -798,6 +897,22 @@ export function inspectAgentIntegrations(options: InspectAgentOptions = {}): Age
       }
       continue;
     }
+
+    // Codex
+    if (filePath === codexConfigPath) {
+      const res = classifyCodexConfigFile(filePath, apiUrl, apiKey, isCreated);
+      for (const item of res.items) recordAgentItem('codex', item);
+      if (res.apiKeyRemovalWarning) {
+        agents.codex.apiKeyRemovalWarning = true;
+        warnings.push(`codex: ${API_KEY_REMOVAL_WARNING}`);
+      }
+      continue;
+    }
+    if (filePath === codexAgentsMdPath) {
+      const item = classifyRuleBlockFile(filePath, isCreated);
+      if (item) recordAgentItem('codex', item);
+      continue;
+    }
   }
 
   const hasDrift =
@@ -889,6 +1004,24 @@ export function syncAgentIntegrations(options: SyncAgentOptions = {}): SyncAgent
       warnings,
       dryRun,
       ok: !before.hasDrift,
+    };
+  }
+
+  if (
+    !options.apiKey?.trim() &&
+    warnings.some((w) => w.includes(API_KEY_REMOVAL_WARNING))
+  ) {
+    warnings.unshift(
+      'Refusing to sync: BRAIN_API_KEY could not be resolved, so syncing would remove existing API keys from installed agent configs. Set BRAIN_API_KEY in ~/.neuralbrain/.env (or pass --api-key) and re-run.'
+    );
+    return {
+      before,
+      after: before,
+      syncedTargets: [],
+      warnings,
+      dryRun,
+      ok: false,
+      refused: true,
     };
   }
 
@@ -984,6 +1117,12 @@ export function runAgentCheckOrSyncCli(options: AgentCliRunnerOptions): number {
     if (!warnedBeforeWrite.has(w)) {
       console.warn(`Warning: ${w}`);
     }
+  }
+
+  if (result.refused) {
+    console.error('Sync refused to avoid removing existing API keys from agent configs.');
+    console.log(formatAgentsSummaryLine(result.before));
+    return 1;
   }
 
   if (result.syncedTargets.length === 0) {

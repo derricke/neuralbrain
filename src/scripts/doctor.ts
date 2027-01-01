@@ -721,6 +721,7 @@ const AGENT_DISPLAY_NAMES = {
   antigravity: 'Antigravity',
   claude: 'Claude Code',
   cursor: 'Cursor',
+  codex: 'Codex',
 } as const;
 
 function buildAgentDoctorChecks(report: AgentInspectionReport): DoctorCheck[] {

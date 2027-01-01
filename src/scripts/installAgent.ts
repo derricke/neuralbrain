@@ -12,7 +12,7 @@ import {
 } from '../lib/brainHome';
 import { getAppVersion } from '../lib/version';
 
-export type GlobalAgentTarget = 'antigravity' | 'claude' | 'cursor';
+export type GlobalAgentTarget = 'antigravity' | 'claude' | 'cursor' | 'codex';
 
 export interface AgentMarkerEntry {
   enableHooks: boolean;
@@ -35,7 +35,7 @@ export function readAgentsMarker(homeDir?: string): AgentsMarkerFile | null {
     return null;
   }
   const agents: Partial<Record<GlobalAgentTarget, AgentMarkerEntry>> = {};
-  for (const key of ['antigravity', 'claude', 'cursor'] as GlobalAgentTarget[]) {
+  for (const key of ['antigravity', 'claude', 'cursor', 'codex'] as GlobalAgentTarget[]) {
     const entry = raw.agents[key];
     if (
       entry &&
@@ -59,7 +59,7 @@ export interface InstallAgentOptions {
   projectId?: string; // optional explicit canonical project_id slug
   apiUrl?: string; // defaults to env, .env, or 'http://127.0.0.1:3737'
   apiKey?: string; // optional API key (prefers env, .env, or <brainRepoDir>/data/api-key.txt)
-  targets?: Array<'antigravity' | 'claude' | 'cursor' | 'project'>; // defaults to global or project depending on projectDir
+  targets?: Array<'antigravity' | 'claude' | 'cursor' | 'codex' | 'project'>; // defaults to global or project depending on projectDir
   replaceAgentMemory?: boolean; // defaults to false (preserves other plugins/agentmemory unless opted in)
   enableHooks?: boolean; // defaults to true
   dryRun?: boolean; // defaults to false
@@ -71,7 +71,7 @@ export interface InstallAgentOptions {
 export interface InstallAgentReport {
   success: boolean;
   dryRun: boolean;
-  configuredTargets: Array<'antigravity' | 'claude' | 'cursor' | 'project'>;
+  configuredTargets: Array<'antigravity' | 'claude' | 'cursor' | 'codex' | 'project'>;
   createdFiles: string[];
   modifiedFiles: string[];
   skippedFiles: string[];
@@ -763,6 +763,123 @@ function mergeMcpConfig(
 /**
  * Installs and configures multi-agent integration for neuralbrain.
  */
+function escapeTomlString(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n');
+}
+
+function unescapeTomlBasicString(raw: string): string {
+  return raw.replace(/\\(\\|"|r|n|t)/g, (_m, ch) => {
+    if (ch === 'r') return '\r';
+    if (ch === 'n') return '\n';
+    if (ch === 't') return '\t';
+    return ch;
+  });
+}
+
+const CODEX_MCP_SECTION = '[mcp_servers.neuralbrain]';
+const CODEX_MCP_ENV_SECTION = '[mcp_servers.neuralbrain.env]';
+
+function stripCodexNeuralbrainSections(toml: string): string {
+  const lines = toml.split(/\r?\n/);
+  const kept: string[] = [];
+  let skip = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^\[.*\]$/.test(trimmed)) {
+      skip = trimmed === CODEX_MCP_SECTION || trimmed === CODEX_MCP_ENV_SECTION;
+    }
+    if (!skip) {
+      kept.push(line);
+    }
+  }
+  while (kept.length > 0 && kept[kept.length - 1].trim() === '') {
+    kept.pop();
+  }
+  return kept.join('\n');
+}
+
+export function mergeCodexTomlConfig(
+  existingToml: string,
+  mcpServerDef: McpServerDefinition
+): string {
+  const base = stripCodexNeuralbrainSections(existingToml);
+  const argsToml = (mcpServerDef.args ?? [])
+    .map((a) => `"${escapeTomlString(a)}"`)
+    .join(', ');
+  const blockLines = [
+    CODEX_MCP_SECTION,
+    `command = "${escapeTomlString(mcpServerDef.command)}"`,
+    `args = [${argsToml}]`,
+  ];
+  const envEntries = Object.entries(mcpServerDef.env ?? {}).filter(
+    ([, v]) => typeof v === 'string' && v.length > 0
+  );
+  if (envEntries.length > 0) {
+    blockLines.push('', CODEX_MCP_ENV_SECTION);
+    for (const [k, v] of envEntries) {
+      blockLines.push(`${k} = "${escapeTomlString(v)}"`);
+    }
+  }
+  const block = blockLines.join('\n');
+  return base.length > 0 ? `${base}\n\n${block}\n` : `${block}\n`;
+}
+
+export function parseCodexNeuralbrainMcp(
+  toml: string
+): { command?: string; args?: string[]; env: Record<string, string> } | null {
+  const lines = toml.split(/\r?\n/);
+  let currentSection = '';
+  let found = false;
+  let command: string | undefined;
+  let args: string[] | undefined;
+  const env: Record<string, string> = {};
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (/^\[.*\]$/.test(trimmed)) {
+      currentSection = trimmed;
+      if (trimmed === CODEX_MCP_SECTION || trimmed === CODEX_MCP_ENV_SECTION) {
+        found = true;
+      }
+      continue;
+    }
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    const rawVal = trimmed.slice(eqIdx + 1).trim();
+
+    if (currentSection === CODEX_MCP_SECTION) {
+      if (key === 'command') {
+        const m = rawVal.match(/^"(.*)"$/);
+        if (m) command = unescapeTomlBasicString(m[1]);
+      } else if (key === 'args' && rawVal.startsWith('[') && rawVal.endsWith(']')) {
+        const inner = rawVal.slice(1, -1).trim();
+        if (!inner) {
+          args = [];
+        } else {
+          const items: string[] = [];
+          const re = /"((?:\\.|[^"\\])*)"/g;
+          let match: RegExpExecArray | null;
+          while ((match = re.exec(inner)) !== null) {
+            items.push(unescapeTomlBasicString(match[1]));
+          }
+          args = items;
+        }
+      }
+    } else if (currentSection === CODEX_MCP_ENV_SECTION) {
+      const m = rawVal.match(/^"(.*)"$/);
+      if (m) env[key] = unescapeTomlBasicString(m[1]);
+    }
+  }
+
+  return found ? { command, args, env } : null;
+}
+
 export function installAgentIntegration(options: InstallAgentOptions = {}): InstallAgentReport {
   const homeDir = path.resolve(options.homeDir || os.homedir());
   const brainRepoDir = path.resolve(options.brainRepoDir || path.resolve(__dirname, '../..'));
@@ -776,16 +893,16 @@ export function installAgentIntegration(options: InstallAgentOptions = {}): Inst
   // Target selection logic:
   // - If options.targets is explicitly passed, honor it.
   // - Else if projectDir is provided: default to ['project'] ONLY (or add globals if options.global is true).
-  // - Else: default to global agents ['antigravity', 'claude', 'cursor'].
-  let requestedTargets: Array<'antigravity' | 'claude' | 'cursor' | 'project'>;
+  // - Else: default to global agents ['antigravity', 'claude', 'cursor', 'codex'].
+  let requestedTargets: Array<'antigravity' | 'claude' | 'cursor' | 'codex' | 'project'>;
   if (options.targets && options.targets.length > 0) {
     requestedTargets = options.targets;
   } else if (projectDir) {
     requestedTargets = options.global
-      ? ['antigravity', 'claude', 'cursor', 'project']
+      ? ['antigravity', 'claude', 'cursor', 'codex', 'project']
       : ['project'];
   } else {
-    requestedTargets = ['antigravity', 'claude', 'cursor'];
+    requestedTargets = ['antigravity', 'claude', 'cursor', 'codex'];
   }
 
   const report: InstallAgentReport = {
@@ -1013,6 +1130,33 @@ export function installAgentIntegration(options: InstallAgentOptions = {}): Inst
   }
 
   // ---------------------------------------------------------------------------
+  // Target 4: Codex CLI (Global)
+  // ---------------------------------------------------------------------------
+  if (requestedTargets.includes('codex')) {
+    const codexDir = path.join(homeDir, '.codex');
+    const codexConfigPath = path.join(codexDir, 'config.toml');
+    const existingCodexToml = fs.existsSync(codexConfigPath)
+      ? fs.readFileSync(codexConfigPath, 'utf8')
+      : '';
+    const mergedCodexToml = mergeCodexTomlConfig(existingCodexToml, globalMcpServerDef);
+    safeWriteFile(codexConfigPath, mergedCodexToml, dryRun, report, 0o600);
+
+    // ~/.codex/AGENTS.md (persistent rules; skills are already in ~/.agents/skills/)
+    const codexAgentsMdPath = path.join(codexDir, 'AGENTS.md');
+    const existingCodexAgentsMd = fs.existsSync(codexAgentsMdPath)
+      ? fs.readFileSync(codexAgentsMdPath, 'utf8')
+      : '';
+    const updatedCodexAgentsMd = upsertBrainRuleBlock(
+      existingCodexAgentsMd,
+      undefined,
+      replaceAgentMemory
+    );
+    safeWriteFile(codexAgentsMdPath, updatedCodexAgentsMd, dryRun, report);
+
+    report.configuredTargets.push('codex');
+  }
+
+  // ---------------------------------------------------------------------------
   // Target 4: Workspace Project Directory
   // ---------------------------------------------------------------------------
   if (requestedTargets.includes('project')) {
@@ -1196,7 +1340,8 @@ export function installAgentIntegration(options: InstallAgentOptions = {}): Inst
   // Persist per-agent marker state (enableHooks + installedVersion only; no keys or URLs)
   // when writing global targets. Merge so partial runs preserve other agents' entries.
   const configuredGlobalTargets = report.configuredTargets.filter(
-    (t): t is GlobalAgentTarget => t === 'antigravity' || t === 'claude' || t === 'cursor'
+    (t): t is GlobalAgentTarget =>
+      t === 'antigravity' || t === 'claude' || t === 'cursor' || t === 'codex'
   );
   if (!dryRun && configuredGlobalTargets.length > 0) {
     const markerPath = getAgentsMarkerPath(homeDir);
@@ -1306,9 +1451,15 @@ export function parseCliArgs(argv: string[]): InstallAgentOptions {
     if (arg === '--target' || arg === '--targets') {
       const rawTargets = requireFlagValue(argv, i, arg).split(',').map((t) => t.trim().toLowerCase());
       i++;
-      const validTargets: Array<'antigravity' | 'claude' | 'cursor' | 'project'> = [];
+      const validTargets: Array<'antigravity' | 'claude' | 'cursor' | 'codex' | 'project'> = [];
       for (const t of rawTargets) {
-        if (t === 'antigravity' || t === 'claude' || t === 'cursor' || t === 'project') {
+        if (
+          t === 'antigravity' ||
+          t === 'claude' ||
+          t === 'cursor' ||
+          t === 'codex' ||
+          t === 'project'
+        ) {
           validTargets.push(t);
         } else if (t) {
           console.warn(`[WARN] Unknown target '${t}' ignored.`);
@@ -1428,6 +1579,9 @@ export function printInstallAgentReport(report: InstallAgentReport): void {
   }
   if (report.configuredTargets.includes('cursor')) {
     console.log('  4. For Cursor: MCP server registered in ~/.cursor/mcp.json');
+  }
+  if (report.configuredTargets.includes('codex')) {
+    console.log('  5. For Codex: MCP server in ~/.codex/config.toml & rules in ~/.codex/AGENTS.md');
   }
   if (report.configuredTargets.includes('project')) {
     console.log('  5. Project Workspace: Fully initialized with hooks, skills, and .brainrc');
