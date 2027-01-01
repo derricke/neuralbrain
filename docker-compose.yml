@@ -1,11 +1,11 @@
 services:
   brain:
-    image: neuralbrain:${NEURALBRAIN_VERSION:-0.3.1}
+    image: neuralbrain:${NEURALBRAIN_VERSION:-0.3.2}
     build:
       context: .
       dockerfile: Dockerfile
       args:
-        NEURALBRAIN_VERSION: ${NEURALBRAIN_VERSION:-0.3.1}
+        NEURALBRAIN_VERSION: ${NEURALBRAIN_VERSION:-0.3.2}
     container_name: neuralbrain
     ports:
       - "${HOST_BIND:-127.0.0.1}:${PORT:-3737}:3000"
@@ -43,6 +43,7 @@ services:
       - BRAIN_TRAJECTORY_ARCHIVE_DAYS=${BRAIN_TRAJECTORY_ARCHIVE_DAYS:-180}
       - BRAIN_TRAJECTORY_DELETE_DAYS=${BRAIN_TRAJECTORY_DELETE_DAYS:-0}
       - BRAIN_KEEP_SUMMARIZED_SOURCES=${BRAIN_KEEP_SUMMARIZED_SOURCES:-1}
+      - BRAIN_BACKUP_KEEP=${BRAIN_BACKUP_KEEP:-7}
       - BRAIN_REQUIRE_API_KEY=${BRAIN_REQUIRE_API_KEY:-1}
       - BRAIN_API_KEY=${BRAIN_API_KEY:-}
       - BRAIN_RATE_LIMIT_WINDOW_MS=${BRAIN_RATE_LIMIT_WINDOW_MS:-60000}

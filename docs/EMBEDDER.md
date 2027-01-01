@@ -269,7 +269,7 @@ Second-stage reranking (`src/learning/rerank.ts`) is coupled directly to `BRAIN_
 |---|---|---|---|---|
 | `none` | Disabled | None | — | 0 MB model RAM, pure SQL/BM25 (`reranked: false`). |
 | `local` | In-process CPU ONNX (`@huggingface/transformers`, quantized `q8`) | `Xenova/ms-marco-MiniLM-L-6-v2` | `3000 ms` | Lazy-loaded on first search into `~/.neuralbrain/data/models`. |
-| `local-gpu` | Same `embedder-gpu` (`michaelf34/infinity`) sidecar via `/rerank` | `BAAI/bge-reranker-v2-m3` | `1500 ms` | Served alongside the embedding model on `BRAIN_GPU_ENDPOINT`. |
+| `local-gpu` | Same `embedder-gpu` (`llama-server`) sidecar via `/v1/rerank` | `BAAI/bge-reranker-v2-m3` | `1500 ms` | Served alongside the embedding model on `BRAIN_GPU_ENDPOINT`. |
 | `remote` | `/rerank` on `BRAIN_EMBED_ENDPOINT` / `BRAIN_ENDPOINT` | `BAAI/bge-reranker-v2-m3` | `1500 ms` | `neuralbrain install` prompts users to load this secondary model on their remote endpoint. |
 | `vendor` | Structured-output ranking call via existing vendor adapters (`src/ai/vendors.ts`) | `gpt-4o-mini` (`openai`) · `gemini-2.5-flash-lite` (`google`) | `3000 ms` | Scores up to 50 concise passages, returning only `{ index, score }` pairs (0 MB local RAM; never rewrites records). |
 

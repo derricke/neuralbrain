@@ -1,5 +1,7 @@
 import dns from 'dns';
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import net from 'net';
 import os from 'os';
 import path from 'path';
@@ -148,15 +150,22 @@ export function validateSourceUrl(rawUrl: string): URL {
   return parsed;
 }
 
-export async function resolveAndValidateSourceUrl(rawUrl: string): Promise<URL> {
+async function resolveSourceUrlWithPin(
+  rawUrl: string
+): Promise<{ parsed: URL; pinnedList?: dns.LookupAddress[] }> {
   const parsed = validateSourceUrl(rawUrl);
   const bareHost = parsed.hostname.trim().replace(/^\[|\]$/g, '').split('%')[0];
   if (net.isIP(bareHost) === 0 && bareHost.toLowerCase() !== 'localhost') {
     let records: dns.LookupAddress[];
     try {
       records = await dns.promises.lookup(bareHost, { all: true });
-    } catch {
-      return parsed;
+    } catch (err) {
+      throw new Error(
+        `Failed to resolve source URL '${parsed.hostname}': ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (records.length === 0) {
+      throw new Error(`Failed to resolve source URL '${parsed.hostname}': no DNS records`);
     }
     for (const rec of records) {
       if (isBlockedMetadataHost(rec.address)) {
@@ -165,7 +174,13 @@ export async function resolveAndValidateSourceUrl(rawUrl: string): Promise<URL> 
         );
       }
     }
+    return { parsed, pinnedList: records };
   }
+  return { parsed };
+}
+
+export async function resolveAndValidateSourceUrl(rawUrl: string): Promise<URL> {
+  const { parsed } = await resolveSourceUrlWithPin(rawUrl);
   return parsed;
 }
 
@@ -174,55 +189,91 @@ export async function fetchJsonOrText(
   timeoutMs = 5000,
   maxBytes = MAX_IMPORT_FETCH_BYTES
 ): Promise<string> {
-  const parsed = await resolveAndValidateSourceUrl(url);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  timer.unref?.();
-  try {
-    const resp = await fetch(parsed.toString(), {
-      signal: controller.signal,
-      redirect: 'error',
-    });
-    if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status} fetching ${parsed.toString()}`);
-    }
-    const contentLength = resp.headers.get('content-length');
-    if (contentLength) {
-      const declaredBytes = Number.parseInt(contentLength, 10);
-      if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
-        throw new Error(`Response from ${parsed.toString()} exceeds maximum size of ${maxBytes} bytes`);
-      }
-    }
-    if (!resp.body) {
-      const text = await resp.text();
-      if (Buffer.byteLength(text, 'utf-8') > maxBytes) {
-        throw new Error(`Response from ${parsed.toString()} exceeds maximum size of ${maxBytes} bytes`);
-      }
-      return text;
-    }
+  const { parsed, pinnedList } = await resolveSourceUrlWithPin(url);
+  const client = parsed.protocol === 'https:' ? https : http;
+  const bareHost = parsed.hostname.trim().replace(/^\[|\]$/g, '').split('%')[0];
 
-    const reader = resp.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let totalBytes = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-        totalBytes += value.byteLength;
-        if (totalBytes > maxBytes) {
-          await reader.cancel();
-          throw new Error(`Response from ${parsed.toString()} exceeds maximum size of ${maxBytes} bytes`);
+  return await new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+
+    const req = client.request(
+      parsed,
+      {
+        method: 'GET',
+        ...(pinnedList && pinnedList.length > 0
+          ? {
+              lookup: (_host, opts, cb) => {
+                if (typeof opts === 'object' && opts !== null && opts.all) {
+                  cb(null, pinnedList as any);
+                } else {
+                  cb(null, pinnedList[0].address, pinnedList[0].family);
+                }
+              },
+              ...(parsed.protocol === 'https:' ? { servername: bareHost } : {}),
+            }
+          : {}),
+      },
+      (res) => {
+        const statusCode = res.statusCode ?? 0;
+        if (statusCode >= 300 && statusCode < 400) {
+          res.resume();
+          finish(() => reject(new Error(`Redirect blocked (${statusCode}) fetching ${parsed.toString()}`)));
+          return;
         }
-        chunks.push(value);
+        if (statusCode < 200 || statusCode >= 300) {
+          res.resume();
+          finish(() => reject(new Error(`HTTP ${statusCode} fetching ${parsed.toString()}`)));
+          return;
+        }
+        const rawLen = res.headers['content-length'];
+        if (typeof rawLen === 'string') {
+          const declaredBytes = Number.parseInt(rawLen, 10);
+          if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+            res.destroy();
+            finish(() =>
+              reject(new Error(`Response from ${parsed.toString()} exceeds maximum size of ${maxBytes} bytes`))
+            );
+            return;
+          }
+        }
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        res.on('data', (chunk: Buffer) => {
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxBytes) {
+            res.destroy();
+            finish(() =>
+              reject(new Error(`Response from ${parsed.toString()} exceeds maximum size of ${maxBytes} bytes`))
+            );
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          finish(() => resolve(Buffer.concat(chunks).toString('utf-8')));
+        });
+        res.on('error', (err) => {
+          finish(() => reject(err));
+        });
       }
-    } finally {
-      reader.releaseLock();
-    }
-    return Buffer.concat(chunks).toString('utf-8');
-  } finally {
-    clearTimeout(timer);
-  }
+    );
+
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`Timed out after ${timeoutMs}ms fetching ${parsed.toString()}`));
+    }, timeoutMs);
+    timer.unref?.();
+
+    req.on('error', (err) => {
+      finish(() => reject(err));
+    });
+    req.end();
+  });
 }
 
 /**

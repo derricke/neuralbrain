@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { loadBrainEnv } from '../../lib/brainHome';
 import { getDb, resetDb } from '../../lib/db';
 import { openDatabase, pragma } from '../../lib/sqlite';
 import { verifyOrCreateStoreMeta } from '../../learning/storeMeta';
@@ -285,6 +286,12 @@ describe('Offline CLI Restore (src/scripts/restore.ts)', () => {
     process.env.DATABASE_URL = ':memory:';
     expect(() => resolveRestoreTargetDbPath()).toThrow(RestoreError);
 
+    process.env.DATABASE_URL = 'postgresql://user:pass@localhost:5432/other_app';
+    expect(() => resolveRestoreTargetDbPath()).toThrow(RestoreError);
+
+    process.env.DATABASE_URL = 'mysql://user:pass@localhost:3306/other_app';
+    expect(() => resolveRestoreTargetDbPath()).toThrow(RestoreError);
+
     expect(parseRestoreArgs(['/tmp/snap.db', '--target', '/tmp/out.db'])).toEqual({
       backupPath: '/tmp/snap.db',
       targetDbPath: '/tmp/out.db',
@@ -308,5 +315,21 @@ describe('Offline CLI Restore (src/scripts/restore.ts)', () => {
         ...stoppedOverrides,
       })
     ).rejects.toMatchObject({ code: 'INVALID_BACKUP' });
+  });
+
+  it('loadBrainEnv({ includeCwd: false }) ignores an unrelated project .env', () => {
+    const fakeCwd = path.join(tmpRoot, 'other-project');
+    const fakeHome = path.join(tmpRoot, 'fake-home');
+    const fakeBrainHome = path.join(fakeHome, '.neuralbrain');
+    fs.mkdirSync(fakeCwd, { recursive: true });
+    fs.mkdirSync(fakeBrainHome, { recursive: true });
+    fs.writeFileSync(path.join(fakeCwd, '.env'), 'DATABASE_URL=/other/project/app.db\n');
+    fs.writeFileSync(path.join(fakeBrainHome, '.env'), 'DATABASE_URL=/home/brain/data/brain.db\n');
+
+    delete process.env.DATABASE_URL;
+    const loaded = loadBrainEnv({ cwd: fakeCwd, homeDir: fakeHome, includeCwd: false });
+
+    expect(loaded).toEqual([path.join(fakeBrainHome, '.env')]);
+    expect(process.env.DATABASE_URL).toBe('/home/brain/data/brain.db');
   });
 });

@@ -403,11 +403,10 @@ export function verifyAndStoreSummary(
       const promptVersion = submission.prompt_version || 'extract-v1';
 
       const distinctUserIds = new Set(
-        sourceObservations
-          .map((o) => (typeof o.user_id === 'string' ? o.user_id.trim() : ''))
-          .filter(Boolean)
+        sourceObservations.map((o) => (typeof o.user_id === 'string' ? o.user_id.trim() : ''))
       );
-      const summaryUserId = distinctUserIds.size === 1 ? Array.from(distinctUserIds)[0] : null;
+      const onlyUserId = distinctUserIds.size === 1 ? Array.from(distinctUserIds)[0] : '';
+      const summaryUserId = onlyUserId !== '' ? onlyUserId : null;
       const distinctAgentIds = new Set(
         sourceObservations
           .map((o) => (typeof o.agent_id === 'string' ? o.agent_id.trim() : ''))

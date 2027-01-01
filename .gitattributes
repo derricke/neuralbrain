@@ -1,0 +1,4 @@
+# Force LF line endings for shell scripts and Docker configs so Windows checkouts
+# with core.autocrlf=true don't break #!/bin/sh inside Linux containers.
+*.sh text eol=lf
+docker/*.ini text eol=lf

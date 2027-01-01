@@ -439,7 +439,7 @@ function runCompose(
 ): number {
   const composeFile = path.join(packageRoot, 'docker-compose.yml');
   const fileFlags = [composeFile, ...extraComposeFiles].flatMap((file) => ['-f', file]);
-  const version = process.env.NEURALBRAIN_VERSION || readPackageVersion(packageRoot) || '0.3.1';
+  const version = process.env.NEURALBRAIN_VERSION || readPackageVersion(packageRoot) || '0.3.2';
   const res = spawnSync(
     'docker',
     ['compose', '-p', COMPOSE_PROJECT_NAME, ...fileFlags, '--env-file', envPath, ...args],
@@ -2342,12 +2342,30 @@ export async function cmdImport(argv: string[]): Promise<void> {
       ...(isLast && normalized.edges.length > 0 ? { edges: normalized.edges } : {}),
     };
 
-    const resp = await tlsFetch(`${apiUrl}/maintenance/import`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-    });
-    const data = (await resp.json()) as any;
+    let resp!: Response;
+    let data: any = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      resp = await tlsFetch(`${apiUrl}/maintenance/import`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      });
+      data = await resp.json();
+      if (resp.status !== 429) break;
+      const headerRetry = Number(resp.headers.get('retry-after'));
+      const bodyRetry = Number(data?.retryAfter);
+      const retryAfterSec =
+        Number.isFinite(headerRetry) && headerRetry > 0
+          ? headerRetry
+          : Number.isFinite(bodyRetry) && bodyRetry > 0
+            ? bodyRetry
+            : NaN;
+      const waitMs =
+        Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(retryAfterSec * 1000, 65_000)
+          : Math.min(1000 * 2 ** attempt, 30_000);
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
     if (!resp.ok) {
       console.error(`Import request failed (${resp.status}): ${data?.error?.message || JSON.stringify(data)}`);
       process.exit(1);
@@ -2625,7 +2643,7 @@ async function main(): Promise<void> {
     return;
   }
   if (sub === 'restore') {
-    loadBrainEnv();
+    loadBrainEnv({ includeCwd: false });
     const restorePath = path.join(getPackageRoot(), 'dist', 'scripts', 'restore.js');
     const res = spawnSync(process.execPath, [restorePath, ...args.slice(1)], { stdio: 'inherit' });
     process.exit(res.status ?? 0);

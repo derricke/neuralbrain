@@ -207,11 +207,10 @@ export function sweepIdleSessions(options?: SweepOptions): SweepResult {
     const durationMs = rows.reduce((sum, r) => sum + (r.duration_ms || 0), 0);
     const toolCalls = rows.filter((r) => r.kind === 'tool_call').length;
     const distinctUsers = new Set(
-      rows
-        .map((r) => (typeof r.user_id === 'string' ? r.user_id.trim() : ''))
-        .filter(Boolean)
+      rows.map((r) => (typeof r.user_id === 'string' ? r.user_id.trim() : ''))
     );
-    const sweptUserId = distinctUsers.size === 1 ? Array.from(distinctUsers)[0] : null;
+    const onlyUser = distinctUsers.size === 1 ? Array.from(distinctUsers)[0] : '';
+    const sweptUserId = onlyUser !== '' ? onlyUser : null;
     const nonNullAgentIds = rows
       .map((r) => (typeof r.agent_id === 'string' ? r.agent_id.trim() : ''))
       .filter(Boolean);

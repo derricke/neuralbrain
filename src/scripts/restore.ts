@@ -30,11 +30,12 @@ import {
   readRuntimeMode,
 } from '../cli';
 import { getBrainEnvPath, getDefaultDbPath, loadBrainEnv } from '../lib/brainHome';
-import { toIsoTimestamp } from '../lib/recurrence';
 import { openDatabase } from '../lib/sqlite';
 import { CURRENT_SCHEMA_VERSION } from '../learning/storeMeta';
 import {
   computeRequiredBackupBytes,
+  formatCompactUtcStamp,
+  getAvailableDiskBytesSync,
   verifySqliteIntegrityReadOnly,
 } from '../memory/backupStore';
 
@@ -123,6 +124,13 @@ export function resolveRestoreTargetDbPath(options?: {
     throw new RestoreError(
       'INVALID_TARGET',
       'Cannot restore into an in-memory SQLite database (:memory:)'
+    );
+  }
+
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawTarget)) {
+    throw new RestoreError(
+      'INVALID_TARGET',
+      `Target DATABASE_URL must be a SQLite file path, got URL '${rawTarget}'`
     );
   }
 
@@ -283,26 +291,8 @@ function inspectBackupSchemaVersionReadOnly(backupPath: string): number | null {
   }
 }
 
-function getAvailableDiskBytesSync(dir: string): number | null {
-  if (typeof fs.statfsSync !== 'function') return null;
-  try {
-    const stats = fs.statfsSync(dir);
-    return Number(stats.bavail) * Number(stats.bsize);
-  } catch {
-    return null;
-  }
-}
-
-function formatCompactUtcStamp(now: Date): string {
-  const iso = toIsoTimestamp(now); // YYYY-MM-DDTHH:MM:SS.mmmZ
-  const datePart = `${iso.slice(0, 4)}${iso.slice(5, 7)}${iso.slice(8, 10)}`;
-  const timePart = `${iso.slice(11, 13)}${iso.slice(14, 16)}${iso.slice(17, 19)}`;
-  const msPart = iso.slice(20, 23);
-  return `${datePart}-${timePart}-${msPart}`;
-}
-
 function allocatePreRestoreBase(targetDbPath: string, now: Date): string {
-  const stamp = formatCompactUtcStamp(now);
+  const stamp = formatCompactUtcStamp(now, true);
   const basePrefix = `${targetDbPath}.pre-restore-${stamp}`;
 
   const isFree = (candidateBase: string): boolean =>
@@ -555,7 +545,7 @@ Options:
 }
 
 async function main(): Promise<void> {
-  loadBrainEnv();
+  loadBrainEnv({ includeCwd: false });
   const parsed = parseRestoreArgs(process.argv.slice(2));
   if (parsed.help) {
     printUsage();

@@ -223,7 +223,12 @@ export function computeRequiredBackupBytes(sourceBytes: number): number {
   return Math.ceil(sourceBytes * BACKUP_DISK_SAFETY_MULTIPLIER) + BACKUP_MIN_HEADROOM_BYTES;
 }
 
-function getAvailableDiskBytesSync(dir: string): number | null {
+export function formatCompactUtcStamp(date: Date, withMs = false): string {
+  const { datePart, timePart, msPart } = formatCompactUtcParts(date);
+  return withMs ? `${datePart}-${timePart}-${msPart}` : `${datePart}-${timePart}`;
+}
+
+export function getAvailableDiskBytesSync(dir: string): number | null {
   if (typeof fs.statfsSync !== 'function') return null;
   try {
     const stats = fs.statfsSync(dir);

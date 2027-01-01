@@ -2,13 +2,13 @@ import fs from 'fs';
 import { pipeline } from 'stream';
 import { Router, Request, Response, NextFunction } from 'express';
 import { logger } from '../lib/logger';
-import { toIsoTimestamp } from '../lib/recurrence';
 import { AuthRequest } from '../middleware/auth';
 import { getCorrelationId } from '../middleware/tracing';
 import { parseOptionalBoolQuery } from '../lib/validation';
 import {
   buildReadOnlyExport,
   createOnlineBackup,
+  formatCompactUtcStamp,
   formatExportMarkdown,
   isBackupError,
   listBackups,
@@ -103,11 +103,6 @@ function sanitizeFilenameSlug(raw: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 64);
   return cleaned || 'export';
-}
-
-function formatCompactUtcStamp(date: Date): string {
-  const iso = toIsoTimestamp(date);
-  return `${iso.slice(0, 4)}${iso.slice(5, 7)}${iso.slice(8, 10)}-${iso.slice(11, 13)}${iso.slice(14, 16)}${iso.slice(17, 19)}`;
 }
 
 // POST /maintenance/backup — atomic online SQLite snapshot via VACUUM INTO
@@ -275,6 +270,19 @@ maintenanceRouter.get(
           error: {
             code: 'SCHEMA_INVALID',
             message: `Invalid export format '${String(req.query.format)}'. Expected 'json' or 'markdown'`,
+            trace_id: traceId,
+          },
+        });
+        return;
+      }
+
+      const rawUserId = req.query.user_id ?? req.query.userId;
+      if (typeof rawUserId === 'string' && rawUserId.trim() !== '') {
+        res.status(400).json({
+          error: {
+            code: 'SCHEMA_INVALID',
+            message:
+              'Per-user filtering (user_id) is not supported on GET /maintenance/export; export is an admin-only full-store endpoint.',
             trace_id: traceId,
           },
         });
