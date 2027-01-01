@@ -93,13 +93,12 @@ services:
     profiles: ["gpu"]
     environment:
       - LLAMA_CACHE=/cache
-    command: >
-      --host 0.0.0.0
-      --port 7997
-      --models-preset /etc/llama/${BRAIN_GPU_MODELS_PRESET:-embedder-gpu.models.ini}
-      --models-max 4
+      - BRAIN_EMBED_MODEL=${BRAIN_EMBED_MODEL:-}
+      - BRAIN_GPU_MODELS_PRESET=${BRAIN_GPU_MODELS_PRESET:-}
+    entrypoint: ["/bin/sh", "/usr/local/bin/embedder-gpu-entrypoint.sh"]
     volumes:
       - ${BRAIN_GPU_MODELS_DIR:-./docker}:/etc/llama:ro
+      - ./docker/embedder-gpu-entrypoint.sh:/usr/local/bin/embedder-gpu-entrypoint.sh:ro
       - ${BRAIN_DATA_DIR:-${HOME}/.neuralbrain/data}/models/llama-cpp:/cache
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/7997 && echo -e \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'"]
